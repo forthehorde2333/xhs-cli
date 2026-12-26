@@ -1,5 +1,6 @@
 //! Task 4: 只读 + 限速 + 预算 + 风控熔断 MCP 测试（纯内存 duplex + 子进程 stdio）。
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use serde_json::{Value, json};
@@ -7,7 +8,20 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 use xhs_cli::error::{ApiError, ErrorKind};
-use xhs_cli::mcp::{DEFAULT_MAX_REQUESTS, HARD_MAX_REQUESTS, McpGuard, MIN_INTERVAL_SECS, run_mcp_io};
+use xhs_cli::mcp::{DEFAULT_MAX_REQUESTS, HARD_MAX_REQUESTS, McpGuard, MIN_INTERVAL_SECS, ensure_session, run_mcp_io};
+use xhs_cli::session::Session;
+
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct EnvGuard;
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        unsafe {
+            std::env::remove_var("XHS_EDITH_BASE_URL_OVERRIDE");
+            std::env::remove_var("XHS_DS_BASE_URL_OVERRIDE");
+        }
+    }
+}
 
 fn risk_err() -> ApiError {
     ApiError {
@@ -34,17 +48,50 @@ fn call_line(id: i64, name: &str, args: Value) -> String {
 }
 
 async fn run_lines(input: &str, guard: McpGuard, calls: Arc<StdMutex<Vec<(String, Value)>>>, responder: impl Fn(usize, &str, &Value) -> Result<Value, ApiError> + Send + 'static) -> Vec<Value> {
+    let home = tmp_home("run");
+    let rows = run_lines_in(&home, input, guard, calls, responder).await;
+    let _ = std::fs::remove_dir_all(&home);
+    rows
+}
+
+async fn run_lines_in(home: &std::path::Path, input: &str, guard: McpGuard, calls: Arc<StdMutex<Vec<(String, Value)>>>, responder: impl Fn(usize, &str, &Value) -> Result<Value, ApiError> + Send + 'static) -> Vec<Value> {
+    run_lines_shared(home, input, Arc::new(Mutex::new(guard)), calls, responder).await
+}
+
+async fn run_lines_shared(home: &std::path::Path, input: &str, guard: Arc<Mutex<McpGuard>>, calls: Arc<StdMutex<Vec<(String, Value)>>>, responder: impl Fn(usize, &str, &Value) -> Result<Value, ApiError> + Send + 'static) -> Vec<Value> {
     let (client, server) = tokio::io::duplex(65536);
     let (r, w) = tokio::io::split(server);
-    let guard = Arc::new(Mutex::new(guard));
+    let env = home.to_str().unwrap().to_string();
     let handle = tokio::spawn(async move {
         let n = std::cell::Cell::new(0usize);
-        run_mcp_io(r, w, guard, move |name: String, args: Value| {
+        run_mcp_io(r, w, guard, Some(&env), move |name: String, args: Value| {
             let idx = n.get();
             n.set(idx + 1);
             calls.lock().unwrap().push((name.clone(), args.clone()));
             let res = responder(idx, &name, &args);
             async move { res }
+        }).await
+    });
+    let (mut cr, mut cw) = tokio::io::split(client);
+    cw.write_all(input.as_bytes()).await.unwrap();
+    cw.shutdown().await.unwrap();
+    let mut out = String::new();
+    cr.read_to_string(&mut out).await.unwrap();
+    handle.await.unwrap().unwrap();
+    out.lines().map(|l| serde_json::from_str(l).expect("stdout 每一行都必须是合法 JSON")).collect()
+}
+
+async fn run_lines_fut_shared(home: &std::path::Path, input: &str, guard: Arc<Mutex<McpGuard>>, calls: Arc<StdMutex<Vec<(String, Value)>>>, responder: impl Fn(usize, String, Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, ApiError>> + Send>> + Send + 'static) -> Vec<Value> {
+    let (client, server) = tokio::io::duplex(65536);
+    let (r, w) = tokio::io::split(server);
+    let env = home.to_str().unwrap().to_string();
+    let handle = tokio::spawn(async move {
+        let n = std::cell::Cell::new(0usize);
+        run_mcp_io(r, w, guard, Some(&env), move |name: String, args: Value| {
+            let idx = n.get();
+            n.set(idx + 1);
+            calls.lock().unwrap().push((name.clone(), args.clone()));
+            responder(idx, name, args)
         }).await
     });
     let (mut cr, mut cw) = tokio::io::split(client);
@@ -249,6 +296,16 @@ fn mcp_subprocess_risk_461_trips_breaker_and_max_requests_clamped() {
                         }
                     }
                     hits2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let req_path = {
+                        let text = String::from_utf8_lossy(&buf).to_string();
+                        text.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string()
+                    };
+                    if req_path.contains("/api/sec/v1/ds") {
+                        let body = "function getdss() { return '1783929625569'; };";
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let _ = stream.write_all(resp.as_bytes());
+                        continue;
+                    }
                     let body = "{\"code\":300012,\"success\":false,\"msg\":\"risk\"}";
                     let resp = format!("HTTP/1.1 461 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                     let _ = stream.write_all(resp.as_bytes());
@@ -266,6 +323,7 @@ fn mcp_subprocess_risk_461_trips_breaker_and_max_requests_clamped() {
         .args(["mcp", "--max-requests", "9999"])
         .env("XHS_HOME", &home)
         .env("XHS_EDITH_BASE_URL_OVERRIDE", format!("http://{addr}"))
+        .env("XHS_DS_BASE_URL_OVERRIDE", format!("http://{addr}/api/sec/v1/ds"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -290,7 +348,7 @@ fn mcp_subprocess_risk_461_trips_breaker_and_max_requests_clamped() {
     assert!(first_text.contains("风控"), "首次风控提示: {first_text}");
     assert!(first_text.chars().count() < 1000);
     let n_hits = hits.load(std::sync::atomic::Ordering::Relaxed);
-    assert!(n_hits >= 1 && n_hits <= 2, "461 后必须熔断，mock server 不应收到后续工具请求，实际请求数={n_hits}");
+    assert!((1..=3).contains(&n_hits), "461 后必须熔断，mock server 不应收到后续工具请求，实际请求数={n_hits}");
     assert_eq!(MIN_INTERVAL_SECS, 3);
     assert_eq!(DEFAULT_MAX_REQUESTS, 100);
     assert_eq!(HARD_MAX_REQUESTS, 500);
@@ -365,3 +423,193 @@ fn mcp_selftest_flag_does_not_trigger_global_selftest() {
     assert!(out.stdout.is_empty(), "mcp --selftest stdout 必须为空");
 }
 
+// ---------- Task 6: throttle_only / ensure_session / 本地预检不扣预算 / 首次 461 熔断 ----------
+
+#[test]
+fn throttle_only_does_not_consume_request_budget() {
+    let mut g = McpGuard::new(2, Duration::from_millis(10));
+    for i in 0..5 {
+        g.throttle_only().unwrap_or_else(|e| panic!("第 {i} 次 throttle_only 应 Ok: {e}"));
+    }
+    // 单次间隔计算应受 min_interval 约束。
+    let mut g1 = McpGuard::new(2, Duration::from_millis(100));
+    assert_eq!(g1.throttle_only().unwrap(), Duration::ZERO);
+    let w = g1.throttle_only().unwrap();
+    assert!(w > Duration::from_millis(20) && w <= Duration::from_millis(100), "第二次 throttle_only 应等待剩余间隔: {w:?}");
+    assert_eq!(g.remaining_requests(), 2, "throttle_only 不得消耗工具请求预算");
+    assert!(g.before_request().is_ok(), "throttle_only 后第 1 次工具请求应可用");
+    assert_eq!(g.remaining_requests(), 1);
+    assert!(g.before_request().is_ok(), "throttle_only 后第 2 次工具请求应可用");
+    assert_eq!(g.remaining_requests(), 0);
+    let err = g.before_request().unwrap_err();
+    assert!(err.contains("预算"), "第 3 次应报预算用尽: {err}");
+}
+
+type ReqLog = Arc<StdMutex<Vec<(String, std::time::Instant)>>>;
+
+fn spawn_routed_mock(user_me_status: u16) -> (String, String, ReqLog, Arc<AtomicBool>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let log: ReqLog = Arc::new(StdMutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let l2 = log.clone();
+    let s2 = stop.clone();
+    std::thread::spawn(move || {
+        while !s2.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    use std::io::{Read, Write};
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                raw.extend_from_slice(&buf[..n]);
+                                if raw.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    let path = text.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
+                    l2.lock().unwrap().push((path.clone(), std::time::Instant::now()));
+                    let (status, reason, body) = if path.contains("/api/sec/v1/ds") || path == "/" {
+                        (200u16, "OK", "function getdss() { return '1783929625569'; };".to_string())
+                    } else if path.contains("/api/sns/web/v2/user/me") {
+                        if user_me_status == 200 {
+                            (200, "OK", json!({"success":true,"data":{"user_id":"mock-user-1"}}).to_string())
+                        } else {
+                            (user_me_status, "Unauthorized", "{\"code\":300012,\"success\":false,\"msg\":\"risk\"}".to_string())
+                        }
+                    } else {
+                        (200, "OK", json!({"success":true,"data":{"items":[]}}).to_string())
+                    };
+                    let resp = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+    });
+    (format!("http://{addr}"), format!("http://{addr}/api/sec/v1/ds"), log, stop)
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn ensure_session_throttles_bootstrap_and_keeps_budget() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (base, ds_url, log, stop) = spawn_routed_mock(200);
+    let home = tmp_home("bootstrap-throttle");
+    let cookies_json = json!({"cookies":[{"name":"a1","value":"test-a1-value"},{"name":"gid","value":"test-gid-value"},{"name":"web_session","value":"test-ws-value"}]}).to_string();
+    std::fs::write(home.join("bin").join("cookies.json"), cookies_json).unwrap();
+    unsafe {
+        std::env::set_var("XHS_EDITH_BASE_URL_OVERRIDE", &base);
+        std::env::set_var("XHS_DS_BASE_URL_OVERRIDE", &ds_url);
+    }
+    let _env = EnvGuard;
+
+    let guard = Arc::new(Mutex::new(McpGuard::new(10, Duration::from_millis(600))));
+    let slot: Arc<Mutex<Option<Session>>> = Arc::new(Mutex::new(None));
+    ensure_session(Some(home.to_str().unwrap()), &slot, &guard).await.expect("ensure_session 应成功");
+    assert_eq!(guard.lock().await.remaining_requests(), 10, "bootstrap 预检不得消耗工具请求预算");
+
+    // 首次 bootstrap 已推进 last_call_at：紧随的工具调用必须等待 min_interval。
+    let wait = guard.lock().await.before_request().unwrap();
+    assert!(wait >= Duration::from_millis(250), "首次 bootstrap 后应立即受 min_interval 约束，wait={wait:?}");
+    tokio::time::sleep(wait).await;
+    {
+        let mut slot_guard = slot.lock().await;
+        let s = slot_guard.as_mut().unwrap();
+        xhs_cli::http::get_api_typed(s, "/api/sns/web/v2/user/me").await.expect("第二次 user/me 应成功");
+    }
+
+    let entries = log.lock().unwrap().clone();
+    let user_me_times: Vec<std::time::Instant> = entries.iter().filter(|(p, _)| p.contains("/api/sns/web/v2/user/me")).map(|(_, t)| *t).collect();
+    assert_eq!(user_me_times.len(), 2, "应收到两次 user/me 请求: {entries:?}");
+    let gap = user_me_times[1].saturating_duration_since(user_me_times[0]);
+    assert!(gap >= Duration::from_millis(300), "bootstrap 与后续工具请求间隔应 >= min_interval - 容差，实际 {gap:?}");
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn missing_token_local_failure_does_not_consume_budget_or_network() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (base, ds_url, log, stop) = spawn_routed_mock(200);
+    let home = tmp_home("no-budget-token");
+    let cookies_json = json!({"cookies":[{"name":"a1","value":"test-a1-value"},{"name":"gid","value":"test-gid-value"}]}).to_string();
+    std::fs::write(home.join("bin").join("cookies.json"), cookies_json).unwrap();
+    unsafe {
+        std::env::set_var("XHS_EDITH_BASE_URL_OVERRIDE", &base);
+        std::env::set_var("XHS_DS_BASE_URL_OVERRIDE", &ds_url);
+    }
+    let _env = EnvGuard;
+
+    let calls = Arc::new(StdMutex::new(Vec::new()));
+    let guard = Arc::new(Mutex::new(McpGuard::new(2, Duration::ZERO)));
+    let input = call_line(1, "read_note_basic", json!({"url_or_id":"68abc1234567890abcdef123456"}));
+    let rows = run_lines_shared(&home, &input, guard.clone(), calls.clone(), |_, _, _| panic!("本地预检失败不应进入 backend")).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["result"]["isError"], true);
+    let text = rows[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("xsec_token") || text.contains("链接"), "提示应说明补 token 或带链接: {text}");
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(guard.lock().await.remaining_requests(), 2, "缺 token 本地预检失败不得扣预算");
+    assert!(log.lock().unwrap().is_empty(), "本地预检失败不得发起任何网络请求");
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn first_bootstrap_461_trips_circuit_and_blocks_followups_without_requests() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (base, ds_url, log, stop) = spawn_routed_mock(461);
+    let home = tmp_home("bootstrap-461");
+    let cookies_json = json!({"cookies":[{"name":"a1","value":"test-a1-value"},{"name":"gid","value":"test-gid-value"},{"name":"web_session","value":"test-ws-value"}]}).to_string();
+    std::fs::write(home.join("bin").join("cookies.json"), cookies_json).unwrap();
+    unsafe {
+        std::env::set_var("XHS_EDITH_BASE_URL_OVERRIDE", &base);
+        std::env::set_var("XHS_DS_BASE_URL_OVERRIDE", &ds_url);
+    }
+    let _env = EnvGuard;
+
+    let calls = Arc::new(StdMutex::new(Vec::new()));
+    let guard = Arc::new(Mutex::new(McpGuard::new(10, Duration::ZERO)));
+    let slot: Arc<Mutex<Option<Session>>> = Arc::new(Mutex::new(None));
+    let slot2 = slot.clone();
+    let guard2 = guard.clone();
+    let home_s = home.to_str().unwrap().to_string();
+    let input = format!(
+        "{}{}",
+        call_line(1, "search_notes", json!({"keyword":"咖啡"})),
+        call_line(2, "search_notes", json!({"keyword":"咖啡"})),
+    );
+    let rows = run_lines_fut_shared(&home, &input, guard.clone(), calls.clone(), move |_, _, _| {
+        let slot = slot2.clone();
+        let guard = guard2.clone();
+        let home = home_s.clone();
+        Box::pin(async move {
+            ensure_session(Some(home.as_str()), &slot, &guard).await?;
+            Ok(json!([]))
+        })
+    }).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["result"]["isError"], true);
+    assert_eq!(rows[1]["result"]["isError"], true);
+    let text1 = rows[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text1.contains("风控") || text1.contains("熔断"), "第二次应被熔断拒绝: {text1}");
+    assert_eq!(calls.lock().unwrap().len(), 1, "熔断后不得再进 backend");
+    assert!(guard.lock().await.is_circuit_open(), "首次 user/me 461 应触发熔断");
+    let entries = log.lock().unwrap().clone();
+    let user_me = entries.iter().filter(|(p, _)| p.contains("/api/sns/web/v2/user/me")).count();
+    assert_eq!(user_me, 1, "熔断后不得再发 user/me: {entries:?}");
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::fs::remove_dir_all(&home);
+}

@@ -52,13 +52,16 @@ impl McpGuard {
         self.circuit_open
     }
 
+    pub fn remaining_requests(&self) -> usize {
+        self.max_requests.saturating_sub(self.used_requests)
+    }
+
     pub fn trip_circuit(&mut self, reason: &str) {
         self.circuit_open = true;
         self.circuit_reason = reason.chars().take(300).collect();
     }
 
-    /// 每次真实工具调用前记账一次：返回调用方需要 sleep 的间隔后再发请求。
-    pub fn before_request(&mut self) -> Result<Duration, String> {
+    fn check_ready_and_schedule(&mut self) -> Result<(Instant, Duration), String> {
         if self.circuit_open {
             return Err(format!(
                 "已触发风控熔断，本进程不再继续发送任何请求（原因：{}）。建议停止调用并稍后人工检查账号与风控状态。",
@@ -83,16 +86,29 @@ impl McpGuard {
         if wait.as_secs_f64() > MAX_QUEUE_WAIT_SECS as f64 {
             return Err(format!("排队超时：距离下次允许请求还需等待 {:.1}s（上限 {}s）", wait.as_secs_f64(), MAX_QUEUE_WAIT_SECS));
         }
+        Ok((scheduled_at, wait))
+    }
+
+    /// 仅做限速（推进 last_call_at 以保持与后续请求的间隔），不消耗工具请求预算。
+    pub fn throttle_only(&mut self) -> Result<Duration, String> {
+        let (scheduled_at, wait) = self.check_ready_and_schedule()?;
+        self.last_call_at = Some(scheduled_at);
+        Ok(wait)
+    }
+
+    /// 每次真实工具调用前记账一次：返回调用方需要 sleep 的间隔后再发请求。
+    pub fn before_request(&mut self) -> Result<Duration, String> {
+        let (scheduled_at, wait) = self.check_ready_and_schedule()?;
         self.used_requests += 1;
         self.last_call_at = Some(scheduled_at);
         Ok(wait)
     }
 
     pub fn record_result<T>(&mut self, res: &Result<T, ApiError>) {
-        if let Err(e) = res {
-            if e.kind == ErrorKind::RiskBlocked {
-                self.trip_circuit(&e.message);
-            }
+        if let Err(e) = res
+            && e.kind == ErrorKind::RiskBlocked
+        {
+            self.trip_circuit(&e.message);
         }
     }
 }
@@ -181,6 +197,7 @@ pub async fn run_mcp_io<R, W, F, Fut>(
     reader: R,
     writer: W,
     guard: Arc<Mutex<McpGuard>>,
+    env: Option<&str>,
     call_tool: F,
 ) -> std::io::Result<()>
 where
@@ -191,6 +208,7 @@ where
 {
     let mut lines = BufReader::new(reader).lines();
     let mut writer = writer;
+    let home_root = resolve_home(env);
     while let Some(line) = lines.next_line().await? {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -231,25 +249,36 @@ where
                             match validate_tool_args(&name, &args) {
                                 Err(msg) => Some(rpc_result(&id, tool_error(&msg))),
                                 Ok(norm_args) => {
-                                    let before = { guard.lock().await.before_request() };
-                                    match before {
-                                        Err(msg) => Some(rpc_result(&id, tool_error(&msg))),
-                                        Ok(wait) => {
-                                            if !wait.is_zero() {
-                                                tokio::time::sleep(wait).await;
-                                            }
-                                            match call_tool(name, norm_args).await {
-                                                Ok(val) => Some(rpc_result(&id, tool_ok(&val))),
-                                                Err(e) => {
-                                                    guard.lock().await.record_result(&Err::<(), ApiError>(e.clone()));
-                                                    let msg = match e.kind {
-                                                        ErrorKind::RiskBlocked => format!("触发风控（已触发熔断，后续工具调用将被拒绝）：{}", e.message),
-                                                        ErrorKind::LoginExpired | ErrorKind::NotLoggedIn => {
-                                                            format!("登录态失效，请先执行 xhs-cli login 重新登录：{}", e.message)
+                                    // 本地预检必须先于 before_request：缺 token 等纯本地失败不占预算、不推进限速。
+                                    let precheck = if name == "read_note_basic" {
+                                        resolve_read_url(&home_root, &norm_args).map(|_| ())
+                                    } else {
+                                        Ok(())
+                                    };
+                                    match precheck {
+                                        Err(e) => Some(rpc_result(&id, tool_error(&e.message))),
+                                        Ok(()) => {
+                                            let before = { guard.lock().await.before_request() };
+                                            match before {
+                                                Err(msg) => Some(rpc_result(&id, tool_error(&msg))),
+                                                Ok(wait) => {
+                                                    if !wait.is_zero() {
+                                                        tokio::time::sleep(wait).await;
+                                                    }
+                                                    match call_tool(name, norm_args).await {
+                                                        Ok(val) => Some(rpc_result(&id, tool_ok(&val))),
+                                                        Err(e) => {
+                                                            guard.lock().await.record_result(&Err::<(), ApiError>(e.clone()));
+                                                            let msg = match e.kind {
+                                                                ErrorKind::RiskBlocked => format!("触发风控（已触发熔断，后续工具调用将被拒绝）：{}", e.message),
+                                                                ErrorKind::LoginExpired | ErrorKind::NotLoggedIn => {
+                                                                    format!("登录态失效，请先执行 xhs-cli login 重新登录：{}", e.message)
+                                                                }
+                                                                ErrorKind::Business => e.message.clone(),
+                                                            };
+                                                            Some(rpc_result(&id, tool_error(&msg)))
                                                         }
-                                                        ErrorKind::Business => e.message.clone(),
-                                                    };
-                                                    Some(rpc_result(&id, tool_error(&msg)))
+                                                    }
                                                 }
                                             }
                                         }
@@ -302,9 +331,35 @@ fn resolve_read_url(home_root: &std::path::Path, args: &Value) -> Result<(String
     Ok((note_id.clone(), url_of(&note_id, &token)))
 }
 
+/// 首次使用时在限速与熔断保护下初始化会话：bootstrap 预检不占工具预算，但受 min_interval 与 record_result 约束。
+pub async fn ensure_session(
+    env: Option<&str>,
+    session_slot: &Arc<Mutex<Option<Session>>>,
+    mcp_guard: &Arc<Mutex<McpGuard>>,
+) -> Result<(), ApiError> {
+    if session_slot.lock().await.is_some() {
+        return Ok(());
+    }
+    let wait = { mcp_guard.lock().await.throttle_only().map_err(business_err)? };
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
+    }
+    let mut guard = session_slot.lock().await;
+    if guard.is_some() {
+        return Ok(());
+    }
+    let mut s = build_session(env).map_err(business_err)?;
+    let res = bootstrap_typed(&mut s).await;
+    mcp_guard.lock().await.record_result(&res);
+    res?;
+    *guard = Some(s);
+    Ok(())
+}
+
 async fn real_call_tool(
     env: Option<&str>,
     session_slot: &Arc<Mutex<Option<Session>>>,
+    guard: &Arc<Mutex<McpGuard>>,
     name: &str,
     args: &Value,
 ) -> Result<Value, ApiError> {
@@ -315,13 +370,9 @@ async fn real_call_tool(
     } else {
         None
     };
-    let mut guard = session_slot.lock().await;
-    if guard.is_none() {
-        let mut s = build_session(env).map_err(business_err)?;
-        bootstrap_typed(&mut s).await?;
-        *guard = Some(s);
-    }
-    let s = guard.as_mut().unwrap();
+    ensure_session(env, session_slot, guard).await?;
+    let mut slot = session_slot.lock().await;
+    let s = slot.as_mut().unwrap();
     match name {
         "search_notes" => {
             let kw = args.get("keyword").and_then(|v| v.as_str()).unwrap_or("");
@@ -364,10 +415,11 @@ pub async fn cmd_mcp(env: Option<&str>, max_requests: usize) -> i32 {
     let guard = Arc::new(Mutex::new(McpGuard::new(max_requests, Duration::from_secs(MIN_INTERVAL_SECS))));
     let sessions: Arc<Mutex<Option<Session>>> = Arc::new(Mutex::new(None));
     let env_owned = env.map(|s| s.to_string());
-    let res = run_mcp_io(tokio::io::stdin(), tokio::io::stdout(), guard, move |name: String, args: Value| {
+    let res = run_mcp_io(tokio::io::stdin(), tokio::io::stdout(), guard.clone(), env, move |name: String, args: Value| {
         let sessions = sessions.clone();
         let env = env_owned.clone();
-        async move { real_call_tool(env.as_deref(), &sessions, &name, &args).await }
+        let guard = guard.clone();
+        async move { real_call_tool(env.as_deref(), &sessions, &guard, &name, &args).await }
     }).await;
     match res {
         Ok(()) => 0,

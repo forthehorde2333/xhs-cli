@@ -47,6 +47,8 @@ fn test_session(root: &Path) -> Session {
         b1_state: b1_reference(1735000000100),
         dsl: None,
         dsllt: None,
+        ds_fetched_at_ms: None,
+        ds_last_attempt_ms: None,
         web_ssk: None,
         client: http::build_client().expect("client"),
     }

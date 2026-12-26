@@ -56,6 +56,8 @@ fn fixed_session() -> Session {
         b1_state: b1_reference(1735000000100),
         dsl: Some("1783929625569".into()),
         dsllt: None,
+        ds_fetched_at_ms: None,
+        ds_last_attempt_ms: None,
         web_ssk: None,
         client: http::build_client().expect("client"),
     }
@@ -224,8 +226,13 @@ fn ds_pair_uses_dsllt_or_null() {
     let mut s = fixed_session();
     s.dsl = Some("1783929625569".into());
     s.dsllt = None;
-    assert_eq!(ds::ds_pair(&mut s).unwrap(), "null;1783929625569");
+    s.ds_fetched_at_ms = Some(xhs_cli::state::now_ms());
+    let first = ds::ds_pair(&mut s).unwrap();
+    let (llt, dsl) = first.split_once(';').expect("dsllt;dsl");
+    assert_eq!(dsl, "1783929625569");
+    let llt: u64 = llt.parse().expect("dsllt 应滚动为时间戳");
     let now = xhs_cli::state::now_ms();
+    assert!(llt + 1000 >= now, "dsllt=None 时应滚动为当前时间: {llt} vs {now}");
     s.dsllt = Some(now);
     assert_eq!(ds::ds_pair(&mut s).unwrap(), format!("{now};1783929625569"));
 }

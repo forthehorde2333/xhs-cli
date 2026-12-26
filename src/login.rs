@@ -361,6 +361,8 @@ fn new_login_session(env: Option<&str>, cookies: Vec<CookiePair>, loadts: u64, w
         b1_state,
         dsl: None,
         dsllt: None,
+        ds_fetched_at_ms: None,
+        ds_last_attempt_ms: None,
         web_ssk: None,
         client,
     })
@@ -408,7 +410,7 @@ impl LoginCtx {
     fn dsl_pair(&mut self, now: u64) -> Result<String, String> {
         if self.session.dsl.is_none() {
             let client = self.session.client.clone();
-            let dsl = ds::fetch_dsl_with_client(&client)?;
+            let dsl = ds::fetch_dsl_with_client_and_ua(&client, &self.session.user_agent.clone())?;
             self.session.dsl = Some(dsl);
         }
         let dsl = self.session.dsl.clone().unwrap_or_default();

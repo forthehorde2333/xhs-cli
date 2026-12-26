@@ -27,6 +27,8 @@ pub struct Session {
     pub b1_state: B1Options,
     pub dsl: Option<String>,
     pub dsllt: Option<u64>,
+    pub ds_fetched_at_ms: Option<u64>,
+    pub ds_last_attempt_ms: Option<u64>,
     pub web_ssk: Option<String>,
     pub client: wreq::Client,
 }
@@ -102,6 +104,8 @@ pub fn build_session(env: Option<&str>) -> Result<Session, String> {
         b1_state,
         dsl: None,
         dsllt: None,
+        ds_fetched_at_ms: None,
+        ds_last_attempt_ms: None,
         web_ssk: None,
         client,
     })
@@ -210,4 +214,3 @@ pub async fn bootstrap_typed(session: &mut Session) -> Result<(), crate::error::
     session.user_id = Some(uid.to_string());
     Ok(())
 }
-

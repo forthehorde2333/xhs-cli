@@ -101,3 +101,59 @@ fn concurrent_save_search_tokens_produces_valid_complete_json() {
     let _ = std::fs::remove_dir_all(&*home);
 }
 
+// ---------- Task 6: 锁超时、陈旧锁恢复与属主 Drop 校验 ----------
+
+#[test]
+fn stale_lock_with_old_mtime_is_recovered_quickly() {
+    let home = tmp_home("stale-lock");
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let lock = bin.join("xsec_index.lock");
+    std::fs::write(&lock, "dead-owner").unwrap();
+    let f = std::fs::OpenOptions::new().write(true).open(&lock).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+    f.set_modified(old).unwrap();
+    drop(f);
+
+    let start = std::time::Instant::now();
+    save_search_tokens(&home, &[row("note-stale", "tok-stale")]).expect("陈旧锁应被清理并成功写入");
+    let elapsed = start.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(1), "陈旧锁恢复应远小于 3.5s 超时，实际 {elapsed:?}");
+    assert_eq!(lookup_token(&home, "note-stale").as_deref(), Some("tok-stale"));
+    assert!(!lock.exists(), "正常释放后锁文件应被清理");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fresh_held_lock_times_out_after_about_3_5s() {
+    let home = tmp_home("lock-timeout");
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let lock = bin.join("xsec_index.lock");
+    std::fs::write(&lock, "other-owner").unwrap();
+    // 模拟活跃持锁者不断刷新锁新鲜度（mtime），使锁在 3.5s 等待期间不成为陈旧锁。
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let lock2 = lock.clone();
+    let keeper = std::thread::spawn(move || {
+        while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&lock2) {
+                let _ = f.set_modified(std::time::SystemTime::now());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    });
+
+    let start = std::time::Instant::now();
+    let err = save_search_tokens(&home, &[row("note-timeout", "tok")]).unwrap_err();
+    let elapsed = start.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = keeper.join();
+    assert!(err.contains("超时") && err.contains("锁"), "超时错误文案: {err}");
+    assert!(elapsed >= std::time::Duration::from_millis(3_200), "应等待接近 3.5s 超时，实际 {elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(6), "不应远超 3.5s 超时，实际 {elapsed:?}");
+    assert!(lock.exists(), "超时不应误删他人的新鲜锁");
+    assert_eq!(std::fs::read_to_string(&lock).unwrap().trim(), "other-owner");
+    assert!(load_index(&home).is_empty());
+    let _ = std::fs::remove_dir_all(&home);
+}
