@@ -62,13 +62,17 @@ impl McpGuard {
     }
 
     fn check_ready_and_schedule(&mut self) -> Result<(Instant, Duration), String> {
+        self.check_ready_and_schedule_inner(true)
+    }
+
+    fn check_ready_and_schedule_inner(&mut self, check_budget: bool) -> Result<(Instant, Duration), String> {
         if self.circuit_open {
             return Err(format!(
                 "已触发风控熔断，本进程不再继续发送任何请求（原因：{}）。建议停止调用并稍后人工检查账号与风控状态。",
                 self.circuit_reason
             ));
         }
-        if self.used_requests >= self.max_requests {
+        if check_budget && self.used_requests >= self.max_requests {
             return Err(format!(
                 "MCP 请求预算已用尽（{}/{}），本进程拒绝继续调用工具。",
                 self.used_requests, self.max_requests
@@ -92,6 +96,14 @@ impl McpGuard {
     /// 仅做限速（推进 last_call_at 以保持与后续请求的间隔），不消耗工具请求预算。
     pub fn throttle_only(&mut self) -> Result<Duration, String> {
         let (scheduled_at, wait) = self.check_ready_and_schedule()?;
+        self.last_call_at = Some(scheduled_at);
+        Ok(wait)
+    }
+
+    /// bootstrap 专用限速：与 `throttle_only` 相同地检查熔断与排队上限并推进 `last_call_at`，
+    /// 但跳过工具请求预算判断，避免 `max_requests == 1` 时唯一一次工具调用先耗尽预算后无法初始化会话。
+    pub fn throttle_for_bootstrap(&mut self) -> Result<Duration, String> {
+        let (scheduled_at, wait) = self.check_ready_and_schedule_inner(false)?;
         self.last_call_at = Some(scheduled_at);
         Ok(wait)
     }
@@ -340,7 +352,7 @@ pub async fn ensure_session(
     if session_slot.lock().await.is_some() {
         return Ok(());
     }
-    let wait = { mcp_guard.lock().await.throttle_only().map_err(business_err)? };
+    let wait = { mcp_guard.lock().await.throttle_for_bootstrap().map_err(business_err)? };
     if !wait.is_zero() {
         tokio::time::sleep(wait).await;
     }

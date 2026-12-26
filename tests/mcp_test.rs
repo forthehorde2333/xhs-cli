@@ -613,3 +613,86 @@ async fn first_bootstrap_461_trips_circuit_and_blocks_followups_without_requests
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn bootstrap_succeeds_when_tool_budget_is_exhausted() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (base, ds_url, log, stop) = spawn_routed_mock(200);
+    let home = tmp_home("bootstrap-max1");
+    let cookies_json = json!({"cookies":[{"name":"a1","value":"test-a1-value"},{"name":"gid","value":"test-gid-value"},{"name":"web_session","value":"test-ws-value"}]}).to_string();
+    std::fs::write(home.join("bin").join("cookies.json"), cookies_json).unwrap();
+    unsafe {
+        std::env::set_var("XHS_EDITH_BASE_URL_OVERRIDE", &base);
+        std::env::set_var("XHS_DS_BASE_URL_OVERRIDE", &ds_url);
+    }
+    let _env = EnvGuard;
+
+    // 直接调 ensure_session：工具预算已用满（1/1）时 bootstrap 仍必须成功且不再扣预算。
+    let guard = Arc::new(Mutex::new(McpGuard::new(1, Duration::from_millis(200))));
+    assert!(guard.lock().await.before_request().is_ok(), "唯一一次工具请求应记账成功");
+    assert_eq!(guard.lock().await.remaining_requests(), 0);
+    let slot: Arc<Mutex<Option<Session>>> = Arc::new(Mutex::new(None));
+    let start = std::time::Instant::now();
+    ensure_session(Some(home.to_str().unwrap()), &slot, &guard).await.expect("预算用满时 ensure_session 仍应成功 bootstrap");
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(100), "预算用满时 bootstrap 仍应受 min_interval 限速，实际 {elapsed:?}");
+    assert!(slot.lock().await.is_some(), "bootstrap 成功后 session 必须就位");
+    assert_eq!(guard.lock().await.remaining_requests(), 0, "bootstrap 不得改变工具预算");
+    let err = guard.lock().await.throttle_only().unwrap_err();
+    assert!(err.contains("预算"), "预算用满后 throttle_only 必须仍报预算错误: {err}");
+    let entries = log.lock().unwrap().clone();
+    assert!(entries.iter().any(|(p, _)| p.contains("/api/sns/web/v2/user/me")), "bootstrap 应真实请求 user/me: {entries:?}");
+
+    // 熔断仍然约束 bootstrap：即使预算用满也必须拒绝。
+    let open_guard = Arc::new(Mutex::new(McpGuard::new(1, Duration::ZERO)));
+    open_guard.lock().await.trip_circuit("test circuit");
+    let slot2: Arc<Mutex<Option<Session>>> = Arc::new(Mutex::new(None));
+    let err = ensure_session(Some(home.to_str().unwrap()), &slot2, &open_guard).await.unwrap_err();
+    assert!(err.message.contains("熔断") || err.message.contains("风控"), "熔断应约束 bootstrap: {}", err.message);
+    assert!(slot2.lock().await.is_none(), "熔断时不得建立 session");
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn max_requests_one_via_run_mcp_io_bootstraps() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (base, ds_url, _log, stop) = spawn_routed_mock(200);
+    let home = tmp_home("max1-e2e");
+    let cookies_json = json!({"cookies":[{"name":"a1","value":"test-a1-value"},{"name":"gid","value":"test-gid-value"},{"name":"web_session","value":"test-ws-value"}]}).to_string();
+    std::fs::write(home.join("bin").join("cookies.json"), cookies_json).unwrap();
+    unsafe {
+        std::env::set_var("XHS_EDITH_BASE_URL_OVERRIDE", &base);
+        std::env::set_var("XHS_DS_BASE_URL_OVERRIDE", &ds_url);
+    }
+    let _env = EnvGuard;
+
+    let calls = Arc::new(StdMutex::new(Vec::new()));
+    let guard = Arc::new(Mutex::new(McpGuard::new(1, Duration::ZERO)));
+    let slot: Arc<Mutex<Option<Session>>> = Arc::new(Mutex::new(None));
+    let input = format!("{}{}", call_line(1, "search_notes", json!({"keyword":"咖啡"})), call_line(2, "search_notes", json!({"keyword":"咖啡"})));
+    let slot2 = slot.clone();
+    let guard2 = guard.clone();
+    let home_s = home.to_str().unwrap().to_string();
+    let rows = run_lines_fut_shared(&home, &input, guard.clone(), calls.clone(), move |_, _, _| {
+        let slot = slot2.clone();
+        let guard = guard2.clone();
+        let home = home_s.clone();
+        Box::pin(async move {
+            ensure_session(Some(home.as_str()), &slot, &guard).await?;
+            Ok(json!([]))
+        })
+    }).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["result"]["isError"], false, "max_requests=1 的唯一工具调用必须成功: {}", rows[0]);
+    assert_eq!(calls.lock().unwrap().len(), 1, "唯一预算只允许一次工具调用");
+    assert_eq!(guard.lock().await.remaining_requests(), 0);
+    assert_eq!(rows[1]["result"]["isError"], true, "第二次工具调用应被预算拒绝");
+    let text2 = rows[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text2.contains("预算"), "第二次应报预算用尽: {text2}");
+    assert!(slot.lock().await.is_some(), "首次调用应完成 bootstrap");
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::fs::remove_dir_all(&home);
+}
