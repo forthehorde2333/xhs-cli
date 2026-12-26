@@ -117,6 +117,7 @@ pub fn scrub_url(text: &str, url: &str, safe: &str) -> String {
 }
 
 /// 解析 Set-Cookie 响应头为 (name, value) 列表。
+/// 值空或属性含 `max-age=0`（大小写/空白容错）时返回 `(name, "")` 表示删除。
 pub fn parse_set_cookies(values: &[&str]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for v in values {
@@ -124,7 +125,19 @@ pub fn parse_set_cookies(values: &[&str]) -> Vec<(String, String)> {
         if let Some((name, value)) = first.split_once('=') {
             let name = name.trim();
             if !name.is_empty() {
-                out.push((name.to_string(), value.trim().to_string()));
+                let value = value.trim();
+                let max_age_zero = v.to_ascii_lowercase().split(';').any(|seg| {
+                    seg.trim()
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect::<String>()
+                        == "max-age=0"
+                });
+                if value.is_empty() || max_age_zero {
+                    out.push((name.to_string(), String::new()));
+                } else {
+                    out.push((name.to_string(), value.to_string()));
+                }
             }
         }
     }

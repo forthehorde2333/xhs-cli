@@ -134,21 +134,11 @@ pub fn map_note(v: &Value) -> Option<Note> {
                 .collect::<Vec<String>>()
         })
         .unwrap_or_default();
-    let tags: Vec<String> = card
-        .get("tag_list")
-        .and_then(|t| t.as_array())
-        .map(|list| {
-            list.iter()
-                .filter_map(|item| {
-                    item.as_object()
-                        .and_then(|o| o.get("name").and_then(|n| n.as_str()))
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string())
-                })
-                .collect::<Vec<String>>()
-        })
-        .or_else(|| {
-            card.get("hash_tag").and_then(|t| t.as_array()).map(|list| {
+    // 先取 tag_list 的非空 name 列表；为空（含数组为空或全被过滤）再回退 hash_tag；均空则 []。
+    let tag_names = |key: &str| -> Vec<String> {
+        card.get(key)
+            .and_then(|t| t.as_array())
+            .map(|list| {
                 list.iter()
                     .filter_map(|item| {
                         item.as_object()
@@ -158,8 +148,12 @@ pub fn map_note(v: &Value) -> Option<Note> {
                     })
                     .collect::<Vec<String>>()
             })
-        })
-        .unwrap_or_default();
+            .unwrap_or_default()
+    };
+    let mut tags = tag_names("tag_list");
+    if tags.is_empty() {
+        tags = tag_names("hash_tag");
+    }
     Some(Note {
         title: text_of(card.get("title")).trim().to_string(),
         desc: text_of(card.get("desc")).trim().to_string(),

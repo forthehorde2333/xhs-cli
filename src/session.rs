@@ -1,6 +1,6 @@
 //! 会话状态：cookies、host cookies、签名上下文与 bootstrap。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::config::{CookiePair, Paths, cookie_header, read_cookies, resolve_paths};
 use crate::http;
@@ -134,20 +134,36 @@ impl Session {
     }
 
     /// 共享在前、host 表在后；host 规范化为小写、去首点、trim。
+    /// host 表同名项覆盖共享表（结果 = 共享表过滤掉 host 已有名字 + host 列表），acw_tc 仍在末尾。
     pub fn host_cookie_list(&self, host: &str, shared: &[CookiePair]) -> Vec<CookiePair> {
         let key = normalize_host(host);
-        let mut out = shared.to_vec();
-        if let Some(list) = self.host_cookies.get(&key) {
-            out.extend(list.iter().cloned());
-        }
+        let Some(list) = self.host_cookies.get(&key) else {
+            return shared.to_vec();
+        };
+        let host_names: HashSet<&str> = list.iter().map(|c| c.name.as_str()).collect();
+        let mut out: Vec<CookiePair> = shared
+            .iter()
+            .filter(|c| !host_names.contains(c.name.as_str()))
+            .cloned()
+            .collect();
+        out.extend(list.iter().cloned());
         out
     }
 }
 
-/// 合并响应 Set-Cookie：acw_tc 入 host 表，其余入扁平表（保序，已存在原地更新）。
+/// 合并响应 Set-Cookie：值空表示删除（从共享表与所有 host 表移除同名项）；
+/// acw_tc 只入 host 表；其余普通 cookie 入共享表并从所有 host 表移除同名项（保证两表交集为空）。
+/// 只改内存，绝不写盘。
 pub fn merge_response_cookies(session: &mut Session, resp_cookies: &[(String, String)], host: &str) {
     let key = normalize_host(host);
     for (name, value) in resp_cookies {
+        if value.is_empty() {
+            session.cookies.retain(|c| &c.name != name);
+            for list in session.host_cookies.values_mut() {
+                list.retain(|c| &c.name != name);
+            }
+            continue;
+        }
         if name == "acw_tc" {
             session.cookies.retain(|c| c.name != "acw_tc");
             let list = session.host_cookies.entry(key.clone()).or_default();
@@ -159,13 +175,18 @@ pub fn merge_response_cookies(session: &mut Session, resp_cookies: &[(String, St
                     value: value.clone(),
                 });
             }
-        } else if let Some(existing) = session.cookies.iter_mut().find(|c| &c.name == name) {
-            existing.value = value.clone();
         } else {
-            session.cookies.push(CookiePair {
-                name: name.clone(),
-                value: value.clone(),
-            });
+            for list in session.host_cookies.values_mut() {
+                list.retain(|c| &c.name != name);
+            }
+            if let Some(existing) = session.cookies.iter_mut().find(|c| &c.name == name) {
+                existing.value = value.clone();
+            } else {
+                session.cookies.push(CookiePair {
+                    name: name.clone(),
+                    value: value.clone(),
+                });
+            }
         }
     }
 }

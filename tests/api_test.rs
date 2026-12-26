@@ -197,6 +197,68 @@ fn map_note_image_url_fallbacks_and_empty() {
 }
 
 #[test]
+fn map_note_tags_falls_back_to_hash_tag_when_tag_list_empty() {
+    let v = serde_json::json!({
+        "success": true,
+        "data": {"items": [{
+            "note_card": {
+                "title": "t",
+                "tag_list": [],
+                "hash_tag": [{"name": "a"}, {"name": "b"}]
+            }
+        }]}
+    });
+    let note = map_note(&v).expect("note");
+    assert_eq!(note.tags, vec!["a", "b"]);
+}
+
+#[test]
+fn map_note_tags_prefers_tag_list_and_filters_empty_names() {
+    let v = serde_json::json!({
+        "success": true,
+        "data": {"items": [{
+            "note_card": {
+                "title": "t",
+                "tag_list": [{"name": "t1"}, {"name": ""}, {"name": null}, {}, {"name": "t2"}],
+                "hash_tag": [{"name": "h"}]
+            }
+        }]}
+    });
+    let note = map_note(&v).expect("note");
+    assert_eq!(note.tags, vec!["t1", "t2"]);
+}
+
+#[test]
+fn map_note_tags_only_empty_names_in_tag_list_falls_back_to_hash_tag() {
+    let v = serde_json::json!({
+        "success": true,
+        "data": {"items": [{
+            "note_card": {
+                "title": "t",
+                "tag_list": [{"name": ""}, {}],
+                "hash_tag": [{"name": "h1"}, {"name": ""}, {"name": "h2"}]
+            }
+        }]}
+    });
+    let note = map_note(&v).expect("note");
+    assert_eq!(note.tags, vec!["h1", "h2"]);
+}
+
+#[test]
+fn map_note_tags_empty_when_both_absent_or_empty() {
+    let v = serde_json::json!({"data": {"items": [{"note_card": {"title": "t", "tag_list": [], "hash_tag": []}}]}});
+    let note = map_note(&v).expect("note");
+    assert!(note.tags.is_empty());
+    let v2 = serde_json::json!({"data": {"items": [{"note_card": {"title": "t"}}]}});
+    let note2 = map_note(&v2).expect("note");
+    assert!(note2.tags.is_empty());
+    // 仅 hash_tag 有值
+    let v3 = serde_json::json!({"data": {"items": [{"note_card": {"title": "t", "hash_tag": [{"name": "h"}]}}]}});
+    let note3 = map_note(&v3).expect("note");
+    assert_eq!(note3.tags, vec!["h"]);
+}
+
+#[test]
 fn map_comments_sorted_desc_stable_with_subs() {
     let raw = r#"{
         "success": true,
