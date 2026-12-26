@@ -258,6 +258,68 @@ fn map_note_tags_empty_when_both_absent_or_empty() {
     assert_eq!(note3.tags, vec!["h"]);
 }
 
+// Task 8 Step 3: map_note tags 组合属性测试（固定 seed xorshift，≥500 组）
+#[test]
+fn map_note_tags_combination_property() {
+    let mut state: u64 = 0x0BAD_5EED_1234_9876;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    fn make_tags(shape: u64, next: &mut impl FnMut() -> u64) -> serde_json::Value {
+        match shape % 5 {
+            0 => serde_json::Value::Null,
+            1 => serde_json::json!([]),
+            2 => serde_json::json!([{"name": ""}, {}]),
+            3 => {
+                let n = (next() % 3 + 1) as usize;
+                serde_json::Value::Array((0..n).map(|i| serde_json::json!({"name": format!("t{i}")})).collect())
+            }
+            _ => {
+                let n = (next() % 3 + 1) as usize;
+                let mut arr = vec![serde_json::json!({"name": ""})];
+                for i in 0..n {
+                    arr.push(serde_json::json!({"name": format!("h{i}")}));
+                }
+                serde_json::Value::Array(arr)
+            }
+        }
+    }
+    for iter in 0..600 {
+        let tl_shape = next() % 5;
+        let ht_shape = next() % 5;
+        let tag_list = make_tags(tl_shape, &mut next);
+        let hash_tag = make_tags(ht_shape, &mut next);
+        let mut card = serde_json::Map::new();
+        card.insert("title".into(), serde_json::json!("t"));
+        if !tag_list.is_null() {
+            card.insert("tag_list".into(), tag_list.clone());
+        }
+        if !hash_tag.is_null() {
+            card.insert("hash_tag".into(), hash_tag.clone());
+        }
+        let v = serde_json::json!({"success": true, "data": {"items": [{"note_card": card}]}});
+        let note = map_note(&v).unwrap_or_else(|| panic!("iter={iter} map_note 应成功"));
+        let names = |x: &serde_json::Value| -> Vec<String> {
+            x.as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|it| it.get("name").and_then(|n| n.as_str()))
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let from_tl = names(&tag_list);
+        let from_ht = names(&hash_tag);
+        let expected = if !from_tl.is_empty() { from_tl } else { from_ht };
+        assert_eq!(note.tags, expected, "iter={iter} tag_list={tag_list} hash_tag={hash_tag}");
+    }
+}
+
 #[test]
 fn map_comments_sorted_desc_stable_with_subs() {
     let raw = r#"{

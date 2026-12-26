@@ -199,6 +199,8 @@ fn run_bin_isolated(tag: &str, args: &[&str], counter: &ConnCounter) -> (i32, St
         .env("XHS_EDITH_BASE_URL_OVERRIDE", &base)
         .env("XHS_ROS_BASE_URL_OVERRIDE", &base)
         .env("XHS_DS_BASE_URL_OVERRIDE", &base)
+        // 让 edit 的步间随机等待归零（仅测试覆盖，不影响其他命令）。
+        .env("XHS_EDIT_STEP_DELAY_MS", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -336,4 +338,197 @@ fn subprocess_search_non_numeric_count_exits_2_without_network() {
 
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(counter.count.load(Ordering::Relaxed), 0, "参数错误不得产生任何网络连接");
+}
+
+// ---------- Task 8 Step 2: 写命令安全闸子进程黑盒矩阵 ----------
+
+fn sample_png_bytes() -> Vec<u8> {
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, b'I', b'H', b'D', b'R'];
+    png.extend_from_slice(&640u32.to_be_bytes());
+    png.extend_from_slice(&480u32.to_be_bytes());
+    png
+}
+
+#[test]
+fn subprocess_write_command_safety_gate_matrix_zero_network() {
+    let counter = ConnCounter::spawn();
+    let img_dir = std::env::temp_dir().join(format!("xhs-cli-gate-img-{}", std::process::id()));
+    std::fs::create_dir_all(&img_dir).unwrap();
+    let img = img_dir.join("a.png");
+    std::fs::write(&img, sample_png_bytes()).unwrap();
+    let img_s = img.to_string_lossy().to_string();
+    let img_arg = img_s.as_str();
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["comment", "123", "--text=--yes"],
+        vec!["delete-comment", "123", "456"],
+        vec!["like", "123", "--undo"],
+        vec!["fav", "123"],
+        vec!["like-comment", "123", "456"],
+        vec!["post", "--title=--yes", "--text", "hi", "--img", img_arg],
+        vec!["upload", img_arg],
+    ];
+    for args in &cases {
+        let (code, stdout, stderr) = run_bin_isolated("gate", args, &counter);
+        assert_eq!(code, 0, "args={args:?} stdout={stdout} stderr={stderr}");
+        let v: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("args={args:?} 非 JSON stdout={stdout} err={e}"));
+        assert_eq!(v["dry_run"], serde_json::Value::Bool(true), "args={args:?} stdout={stdout}");
+        assert!(stdout.contains("\"dry_run\":true"), "args={args:?} stdout={stdout}");
+    }
+    // 非法参数组合：空格形式缺值、未知 flag 必须退出 2 且 0 连接。
+    let bad_cases: Vec<Vec<&str>> = vec![
+        vec!["comment", "123", "--text", "--yes"],
+        vec!["delete-comment", "123", "456", "--reply=--yes"],
+        vec!["like", "123", "--bogus"],
+        vec!["post", "--title=--yes", "--text", "--private", "--img", img_arg],
+        vec!["post", "--title=--yes", "--text", "hi", "--img", "--private"],
+    ];
+    for args in &bad_cases {
+        let (code, stdout, stderr) = run_bin_isolated("gate-bad", args, &counter);
+        assert_eq!(code, 2, "args={args:?} stdout={stdout} stderr={stderr}");
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(counter.count.load(Ordering::Relaxed), 0, "安全闸 dry-run 与参数错误均不得产生任何网络连接");
+    let _ = std::fs::remove_dir_all(&img_dir);
+}
+
+// ---------- Task 8 Step 2 例外：edit dry-run 只允许只读原稿预览 ----------
+
+struct EditReadMock {
+    port: u16,
+    requests: Arc<std::sync::Mutex<Vec<String>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for EditReadMock {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn spawn_edit_readonly_mock() -> EditReadMock {
+    use std::io::{Read, Write};
+    use std::sync::Mutex;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec = requests.clone();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let s2 = stop.clone();
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !s2.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).ok();
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut content_len = 0usize;
+                    loop {
+                        match stream.read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                                    for line in head.lines() {
+                                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                    if buf.len() >= pos + 4 + content_len { break; }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let mut parts = text.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let target = parts.next().unwrap_or("");
+                    let path = target.split('?').next().unwrap_or("").to_string();
+                    rec.lock().unwrap().push(format!("{method} {path}"));
+                    let body = if path.ends_with("/user/me") {
+                        r#"{"code":0,"success":true,"data":{"user_id":"me-user-1"}}"#.to_string()
+                    } else if path == "/" || path.contains("/ds") {
+                        // ds 接口（XHS_DS_BASE_URL_OVERRIDE 直接指向本 mock 根路径）
+                        "function getdss() { return '1700000000000'; };".to_string()
+                    } else if path.ends_with("/postgw/note/detail") {
+                        r#"{"code":0,"success":true,"data":{"id":"123","type":"normal","title":"原标题","desc":"原正文","images_list":[{"fileid":"f1","width":800,"height":600}],"hash_tag":[],"privacy":{"type":0,"op_type":1}}}"#.to_string()
+                    } else if path.ends_with("/postgw/note/business_bind") {
+                        r#"{"code":0,"success":true,"data":{"version":1,"noteId":0,"optionRelationList":[]}}"#.to_string()
+                    } else {
+                        r#"{"code":0,"success":true,"data":{}}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(), body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    });
+    EditReadMock { port, requests, stop }
+}
+
+fn run_bin_against_edit_mock(tag: &str, args: &[&str], port: u16) -> (i32, String, String) {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let home = std::env::temp_dir().join(format!(
+        "xhs-cli-editgate-{}-{}-{}",
+        std::process::id(),
+        tag,
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    std::fs::write(
+        home.join("bin/cookies.json"),
+        r#"{"cookies":[{"name":"a1","value":"dummy-a1"},{"name":"web_session","value":"dummy"},{"name":"gid","value":"dummy-gid"}]}"#,
+    ).unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+    let out = Command::new(env!("CARGO_BIN_EXE_xhs-cli"))
+        .args(args)
+        .env("XHS_HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("HOME", &home)
+        .env("XHS_EDITH_BASE_URL_OVERRIDE", &base)
+        .env("XHS_ROS_BASE_URL_OVERRIDE", &base)
+        .env("XHS_DS_BASE_URL_OVERRIDE", &base)
+        .env("XHS_EDIT_STEP_DELAY_MS", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&home).ok();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn subprocess_edit_dry_run_title_yes_only_reads_original() {
+    let mock = spawn_edit_readonly_mock();
+    let (code, stdout, stderr) = run_bin_against_edit_mock("edit-dry", &["edit", "123", "--title=--yes"], mock.port);
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("非 JSON stdout={stdout} err={e}"));
+    assert_eq!(v["dry_run"], serde_json::Value::Bool(true), "stdout={stdout}");
+    assert_eq!(v["after_preview"]["common"]["title"], "--yes", "v={v}");
+    let reqs = mock.requests.lock().unwrap().clone();
+    for r in &reqs {
+        assert!(r.starts_with("GET "), "edit dry-run 只允许只读 GET，实际: {r}（全部: {reqs:?}）");
+        let path = r.strip_prefix("GET ").unwrap_or("");
+        assert!(
+            path.ends_with("/user/me") || path == "/" || path.contains("/ds") || path.ends_with("/postgw/note/detail") || path.ends_with("/postgw/note/business_bind"),
+            "edit dry-run 只允许 user/me、ds、note/detail、note/business_bind 只读 GET，实际: {r}（全部: {reqs:?}）"
+        );
+        assert!(!path.contains("/spectrum/"), "edit dry-run 不得上传图片: {r}");
+    }
+    assert!(reqs.iter().any(|r| r.ends_with("/postgw/note/detail")), "应读取原稿 detail: {reqs:?}");
+    assert!(reqs.iter().any(|r| r.ends_with("/postgw/note/business_bind")), "应读取 business_bind: {reqs:?}");
+    assert!(!reqs.iter().any(|r| r.starts_with("PUT ")), "edit dry-run 不得发 PUT: {reqs:?}");
 }

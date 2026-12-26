@@ -261,3 +261,104 @@ async fn put_5xx_json_body_gets_uncertain_prefix() {
     assert_eq!(mock.requests.lock().unwrap().len(), 1, "PUT 必须只发一次");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------- Task 8 Step 1: PUT 结果不确定矩阵（status × body） ----------
+
+const PUT_UPDATE_API: &str = "/web_api/sns/capa/postgw/note/update";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpectedPut {
+    Ok,
+    Err { kind: ErrorKind, exit: i32, uncertain: bool },
+}
+
+/// 与 classify_response + send_creator_typed 的 PUT 包装规则同构的期望模型：
+/// - 461/471 或 code 300012/300015 → RiskBlocked（退出码 5），无 UNCERTAIN_PUT；
+/// - code -100 → LoginExpired（退出码 3），无 UNCERTAIN_PUT；
+/// - Business Err 且（status>=500 或 2xx 非 JSON）→ 带 UNCERTAIN_PUT 前缀；
+/// - 400 或 2xx 合法 JSON 业务失败 → Business 无前缀。
+fn expected_put_outcome(status: u16, body: &str) -> ExpectedPut {
+    // RFC 9110：204 No Content 不允许携带消息体，HTTP 客户端会丢弃服务端误发的 body，
+    // 因此服务端实际被观察到的响应体为空（按「2xx 非 JSON → UNCERTAIN_PUT」处理）。
+    let body = if status == 204 { "" } else { body };
+    if status == 461 || status == 471 {
+        return ExpectedPut::Err { kind: ErrorKind::RiskBlocked, exit: 5, uncertain: false };
+    }
+    let parsed: Option<serde_json::Value> = serde_json::from_str(body).ok();
+    if let Some(v) = &parsed {
+        let code = v.get("code").and_then(|c| c.as_i64());
+        if code == Some(-100) {
+            return ExpectedPut::Err { kind: ErrorKind::LoginExpired, exit: 3, uncertain: false };
+        }
+        if code == Some(300012) || code == Some(300015) {
+            return ExpectedPut::Err { kind: ErrorKind::RiskBlocked, exit: 5, uncertain: false };
+        }
+        let success = v.get("success").and_then(|s| s.as_bool());
+        let is_err_status = matches!(v.get("status").and_then(|s| s.as_str()), Some("error" | "fail" | "failed"));
+        let failed = success == Some(false) || is_err_status || (code.is_some() && code != Some(0));
+        if failed {
+            return ExpectedPut::Err { kind: ErrorKind::Business, exit: 1, uncertain: status >= 500 };
+        }
+    }
+    if !(200..300).contains(&status) {
+        return ExpectedPut::Err { kind: ErrorKind::Business, exit: 1, uncertain: status >= 500 };
+    }
+    match parsed {
+        Some(_) => ExpectedPut::Ok,
+        None => ExpectedPut::Err { kind: ErrorKind::Business, exit: 1, uncertain: true },
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn put_uncertainty_matrix_status_by_body() {
+    let _lock = ENV_LOCK.lock().await;
+    const STATUSES: [&str; 9] = [
+        "200 OK",
+        "204 No Content",
+        "400 Bad Request",
+        "461 Unauthorized",
+        "471 Login required",
+        "500 Internal Server Error",
+        "502 Bad Gateway",
+        "503 Service Unavailable",
+        "599 Custom",
+    ];
+    const BODIES: [&str; 7] = [
+        "",
+        "<html>",
+        "{broken",
+        "{\"code\":0,\"success\":true}",
+        "{\"code\":-100,\"success\":false}",
+        "{\"code\":300012}",
+        "{\"code\":-1,\"success\":false,\"msg\":\"中文🙂\"}",
+    ];
+    for status_line in STATUSES {
+        let status: u16 = status_line.split_whitespace().next().unwrap().parse().unwrap();
+        for (bi, body) in BODIES.iter().enumerate() {
+            let mock = spawn_mock(status_line, "", body);
+            let _g = set_base_url_override(&mock.base_url);
+            let (mut s, dir) = make_session(&format!("matrix-{status}-{bi}"));
+            let res = put_api_typed(&mut s, PUT_UPDATE_API, "{}").await;
+            let req_count = mock.requests.lock().unwrap().len();
+            assert_eq!(req_count, 1, "status={status} body={body:?} PUT 次数应恒为 1（不重试）");
+            let expected = expected_put_outcome(status, body);
+            match (&res, expected) {
+                (Ok(v), ExpectedPut::Ok) => {
+                    assert_eq!(v["code"], 0, "status={status} body={body:?} v={v}");
+                }
+                (Ok(v), _) => panic!("status={status} body={body:?} 期望 Err 却 Ok: {v}"),
+                (Err(_), ExpectedPut::Ok) => panic!("status={status} body={body:?} 期望 Ok 却 Err"),
+                (Err(e), ExpectedPut::Err { kind, exit, uncertain }) => {
+                    assert_eq!(e.kind, kind, "status={status} body={body:?} message={}", e.message);
+                    assert_eq!(exit_code_of(e), exit, "status={status} body={body:?} message={}", e.message);
+                    let has_prefix = e.message.starts_with("UNCERTAIN_PUT: ");
+                    assert_eq!(has_prefix, uncertain, "status={status} body={body:?} message={}", e.message);
+                    if kind == ErrorKind::RiskBlocked || kind == ErrorKind::LoginExpired {
+                        assert!(!has_prefix, "风控/登录错误绝不得带 UNCERTAIN_PUT: status={status} body={body:?} message={}", e.message);
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}

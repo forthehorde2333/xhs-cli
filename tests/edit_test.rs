@@ -183,6 +183,57 @@ fn merge_rejects_title_over_20_chars_and_empty_title() {
     assert!(validate_edit_opts(&opts3).is_ok());
 }
 
+// Task 8 Step 3: P2a 长度边界矩阵（CJK/emoji/ASCII 在 19/20/21 与 999/1000/1001 边界）
+#[test]
+fn merge_p2a_length_boundaries_cjk_emoji_and_ascii() {
+    let orig = fixture_original();
+    for (label, unit) in [("cjk", "字"), ("emoji", "🙂"), ("ascii", "a"), ("mixed", "字🙂a")] {
+        for n in [19usize, 20, 21] {
+            let title = unit.repeat(n);
+            let opts = EditOptions { title: Some(title.clone()), ..Default::default() };
+            let res = merge_edit_payload("note123", &orig, &fixture_binds(), &opts, &[], None);
+            let ok = title.trim().chars().count() <= 20 && !title.trim().is_empty();
+            if ok {
+                let v = res.unwrap_or_else(|e| panic!("{label} title n={n} 应成功: {e}"));
+                assert_eq!(v["common"]["title"], title, "{label} n={n}");
+                assert!(validate_edit_opts(&opts).is_ok(), "{label} title n={n}");
+            } else {
+                let err = res.expect_err(&format!("{label} title n={n} 应失败"));
+                assert!(err.starts_with("PARAM:"), "{label} title n={n} err={err}");
+                assert!(validate_edit_opts(&opts).is_err(), "{label} title n={n}");
+            }
+        }
+        for n in [999usize, 1000, 1001] {
+            let text = unit.repeat(n);
+            let opts = EditOptions { text: Some(text.clone()), ..Default::default() };
+            let res = merge_edit_payload("note123", &orig, &fixture_binds(), &opts, &[], None);
+            let ok = text.trim().chars().count() <= 1000 && !text.trim().is_empty();
+            if ok {
+                let v = res.unwrap_or_else(|e| panic!("{label} desc n={n} 应成功: {e}"));
+                assert_eq!(v["common"]["desc"], text, "{label} n={n}");
+                assert!(validate_edit_opts(&opts).is_ok(), "{label} desc n={n}");
+            } else {
+                let err = res.expect_err(&format!("{label} desc n={n} 应失败"));
+                assert!(err.starts_with("PARAM:"), "{label} desc n={n} err={err}");
+                assert!(validate_edit_opts(&opts).is_err(), "{label} desc n={n}");
+            }
+        }
+    }
+    // 首尾空白按 trim 后计数：20 字 + 两侧空白仍合法；21 字 + 空白不合法。
+    let t20 = format!("  {}  ", "字".repeat(20));
+    let ok = merge_edit_payload("note123", &orig, &fixture_binds(), &EditOptions { title: Some(t20.clone()), ..Default::default() }, &[], None);
+    assert!(ok.is_ok(), "trim 后 20 字应合法");
+    let t21 = format!("  {}  ", "🙂".repeat(21));
+    let err = merge_edit_payload("note123", &orig, &fixture_binds(), &EditOptions { title: Some(t21), ..Default::default() }, &[], None).unwrap_err();
+    assert!(err.starts_with("PARAM:"), "err={err}");
+    let d1000 = format!("  {}  ", "🙂".repeat(1000));
+    let ok2 = merge_edit_payload("note123", &orig, &fixture_binds(), &EditOptions { text: Some(d1000), ..Default::default() }, &[], None);
+    assert!(ok2.is_ok(), "trim 后 1000 字应合法");
+    let d1001 = format!("  {}  ", "🙂".repeat(1001));
+    let err2 = merge_edit_payload("note123", &orig, &fixture_binds(), &EditOptions { text: Some(d1001), ..Default::default() }, &[], None).unwrap_err();
+    assert!(err2.starts_with("PARAM:"), "err={err2}");
+}
+
 #[test]
 fn merge_rejects_desc_over_1000_chars_and_empty_images() {
     let orig = fixture_original();
