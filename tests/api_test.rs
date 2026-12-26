@@ -6,12 +6,36 @@ use xhs_cli::api::{
 #[test]
 fn num_extracts_digits_like_bridge() {
     assert_eq!(num(&serde_json::json!("85")), 85);
-    assert_eq!(num(&serde_json::json!("1.2万")), 12);
+    assert_eq!(num(&serde_json::json!("1.2万")), 12000);
     assert_eq!(num(&serde_json::json!("3,456")), 3456);
     assert_eq!(num(&serde_json::json!(85)), 85);
     assert_eq!(num(&serde_json::json!(null)), 0);
     assert_eq!(num(&serde_json::json!("")), 0);
     assert_eq!(num(&serde_json::json!("abc")), 0);
+}
+
+#[test]
+fn num_supports_chinese_and_latin_units_decimals_and_saturation() {
+    assert_eq!(num(&serde_json::json!("1.2万")), 12000);
+    assert_eq!(num(&serde_json::json!("3.5w")), 35000);
+    assert_eq!(num(&serde_json::json!("2K")), 2000);
+    assert_eq!(num(&serde_json::json!("3千")), 3000);
+    assert_eq!(num(&serde_json::json!("2k")), 2000);
+    assert_eq!(num(&serde_json::json!("1.5W")), 15000);
+    assert_eq!(num(&serde_json::json!("2,345")), 2345);
+    assert_eq!(num(&serde_json::json!("1,200+")), 1200);
+    assert_eq!(num(&serde_json::json!(" 456 ")), 456);
+    assert_eq!(num(&serde_json::json!("999")), 999);
+    assert_eq!(num(&serde_json::json!(1.5)), 2);
+    assert_eq!(num(&serde_json::json!("1.5")), 2);
+    assert_eq!(num(&serde_json::json!("1.4")), 1);
+    assert_eq!(num(&serde_json::json!("abc")), 0);
+    assert_eq!(num(&serde_json::json!("")), 0);
+    assert_eq!(num(&serde_json::json!(null)), 0);
+    assert_eq!(num(&serde_json::json!("-5")), 0);
+    assert_eq!(num(&serde_json::json!("-1万")), 0);
+    assert_eq!(num(&serde_json::json!("999999999999999999999万")), i64::MAX);
+    assert_eq!(num(&serde_json::json!("99999999999999999999")), i64::MAX);
 }
 
 #[test]
@@ -63,7 +87,7 @@ fn map_search_items_two_rows() {
     assert_eq!(rows[0].title, "标题一");
     assert_eq!(rows[0].user, "作者甲");
     assert_eq!(rows[0].r#type, "normal");
-    assert_eq!(rows[0].liked, 12);
+    assert_eq!(rows[0].liked, 12000);
     assert_eq!(rows[0].collected, 345);
     assert_eq!(rows[0].comments, 12);
     assert_eq!(rows[0].images, 3);
@@ -81,7 +105,7 @@ fn map_search_items_two_rows() {
     let s = serde_json::to_string(&rows[0]).unwrap();
     assert_eq!(
         s,
-        r#"{"id":"note1","share":"tok1","title":"标题一","user":"作者甲","type":"normal","liked":12,"collected":345,"comments":12,"images":3}"#
+        r#"{"id":"note1","share":"tok1","title":"标题一","user":"作者甲","type":"normal","liked":12000,"collected":345,"comments":12,"images":3}"#
     );
 }
 
@@ -210,9 +234,9 @@ fn map_comments_sorted_desc_stable_with_subs() {
     let v: serde_json::Value = serde_json::from_str(raw).unwrap();
     let comments = map_comments(&v);
     assert_eq!(comments.len(), 3);
-    // likes 降序：12、12、5；同 likes 保持原顺序（稳定排序）。
+    // likes 降序：12000、12、5；同 likes 保持原顺序（稳定排序）。
     assert_eq!(comments[0].content, "高赞评论");
-    assert_eq!(comments[0].likes, 12);
+    assert_eq!(comments[0].likes, 12000);
     assert_eq!(comments[0].ip, "上海");
     assert_eq!(comments[0].user, "用户B");
     assert!(comments[0].sub.is_empty());
@@ -230,11 +254,11 @@ fn map_comments_sorted_desc_stable_with_subs() {
     assert_eq!(comments[2].sub[0].likes, 2);
     assert_eq!(comments[2].sub[0].user, "用户A1");
     assert_eq!(comments[2].sub[1].content, "子评论二");
-    assert_eq!(comments[2].sub[1].likes, 12);
+    assert_eq!(comments[2].sub[1].likes, 12000);
     assert_eq!(comments[2].sub[1].user, "用户A2");
     assert_eq!(
         serde_json::to_string(&comments[0]).unwrap(),
-        r#"{"content":"高赞评论","likes":12,"ip":"上海","user":"用户B","sub":[]}"#
+        r#"{"content":"高赞评论","likes":12000,"ip":"上海","user":"用户B","sub":[]}"#
     );
     assert_eq!(
         serde_json::to_string(&comments[2].sub[0]).unwrap(),

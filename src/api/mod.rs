@@ -15,19 +15,69 @@ pub use user::user_me;
 
 use serde_json::Value;
 
-/// 小红书互动数转整数：只保留数字字符（'1.2万' → 12），空 → 0。
+/// 小红书互动数转整数：支持中文/英文单位（万/w/W ×10000、千/k/K ×1000）、
+/// 逗号与空白、小数四舍五入、溢出饱和到 i64::MAX；负数、空串、非法输入 → 0。
 pub fn num(v: &Value) -> i64 {
     let text = match v {
-        Value::Null => String::new(),
+        Value::Null => return 0,
         Value::String(s) => s.clone(),
         other => other.to_string(),
     };
-    let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ',')
+        .collect();
+    let cleaned = cleaned.trim_end_matches('+');
+    if cleaned.is_empty() {
         return 0;
     }
-    // 溢出时饱和到 i64::MAX，而不是静默返回 0。
-    digits.parse::<i64>().unwrap_or(i64::MAX)
+    let (body, multiplier) = if let Some(b) = cleaned
+        .strip_suffix('万')
+        .or_else(|| cleaned.strip_suffix('w'))
+        .or_else(|| cleaned.strip_suffix('W'))
+    {
+        (b, 10_000.0)
+    } else if let Some(b) = cleaned
+        .strip_suffix('千')
+        .or_else(|| cleaned.strip_suffix('k'))
+        .or_else(|| cleaned.strip_suffix('K'))
+    {
+        (b, 1_000.0)
+    } else {
+        (cleaned, 1.0)
+    };
+    if body.is_empty() {
+        return 0;
+    }
+    if multiplier > 1.0 {
+        let Ok(value) = body.parse::<f64>() else {
+            return 0;
+        };
+        if value.is_nan() || value < 0.0 {
+            return 0;
+        }
+        let scaled = value * multiplier;
+        if !scaled.is_finite() || scaled >= i64::MAX as f64 {
+            return i64::MAX;
+        }
+        return scaled.round() as i64;
+    }
+    if body.contains('.') {
+        let Ok(value) = body.parse::<f64>() else {
+            return 0;
+        };
+        let rounded = value.round();
+        if rounded < 0.0 {
+            return 0;
+        }
+        return rounded as i64;
+    }
+    if let Ok(n) = body.parse::<i64>() {
+        return if n < 0 { 0 } else { n };
+    }
+    body.parse::<f64>()
+        .map(|x| x.clamp(0.0, i64::MAX as f64) as i64)
+        .unwrap_or(0)
 }
 
 pub(crate) fn num_of(v: Option<&Value>) -> i64 {

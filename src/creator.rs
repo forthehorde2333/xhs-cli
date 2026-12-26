@@ -60,18 +60,48 @@ pub fn image_size(bytes: &[u8]) -> Option<(u32, u32, &'static str)> {
             if (0xC0..=0xC3).contains(&marker) || (0xC5..=0xC7).contains(&marker) || (0xC9..=0xCB).contains(&marker) {
                 let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
                 let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32;
-                return Some((w, h, "image/jpeg"));
+                if seg_len >= 7 && w > 0 && h > 0 {
+                    return Some((w, h, "image/jpeg"));
+                }
             }
             if seg_len < 2 { break; }
             i += 2 + seg_len;
         }
         return None;
     }
-    if bytes.len() >= 30 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        if &bytes[12..16] == b"VP8X" {
-            let w = (u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0])) + 1;
-            let h = (u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0])) + 1;
-            return Some((w, h, "image/webp"));
+    if bytes.len() >= 20 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        let chunk_size = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        match &bytes[12..16] {
+            b"VP8X" => {
+                if chunk_size >= 10 && bytes.len() >= 30 {
+                    let w = (u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0])) + 1;
+                    let h = (u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0])) + 1;
+                    return Some((w, h, "image/webp"));
+                }
+            }
+            b"VP8 " => {
+                if chunk_size >= 10 && bytes.len() >= 30 && bytes[23..26] == [0x9d, 0x01, 0x2a] {
+                    let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3fff) as u32;
+                    let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3fff) as u32;
+                    if w > 0 && h > 0 {
+                        return Some((w, h, "image/webp"));
+                    }
+                }
+            }
+            b"VP8L" => {
+                if chunk_size >= 5 && bytes.len() >= 25 && bytes[20] == 0x2f {
+                    let b0 = bytes[21] as u32;
+                    let b1 = bytes[22] as u32;
+                    let b2 = bytes[23] as u32;
+                    let b3 = bytes[24] as u32;
+                    let w = 1 + (((b1 & 0x3f) << 8) | b0);
+                    let h = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 >> 6) & 0x03));
+                    if w > 0 && h > 0 {
+                        return Some((w, h, "image/webp"));
+                    }
+                }
+            }
+            _ => {}
         }
     }
     None
