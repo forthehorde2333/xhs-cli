@@ -36,6 +36,7 @@ fn opts_from_fixture(v: &Value) -> ProfileOptions {
         time_origin: o["timeOrigin"].as_f64().unwrap(),
         i12_seed: o.get("i12Seed").and_then(|x| x.as_u64()).map(|x| x as u8),
         telemetry_fi: o.get("telemetryFi").and_then(|x| x.as_u64()).map(|x| x as u32),
+        user_agent: None,
     }
 }
 

@@ -30,6 +30,7 @@ pub struct ProfileOptions {
     pub time_origin: f64,
     pub i12_seed: Option<u8>,
     pub telemetry_fi: Option<u32>,
+    pub user_agent: Option<String>,
 }
 
 impl Default for ProfileOptions {
@@ -43,6 +44,7 @@ impl Default for ProfileOptions {
             time_origin: 0.0,
             i12_seed: None,
             telemetry_fi: None,
+            user_agent: None,
         }
     }
 }
@@ -215,6 +217,11 @@ pub fn build_profile_fields(opts: &ProfileOptions) -> Result<IndexMap<String, Va
         }
         fields.insert(key.clone(), value.clone());
     }
+    if let Some(ua) = &opts.user_agent
+        && !ua.is_empty()
+    {
+        fields.insert("x1".into(), Value::String(ua.clone()));
+    }
     Ok(fields)
 }
 
@@ -256,5 +263,6 @@ pub fn profile_data_options(session: &Session) -> ProfileOptions {
         time_origin: session.loadts as f64 + offset,
         i12_seed: None,
         telemetry_fi: None,
+        user_agent: Some(session.user_agent.clone()),
     }
 }

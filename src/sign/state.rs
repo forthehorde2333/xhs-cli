@@ -7,8 +7,20 @@ use serde_json::Value;
 use crate::sign::b1::{B1Options, DEFAULT_X39, DEFAULT_X50};
 use crate::signcfg::REFERENCE_PROFILE_JSON;
 
-fn reference_profile() -> Value {
-    serde_json::from_str(REFERENCE_PROFILE_JSON).expect("invalid reference_profile.json")
+fn reference_profile() -> &'static Value {
+    static REFERENCE: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    REFERENCE.get_or_init(|| {
+        serde_json::from_str(REFERENCE_PROFILE_JSON).expect("invalid reference_profile.json")
+    })
+}
+
+/// 读取 `b1Profiles[name].generatedAtOffsetMs`（缺失或非整数返回 None）。
+pub fn b1_profile_offset_ms(profile_name: &str) -> Option<u64> {
+    reference_profile()
+        .get("b1Profiles")
+        .and_then(|v| v.get(profile_name))
+        .and_then(|v| v.get("generatedAtOffsetMs"))
+        .and_then(|v| v.as_u64())
 }
 
 /// JS 的 `String(number)` 格式（Python `str(float)` 与 Rust `Display` 在本资产取值上一致）。

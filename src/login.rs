@@ -324,9 +324,15 @@ fn resp_ok(status: u16) -> bool {
     (200..300).contains(&status)
 }
 
-fn reference_release() -> Value {
-    let v: Value = serde_json::from_str(REFERENCE_PROFILE_JSON).expect("invalid reference_profile.json");
-    v.get("release").cloned().unwrap_or_else(|| json!({}))
+/// 解析并缓存 `reference_profile.json` 的 `release` 段（避免每次 `release_str` 全量反序列化）。
+pub fn reference_release() -> Value {
+    static REF: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    REF.get_or_init(|| {
+        let v: Value =
+            serde_json::from_str(REFERENCE_PROFILE_JSON).expect("invalid reference_profile.json");
+        v.get("release").cloned().unwrap_or_else(|| json!({}))
+    })
+    .clone()
 }
 
 fn release_str(key: &str, fallback: &str) -> String {
@@ -393,13 +399,7 @@ impl LoginCtx {
             return Ok(v.clone());
         }
         let loadts = self.session.loadts;
-        let profile: Value = serde_json::from_str(REFERENCE_PROFILE_JSON).expect("invalid reference_profile.json");
-        let gen_offset = profile
-            .get("b1Profiles")
-            .and_then(|v| v.get("login"))
-            .and_then(|v| v.get("generatedAtOffsetMs"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
+        let gen_offset = crate::sign::state::b1_profile_offset_ms("login").unwrap_or(0);
         let mut opts = b1_reference_named(loadts, "login")?;
         opts.now = loadts.saturating_add(gen_offset);
         let value = crate::sign::b1::generate_b1(&opts);
@@ -632,10 +632,8 @@ impl LoginCtx {
     }
 }
 
-fn build_common_headers() -> Vec<(String, String)> {
-    let release = reference_release();
-    let ua = release.get("userAgent").and_then(|v| v.as_str()).unwrap_or(state::DEFAULT_USER_AGENT);
-    let sec_ch_ua = release.get("secChUa").and_then(|v| v.as_str()).unwrap_or(state::DEFAULT_SEC_CH_UA);
+/// 导航初始化公共头：UA 与 sec-ch-ua 由调用方传入当前会话值，保证同会话一致。
+pub fn build_common_headers(ua: &str, sec_ch_ua: &str) -> Vec<(String, String)> {
     vec![
         ("upgrade-insecure-requests".to_string(), "1".to_string()),
         ("user-agent".to_string(), ua.to_string()),
@@ -655,7 +653,8 @@ fn build_common_headers() -> Vec<(String, String)> {
 impl LoginCtx {
     async fn initialize_navigation(&mut self) -> Result<(), String> {
         let client = http::build_client_no_redirect()?;
-        let nav_headers = build_common_headers();
+        let nav_headers =
+            build_common_headers(&self.session.user_agent, &self.session.sec_ch_ua);
         let h1 = build_login_headers(&nav_headers, None, "navigation")?;
         let url1 = format!("{WEB_URL}/");
         let raw1 = http::send_request(&client, "GET", &url1, &h1, None, None).await?;
@@ -672,15 +671,14 @@ impl LoginCtx {
 
     async fn fetch_honeypot(&mut self) -> Result<(), String> {
         let api = "/api/p/pj";
-        let release = reference_release();
-        let ua = release.get("userAgent").and_then(|v| v.as_str()).unwrap_or(state::DEFAULT_USER_AGENT);
-        let sec_ch_ua = release.get("secChUa").and_then(|v| v.as_str()).unwrap_or(state::DEFAULT_SEC_CH_UA);
+        let ua = self.session.user_agent.clone();
+        let sec_ch_ua = self.session.sec_ch_ua.clone();
         let headers = vec![
             ("sec-ch-ua-platform".to_string(), "\"Windows\"".to_string()),
             ("referer".to_string(), format!("{WEB_URL}/")),
-            ("user-agent".to_string(), ua.to_string()),
+            ("user-agent".to_string(), ua),
             ("accept".to_string(), ACCEPT.to_string()),
-            ("sec-ch-ua".to_string(), sec_ch_ua.to_string()),
+            ("sec-ch-ua".to_string(), sec_ch_ua),
             ("content-type".to_string(), CONTENT_TYPE.to_string()),
             ("sec-ch-ua-mobile".to_string(), "?0".to_string()),
             ("accept-language".to_string(), ACCEPT_LANGUAGE.to_string()),
@@ -743,7 +741,7 @@ impl LoginCtx {
     async fn initialize_security(&mut self) -> Result<(), String> {
         if self.session.dsl.is_none() {
             let client = self.session.client.clone();
-            let dsl = ds::fetch_dsl_with_client(&client)?;
+            let dsl = ds::fetch_dsl_with_client_and_ua(&client, &self.session.user_agent)?;
             self.session.dsl = Some(dsl);
         }
         self.fetch_honeypot().await?;
@@ -778,7 +776,7 @@ impl LoginCtx {
         if sec_poison_id.is_empty() || scripting_code.encode_utf16().count() < 1000 {
             return Err("seccallback response is missing secPoisonId or program data".to_string());
         }
-        let ua = release_str("userAgent", state::DEFAULT_USER_AGENT);
+        let ua = self.session.user_agent.clone();
         let websectiga = generate_websectiga(&scripting_code, &ua, "Win32", HOME_URL)?;
         cookie_set(&mut self.session, "websectiga", &websectiga);
         cookie_set(&mut self.session, "sec_poison_id", &sec_poison_id);
