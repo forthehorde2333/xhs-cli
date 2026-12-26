@@ -1,4 +1,5 @@
 use xhs_cli::cli::{FetchNoteOptions, cmd_check, cmd_fetch, cmd_fetch_note, cmd_search, selftest};
+use xhs_cli::cli_args::{ParsedArgs, parse_args};
 use xhs_cli::interact_api::{comment_payload, comment_like_payload, delete_comment_payload, exec_write_post, note_fav_payload, note_like_payload};
 use xhs_cli::error::{exit_code_of};
 use xhs_cli::login::{clear_pending_state, login_send, login_verify};
@@ -7,263 +8,176 @@ use xhs_cli::login::{clear_pending_state, login_send, login_verify};
 async fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let env = std::env::var("XHS_HOME").ok();
-    let code = if argv.first().map(|s| s.as_str()) == Some("--selftest") {
-        selftest()
-    } else if argv.first().map(|s| s.as_str()) == Some("search")
-        && argv.get(1).map(|s| !s.is_empty()).unwrap_or(false)
-    {
-        let count = argv
-            .get(2)
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(20);
-        cmd_search(env.as_deref(), &argv[1], count).await
-    } else if argv.first().map(|s| s.as_str()) == Some("fetch")
-        && argv.iter().any(|a| a == "--note")
-    {
-        cmd_fetch_note_args(env.as_deref(), &argv).await
-    } else if argv.first().map(|s| s.as_str()) == Some("fetch")
-        && argv.get(1).map(|s| !s.is_empty()).unwrap_or(false)
-    {
-        let i = argv.iter().position(|a| a == "--picks");
-        let picks = match i {
-            Some(idx) if idx > 0 => argv.get(idx + 1).map(|s| s.as_str()).unwrap_or(""),
-            _ => "",
-        };
-        cmd_fetch(env.as_deref(), &argv[1], picks).await
-    } else if argv.first().map(|s| s.as_str()) == Some("doctor") {
-        xhs_cli::doctor::cmd_doctor(
-            env.as_deref(),
-            xhs_cli::doctor::DoctorOptions {
-                check_network: argv.iter().any(|a| a == "--check-network"),
-                json: argv.iter().any(|a| a == "--json"),
-            },
-        )
-        .await
-    } else if argv.first().map(|s| s.as_str()) == Some("mcp") {
-        match parse_mcp_max_requests(&argv) {
-            Ok(n) => xhs_cli::mcp::cmd_mcp(env.as_deref(), n).await,
-            Err(msg) => {
-                eprintln!("{msg}");
-                2
+    let rest: &[String] = argv.get(1..).unwrap_or(&[]);
+    let code = match argv.first().map(String::as_str) {
+        Some("--selftest") => selftest(),
+        Some("search") => cmd_search_args(env.as_deref(), rest).await,
+        Some("fetch") => cmd_fetch_unified(env.as_deref(), rest).await,
+        Some("doctor") => cmd_doctor_args(env.as_deref(), rest).await,
+        Some("mcp") => cmd_mcp_args(env.as_deref(), rest).await,
+        Some("check") => {
+            match parse_args(rest, &xhs_cli::cli_args::CHECK_SPEC) {
+                Ok(_) => cmd_check(env.as_deref()),
+                Err(e) => { eprintln!("{e}"); 2 }
             }
         }
-    } else if argv.first().map(|s| s.as_str()) == Some("check") {
-        cmd_check(env.as_deref())
-    } else if argv.first().map(|s| s.as_str()) == Some("login") {
-        cmd_login(env.as_deref(), &argv).await
-    } else if argv.first().map(|s| s.as_str()) == Some("post") {
-        cmd_creator_post(&argv).await
-    } else if argv.first().map(|s| s.as_str()) == Some("edit") {
-        cmd_edit_args(env.as_deref(), &argv).await
-    } else if argv.first().map(|s| s.as_str()) == Some("edit-status") {
-        cmd_edit_status_args(env.as_deref(), &argv).await
-    } else if argv.first().map(|s| s.as_str()) == Some("upload") {
-        cmd_upload(&argv).await
-    } else if argv.first().map(|s| s.as_str()) == Some("risk-verify") {
-        cmd_risk_verify(env.as_deref(), &argv).await
-    } else if matches!(argv.first().map(|s| s.as_str()), Some("comment" | "delete-comment" | "like" | "fav" | "like-comment")) {
-        cmd_write_interact(env.as_deref(), &argv).await
-    } else {
-        println!("用法:");
-        println!("  xhs-cli.exe search \"<关键词>\" [条数]");
-        println!("  xhs-cli.exe fetch <目录> --picks 1,3,5");
-        println!("  xhs-cli.exe fetch --note <URL或note_id> [--note ...] [--token T] [--comments] [--images] [--out 目录]");
-        println!("  xhs-cli.exe login send <手机号>");
-        println!("  xhs-cli.exe login verify <手机号> <验证码>");
-        println!("  xhs-cli.exe comment <note_id> --text 内容 [--reply ID] [--yes] [--json]");
-        println!("  xhs-cli.exe delete-comment <note_id> <comment_id> [--yes] [--json]");
-        println!("  xhs-cli.exe like <note_id> [--undo] [--yes] [--json]");
-        println!("  xhs-cli.exe fav <note_id> [--undo] [--yes] [--json]");
-        println!("  xhs-cli.exe like-comment <note_id> <comment_id> [--undo] [--yes] [--json]");
-        println!("  xhs-cli.exe check | --selftest");
-        println!("  xhs-cli.exe doctor [--check-network] [--json]");
-        println!("  xhs-cli.exe edit <note_id/URL> [--title T] [--text C] [--topic 话题]... [--img 路径]... [--private|--public] [--yes] [--json]");
-        println!("  xhs-cli.exe edit-status <note_id/URL> [--json]");
-        println!("  xhs-cli.exe mcp [--max-requests 100]");
-        0
+        Some("login") => cmd_login(env.as_deref(), rest).await,
+        Some("post") => cmd_creator_post(rest).await,
+        Some("edit") => cmd_edit_args(env.as_deref(), rest).await,
+        Some("edit-status") => cmd_edit_status_args(env.as_deref(), rest).await,
+        Some("upload") => cmd_upload(rest).await,
+        Some("risk-verify") => cmd_risk_verify(env.as_deref(), rest).await,
+        Some(cmd @ ("comment" | "delete-comment" | "like" | "fav" | "like-comment")) => {
+            cmd_write_interact(env.as_deref(), cmd, rest).await
+        }
+        _ => {
+            println!("用法:");
+            println!("  xhs-cli.exe search \"<关键词>\" [条数]");
+            println!("  xhs-cli.exe fetch <目录> --picks 1,3,5");
+            println!("  xhs-cli.exe fetch --note <URL或note_id> [--note ...] [--token T] [--comments] [--images] [--out 目录]");
+            println!("  xhs-cli.exe login send <手机号>");
+            println!("  xhs-cli.exe login verify <手机号> <验证码>");
+            println!("  xhs-cli.exe login import-cookie [--cookie CK]");
+            println!("  xhs-cli.exe comment <note_id> --text 内容 [--reply ID] [--yes] [--json]");
+            println!("  xhs-cli.exe delete-comment <note_id> <comment_id> [--yes] [--json]");
+            println!("  xhs-cli.exe like <note_id> [--undo] [--yes] [--json]");
+            println!("  xhs-cli.exe fav <note_id> [--undo] [--yes] [--json]");
+            println!("  xhs-cli.exe like-comment <note_id> <comment_id> [--undo] [--yes] [--json]");
+            println!("  xhs-cli.exe check | --selftest");
+            println!("  xhs-cli.exe doctor [--check-network] [--json]");
+            println!("  xhs-cli.exe edit <note_id/URL> [--title T] [--text C] [--topic 话题]... [--img 路径]... [--private|--public] [--yes] [--json]");
+            println!("  xhs-cli.exe edit-status <note_id/URL> [--json]");
+            println!("  xhs-cli.exe mcp [--max-requests 100]");
+            0
+        }
     };
     std::process::exit(code);
 }
 
-fn parse_mcp_max_requests(argv: &[String]) -> Result<usize, String> {
-    let mut max = xhs_cli::mcp::DEFAULT_MAX_REQUESTS;
-    let mut i = 1;
-    while i < argv.len() {
-        if argv[i] == "--max-requests" {
-            let raw = argv.get(i + 1).ok_or_else(|| "参数 --max-requests 缺少数值".to_string())?;
-            let parsed = raw.parse::<usize>().map_err(|_| format!("参数 --max-requests 必须是非负整数，收到: {raw}"))?;
-            if parsed > xhs_cli::mcp::HARD_MAX_REQUESTS {
-                eprintln!("warn: --max-requests {parsed} 超过硬上限 500，已按 500 封顶");
-                max = xhs_cli::mcp::HARD_MAX_REQUESTS;
-            } else {
-                max = parsed;
-            }
-            i += 2;
-        } else {
-            return Err(format!("未知参数: {}", argv[i]));
-        }
-    }
-    Ok(max)
-}
-
-async fn cmd_fetch_note_args(env: Option<&str>, argv: &[String]) -> i32 {
-    let mut targets = Vec::new();
-    let mut token: Option<String> = None;
-    let mut out_dir: Option<std::path::PathBuf> = None;
-    let mut comments = false;
-    let mut images = false;
-    let mut i = 1usize;
-    while i < argv.len() {
-        let flag = argv[i].as_str();
-        let take_value = |i: usize, flag: &str| -> Result<&str, String> {
-            match argv.get(i + 1) {
-                Some(v) if !v.is_empty() && !v.starts_with("--") => Ok(v.as_str()),
-                _ => Err(format!("参数错误：{flag} 缺少参数值")),
-            }
-        };
-        match flag {
-            "--note" => match take_value(i, flag) {
-                Ok(v) => {
-                    targets.push(v.to_string());
-                    i += 2;
-                }
-                Err(e) => {
-                    eprintln!("{e}");
-                    return 2;
-                }
-            },
-            "--token" => match take_value(i, flag) {
-                Ok(v) => {
-                    token = Some(v.to_string());
-                    i += 2;
-                }
-                Err(e) => {
-                    eprintln!("{e}");
-                    return 2;
-                }
-            },
-            "--out" => match take_value(i, flag) {
-                Ok(v) => {
-                    out_dir = Some(std::path::PathBuf::from(v));
-                    i += 2;
-                }
-                Err(e) => {
-                    eprintln!("{e}");
-                    return 2;
-                }
-            },
-            "--comments" => {
-                comments = true;
-                i += 1;
-            }
-            "--images" => {
-                images = true;
-                i += 1;
-            }
-            _ => {
-                eprintln!("参数错误：未知参数 {flag}");
-                return 2;
-            }
-        }
-    }
-    cmd_fetch_note(
-        env,
-        FetchNoteOptions {
-            targets,
-            token,
-            comments,
-            images,
-            out_dir,
+async fn cmd_search_args(env: Option<&str>, rest: &[String]) -> i32 {
+    let p = match parse_args(rest, &xhs_cli::cli_args::SEARCH_SPEC) {
+        Ok(p) => p,
+        Err(e) => { eprintln!("{e}"); return 2; }
+    };
+    let Some(keyword) = p.positionals.first().filter(|s| !s.is_empty()) else {
+        eprintln!("用法: xhs-cli search \"<关键词>\" [条数]");
+        return 2;
+    };
+    let count = match p.positionals.get(1) {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) => n,
+            Err(_) => { eprintln!("条数必须是非负整数，收到: {raw}"); return 2; }
         },
-    )
-    .await
+        None => 20,
+    };
+    cmd_search(env, keyword, count).await
 }
 
+async fn cmd_fetch_unified(env: Option<&str>, rest: &[String]) -> i32 {
+    let p = match parse_args(rest, &xhs_cli::cli_args::FETCH_SPEC) {
+        Ok(p) => p,
+        Err(e) => { eprintln!("{e}"); return 2; }
+    };
+    if !p.values_of("note").is_empty() {
+        if !p.positionals.is_empty() || p.value("picks").is_some() {
+            eprintln!("参数冲突：--note 模式不能与 <目录> 或 --picks 混用");
+            return 2;
+        }
+        if p.value("token").is_some() && p.values_of("note").len() != 1 {
+            eprintln!("--token 仅在单个 --note 时可用");
+            return 2;
+        }
+        return cmd_fetch_note(
+            env,
+            FetchNoteOptions {
+                targets: p.values_of("note").to_vec(),
+                token: p.value("token").map(str::to_string),
+                comments: p.flag("comments"),
+                images: p.flag("images"),
+                out_dir: p.value("out").map(std::path::PathBuf::from),
+            },
+        ).await;
+    }
+    if p.positionals.len() != 1 {
+        eprintln!("用法: xhs-cli fetch <目录> --picks 1,3,5");
+        return 2;
+    }
+    cmd_fetch(env, &p.positionals[0], p.value("picks").unwrap_or("")).await
+}
+
+async fn cmd_doctor_args(env: Option<&str>, rest: &[String]) -> i32 {
+    match parse_args(rest, &xhs_cli::cli_args::DOCTOR_SPEC) {
+        Ok(p) => xhs_cli::doctor::cmd_doctor(
+            env,
+            xhs_cli::doctor::DoctorOptions {
+                check_network: p.flag("check-network"),
+                json: p.flag("json"),
+            },
+        ).await,
+        Err(e) => { eprintln!("{e}"); 2 }
+    }
+}
+
+async fn cmd_mcp_args(env: Option<&str>, rest: &[String]) -> i32 {
+    let p: ParsedArgs = match parse_args(rest, &xhs_cli::cli_args::MCP_SPEC) {
+        Ok(p) => p,
+        Err(e) => { eprintln!("{e}"); return 2; }
+    };
+    let mut max = xhs_cli::mcp::DEFAULT_MAX_REQUESTS;
+    if let Some(raw) = p.value("max-requests") {
+        let parsed = match raw.parse::<usize>() {
+            Ok(n) => n,
+            Err(_) => { eprintln!("参数 --max-requests 必须是非负整数，收到: {raw}"); return 2; }
+        };
+        if parsed > xhs_cli::mcp::HARD_MAX_REQUESTS {
+            eprintln!("warn: --max-requests {parsed} 超过硬上限 500，已按 500 封顶");
+            max = xhs_cli::mcp::HARD_MAX_REQUESTS;
+        } else {
+            max = parsed;
+        }
+    }
+    xhs_cli::mcp::cmd_mcp(env, max).await
+}
 
 fn cmd_edit_parse_error(msg: &str) -> i32 {
     emit_json(&serde_json::json!({"ok": false, "action": "edit", "code": 2, "msg": msg}));
     2
 }
 
-async fn cmd_edit_args(env: Option<&str>, argv: &[String]) -> i32 {
+async fn cmd_edit_args(env: Option<&str>, rest: &[String]) -> i32 {
     use xhs_cli::edit_api::EditOptions;
-    let mut opts = EditOptions::default();
-    let mut yes = false;
-    let mut json_out = false;
-    let mut note_arg: Option<String> = None;
-    let mut private_flag = false;
-    let mut public_flag = false;
-
-    let mut i = 1usize;
-    while i < argv.len() {
-        let a = argv[i].as_str();
-        match a {
-            "--title" | "--text" | "--topic" | "--img" => {
-                let Some(val) = argv.get(i + 1) else {
-                    return cmd_edit_parse_error(&format!("参数 {a} 缺少值"));
-                };
-                if val.starts_with("--") {
-                    return cmd_edit_parse_error(&format!("参数 {a} 缺少值（收到 {val}）"));
-                }
-                match a {
-                    "--title" => opts.title = Some(val.clone()),
-                    "--text" => opts.text = Some(val.clone()),
-                    "--topic" => opts.topics.push(val.clone()),
-                    _ => opts.images.push(std::path::PathBuf::from(val)),
-                }
-                i += 2;
-            }
-            "--private" => { private_flag = true; i += 1; }
-            "--public" => { public_flag = true; i += 1; }
-            "--yes" => { yes = true; i += 1; }
-            "--json" => { json_out = true; i += 1; }
-            s if s.starts_with("--") => {
-                return cmd_edit_parse_error(&format!("未知参数: {s}"));
-            }
-            _ => {
-                if note_arg.is_some() {
-                    return cmd_edit_parse_error(&format!("多余的位置参数: {a}"));
-                }
-                note_arg = Some(a.to_string());
-                i += 1;
-            }
-        }
-    }
-
-    if private_flag && public_flag {
+    let p = match parse_args(rest, &xhs_cli::cli_args::EDIT_SPEC) {
+        Ok(p) => p,
+        Err(e) => return cmd_edit_parse_error(&e),
+    };
+    if p.flag("private") && p.flag("public") {
         return cmd_edit_parse_error("--private 与 --public 不能同时使用");
     }
-    opts.privacy = if private_flag { Some(1) } else if public_flag { Some(0) } else { None };
-    let Some(note) = note_arg else {
+    let Some(note) = p.positionals.first().filter(|s| !s.is_empty()) else {
         return cmd_edit_parse_error("缺少位置参数 <note_id/URL>：xhs-cli edit <note_id/URL> [修改项] [--yes]");
     };
-    xhs_cli::edit_api::cmd_edit(env, &note, opts, yes, json_out).await
+    let mut opts = EditOptions::default();
+    opts.title = p.value("title").map(str::to_string);
+    opts.text = p.value("text").map(str::to_string);
+    opts.topics = p.values_of("topic").to_vec();
+    opts.images = p.values_of("img").iter().map(std::path::PathBuf::from).collect();
+    opts.privacy = if p.flag("private") { Some(1) } else if p.flag("public") { Some(0) } else { None };
+    xhs_cli::edit_api::cmd_edit(env, note, opts, p.flag("yes"), p.flag("json")).await
 }
 
-async fn cmd_edit_status_args(env: Option<&str>, argv: &[String]) -> i32 {
-    let mut note_arg: Option<String> = None;
-    let mut json_out = false;
-    for a in argv.iter().skip(1) {
-        match a.as_str() {
-            "--json" => json_out = true,
-            s if s.starts_with("--") => {
-                emit_json(&serde_json::json!({"ok": false, "action": "edit-status", "code": 2, "msg": format!("未知参数: {s}")}));
-                return 2;
-            }
-            _ => {
-                if note_arg.is_some() {
-                    emit_json(&serde_json::json!({"ok": false, "action": "edit-status", "code": 2, "msg": format!("多余的位置参数: {a}")}));
-                    return 2;
-                }
-                note_arg = Some(a.clone());
-            }
+async fn cmd_edit_status_args(env: Option<&str>, rest: &[String]) -> i32 {
+    let p = match parse_args(rest, &xhs_cli::cli_args::EDIT_STATUS_SPEC) {
+        Ok(p) => p,
+        Err(e) => {
+            emit_json(&serde_json::json!({"ok": false, "action": "edit-status", "code": 2, "msg": e}));
+            return 2;
         }
-    }
-    let Some(note) = note_arg else {
+    };
+    let Some(note) = p.positionals.first().filter(|s| !s.is_empty()) else {
         emit_json(&serde_json::json!({"ok": false, "action": "edit-status", "code": 2, "msg": "缺少位置参数 <note_id/URL>"}));
         return 2;
     };
-    xhs_cli::edit_api::cmd_edit_status(env, &note, json_out).await
+    xhs_cli::edit_api::cmd_edit_status(env, note, p.flag("json")).await
 }
 
 fn emit_json(value: &serde_json::Value) {
@@ -273,29 +187,42 @@ fn emit_json(value: &serde_json::Value) {
     }
 }
 
-async fn cmd_login(env: Option<&str>, argv: &[String]) -> i32 {
-    let sub = argv.get(1).map(|s| s.as_str()).unwrap_or("");
-    let phone = argv.get(2).map(|s| s.as_str()).unwrap_or("");
-    let code = argv.get(3).map(|s| s.as_str()).unwrap_or("");
-    let valid = match sub {
-        "send" => !phone.is_empty(),
-        "verify" => !phone.is_empty() && !code.is_empty(),
-        "import-cookie" => {
-            return cmd_import_cookie(env, argv);
-        }
-        _ => false,
+fn login_usage_err() -> i32 {
+    eprintln!("用法：login send <手机号> 或 login verify <手机号> <验证码> 或 login import-cookie [--cookie CK]");
+    2
+}
+
+async fn cmd_login(env: Option<&str>, rest: &[String]) -> i32 {
+    let Some(sub) = rest.first().map(String::as_str) else {
+        return login_usage_err();
     };
-    if !valid {
-        emit_json(&serde_json::json!({
-            "ok": false,
-            "msg": "用法：login send <手机号> 或 login verify <手机号> <验证码>"
-        }));
-        return 0;
+    let sub_args = &rest[1..];
+    if sub == "import-cookie" {
+        let p = match parse_args(sub_args, &xhs_cli::cli_args::LOGIN_IMPORT_COOKIE_SPEC) {
+            Ok(p) => p,
+            Err(e) => { eprintln!("{e}"); return 2; }
+        };
+        let ck = p.value("cookie").map(str::to_string).or_else(|| p.positionals.first().cloned());
+        return cmd_import_cookie(env, ck);
     }
+    let (spec, need_code) = match sub {
+        "send" => (&xhs_cli::cli_args::LOGIN_SEND_SPEC, false),
+        "verify" => (&xhs_cli::cli_args::LOGIN_VERIFY_SPEC, true),
+        _ => return login_usage_err(),
+    };
+    let p = match parse_args(sub_args, spec) {
+        Ok(p) => p,
+        Err(e) => { eprintln!("{e}"); return login_usage_err(); }
+    };
+    let expected = if need_code { 2 } else { 1 };
+    if p.positionals.len() != expected || p.positionals.iter().any(|s| s.is_empty()) {
+        return login_usage_err();
+    }
+    let phone = p.positionals[0].as_str();
     let result = if sub == "send" {
         login_send(env, phone).await
     } else {
-        login_verify(env, phone, code).await
+        login_verify(env, phone, &p.positionals[1]).await
     };
     match result {
         Ok(v) => emit_json(&v),
@@ -313,45 +240,33 @@ async fn cmd_login(env: Option<&str>, argv: &[String]) -> i32 {
     0
 }
 
-fn opt_flag(argv: &[String], flag: &str) -> Option<String> {
-    argv.iter().position(|a| a == flag).and_then(|i| argv.get(i + 1)).cloned()
-}
-
-async fn cmd_write_interact(env: Option<&str>, argv: &[String]) -> i32 {
-    let cmd = argv[0].as_str();
-    let has_yes = argv.iter().any(|a| a == "--yes");
-    let undo = argv.iter().any(|a| a == "--undo");
-    // 注意位置参数提取：跳过 --text / --reply 的 value
-    let mut pos: Vec<String> = Vec::new();
-    let mut text_val: Option<String> = None;
-    let mut reply_val: Option<String> = None;
-    let mut i = 1;
-    while i < argv.len() {
-        let a = argv[i].as_str();
-        match a {
-            "--yes" | "--undo" | "--json" => { i += 1; }
-            "--text" | "--reply" => {
-                if let Some(v) = argv.get(i + 1) {
-                    if a == "--text" { text_val = Some(v.clone()); } else { reply_val = Some(v.clone()); }
-                    i += 2;
-                } else {
-                    emit_json(&serde_json::json!({"ok": false, "msg": format!("参数 {a} 缺少值")}));
-                    return 2;
-                }
-            }
-            other if other.starts_with("--") => {
-                emit_json(&serde_json::json!({"ok": false, "msg": format!("未知参数 {other}")}));
-                return 2;
-            }
-            other => { pos.push(other.to_string()); i += 1; }
+async fn cmd_write_interact(env: Option<&str>, cmd: &str, rest: &[String]) -> i32 {
+    let spec = match cmd {
+        "comment" => &xhs_cli::cli_args::COMMENT_SPEC,
+        "delete-comment" => &xhs_cli::cli_args::DELETE_COMMENT_SPEC,
+        "like" => &xhs_cli::cli_args::LIKE_SPEC,
+        "fav" => &xhs_cli::cli_args::FAV_SPEC,
+        "like-comment" => &xhs_cli::cli_args::LIKE_COMMENT_SPEC,
+        _ => { emit_json(&serde_json::json!({"ok": false, "msg": "未知写命令"})); return 2; }
+    };
+    let p = match parse_args(rest, spec) {
+        Ok(p) => p,
+        Err(e) => {
+            emit_json(&serde_json::json!({ "ok": false, "msg": e }));
+            return 2;
         }
-    }
+    };
+    let has_yes = p.flag("yes");
+    let undo = p.flag("undo");
+    let pos = &p.positionals;
+    let text_val = p.value("text");
+    let reply_val = p.value("reply");
 
     let built: Result<(&str, serde_json::Value), String> = match cmd {
         "comment" => {
             let note = pos.first().map(|s| s.as_str()).unwrap_or("");
-            let txt = text_val.as_deref().unwrap_or("");
-            comment_payload(note, txt, reply_val.as_deref()).map(|v| ("/api/sns/web/v1/comment/post", v))
+            let txt = text_val.unwrap_or("");
+            comment_payload(note, txt, reply_val).map(|v| ("/api/sns/web/v1/comment/post", v))
         }
         "delete-comment" => {
             let note = pos.first().map(|s| s.as_str()).unwrap_or("");
@@ -433,14 +348,18 @@ async fn cmd_write_interact(env: Option<&str>, argv: &[String]) -> i32 {
     }
 }
 
-async fn cmd_risk_verify(env: Option<&str>, argv: &[String]) -> i32 {
+async fn cmd_risk_verify(env: Option<&str>, rest: &[String]) -> i32 {
     use xhs_cli::http::post_api_typed;
     use xhs_cli::risk_verify::{QrScanState, extract_rid, parse_qr_init, parse_qr_status, qr_init_body, qr_status_body};
 
-    let mut verify_uuid = opt_flag(argv, "--verify-uuid");
-    let mut verify_type = opt_flag(argv, "--verify-type").unwrap_or_else(|| "124".to_string());
-    let verify_biz = opt_flag(argv, "--verify-biz").unwrap_or_else(|| "461".to_string());
-    let timeout_secs: u64 = opt_flag(argv, "--timeout").and_then(|s| s.parse().ok()).unwrap_or(120);
+    let p = match parse_args(rest, &xhs_cli::cli_args::RISK_VERIFY_SPEC) {
+        Ok(p) => p,
+        Err(e) => { emit_json(&serde_json::json!({"ok": false, "msg": e})); return 2; }
+    };
+    let mut verify_uuid = p.value("verify-uuid").map(str::to_string);
+    let mut verify_type = p.value("verify-type").unwrap_or("124").to_string();
+    let verify_biz = p.value("verify-biz").unwrap_or("461").to_string();
+    let timeout_secs: u64 = p.value("timeout").and_then(|s| s.parse().ok()).unwrap_or(120);
 
     // 安全引导：重跑 websectiga → activate → webprofile（显式命令才执行）
     let mut sec_session = match xhs_cli::login::refresh_security_session(env).await {
@@ -544,11 +463,15 @@ async fn cmd_risk_verify(env: Option<&str>, argv: &[String]) -> i32 {
     4
 }
 
-async fn cmd_upload(argv: &[String]) -> i32 {
+async fn cmd_upload(rest: &[String]) -> i32 {
     use xhs_cli::creator::{image_size, upload_one_image};
 
-    let has_yes = argv.iter().any(|a| a == "--yes");
-    let files: Vec<String> = argv[1..].iter().filter(|a| !a.starts_with("--")).cloned().collect();
+    let p = match parse_args(rest, &xhs_cli::cli_args::UPLOAD_SPEC) {
+        Ok(p) => p,
+        Err(e) => { emit_json(&serde_json::json!({"ok": false, "msg": e})); return 2; }
+    };
+    let has_yes = p.flag("yes");
+    let files: Vec<String> = p.positionals.clone();
     if files.is_empty() {
         emit_json(&serde_json::json!({"ok": false, "msg": "请至少指定一张图片路径：upload <图片路径>... [--yes] [--json]"}));
         return 2;
@@ -610,43 +533,20 @@ async fn cmd_upload(argv: &[String]) -> i32 {
     0
 }
 
-async fn cmd_creator_post(argv: &[String]) -> i32 {
+async fn cmd_creator_post(rest: &[String]) -> i32 {
     use xhs_cli::creator::{build_post_payload, post_note_typed, search_topic_name, upload_one_image};
     use xhs_cli::error::exit_code_of;
 
-    let has_yes = argv.iter().any(|a| a == "--yes");
-    let is_private = argv.iter().any(|a| a == "--private");
-    let mut title: Option<String> = None;
-    let mut text: Option<String> = None;
-    let mut imgs: Vec<String> = Vec::new();
-    let mut topics: Vec<String> = Vec::new();
-
-    let mut i = 1;
-    while i < argv.len() {
-        let a = argv[i].as_str();
-        match a {
-            "--yes" | "--private" | "--json" => { i += 1; }
-            "--title" | "--text" | "--img" | "--topic" => {
-                if let Some(v) = argv.get(i + 1) {
-                    match a {
-                        "--title" => title = Some(v.clone()),
-                        "--text" => text = Some(v.clone()),
-                        "--img" => imgs.push(v.clone()),
-                        "--topic" => topics.push(v.clone()),
-                        _ => {}
-                    }
-                    i += 2;
-                } else {
-                    emit_json(&serde_json::json!({"ok": false, "msg": format!("参数 {a} 缺少值")}));
-                    return 2;
-                }
-            }
-            other => {
-                emit_json(&serde_json::json!({"ok": false, "msg": format!("未知参数 {other}")}));
-                return 2;
-            }
-        }
-    }
+    let p = match parse_args(rest, &xhs_cli::cli_args::POST_SPEC) {
+        Ok(p) => p,
+        Err(e) => { emit_json(&serde_json::json!({"ok": false, "msg": e})); return 2; }
+    };
+    let has_yes = p.flag("yes");
+    let is_private = p.flag("private");
+    let title: Option<String> = p.value("title").map(str::to_string);
+    let text: Option<String> = p.value("text").map(str::to_string);
+    let imgs: Vec<String> = p.values_of("img").to_vec();
+    let topics: Vec<String> = p.values_of("topic").to_vec();
 
     let Some(title_v) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         emit_json(&serde_json::json!({"ok": false, "msg": "标题不能为空：--title <标题>"}));
@@ -767,9 +667,8 @@ async fn cmd_creator_post(argv: &[String]) -> i32 {
     }
 }
 
-fn cmd_import_cookie(env: Option<&str>, argv: &[String]) -> i32 {
+fn cmd_import_cookie(env: Option<&str>, arg_ck: Option<String>) -> i32 {
     use std::io::Read;
-    let arg_ck = argv.iter().skip(2).find(|a| !a.starts_with("--")).cloned();
     let ck = arg_ck.or_else(|| {
         let mut s = String::new();
         std::io::stdin().read_to_string(&mut s).ok().map(|_| s.trim().to_string())
