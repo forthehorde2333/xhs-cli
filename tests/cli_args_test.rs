@@ -249,3 +249,91 @@ fn subprocess_fetch_dir_with_note_substring_not_treated_as_note_mode() {
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(counter.count.load(Ordering::Relaxed), 0, "冲突与本地失败路径均不得产生网络连接");
 }
+
+#[test]
+fn subprocess_login_import_cookie_flag_precedence_and_login_usage_exit() {
+    use std::io::Write;
+    let counter = ConnCounter::spawn();
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let home = std::env::temp_dir().join(format!(
+        "xhs-cli-args-login-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    std::fs::write(
+        home.join("bin/cookies.json"),
+        r#"{"cookies":[{"name":"a1","value":"orig-a1"},{"name":"web_session","value":"orig-ws"}]}"#
+    ).unwrap();
+    let base = format!("http://127.0.0.1:{}", counter.port);
+    let run_login = |args: &[&str]| -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_xhs-cli"))
+            .args(args)
+            .env("XHS_HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("HOME", &home)
+            .env("XHS_EDITH_BASE_URL_OVERRIDE", &base)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap()
+    };
+    let read_a1 = || -> String {
+        let text = std::fs::read_to_string(home.join("bin/cookies.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        v["cookies"].as_array().unwrap().iter()
+            .find(|c| c["name"] == "a1").unwrap()["value"].as_str().unwrap().to_string()
+    };
+
+    let o1 = run_login(&["login", "import-cookie", "--cookie", "a1=flag_ck"]);
+    assert_eq!(o1.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&o1.stderr));
+    assert_eq!(read_a1(), "flag_ck");
+
+    let o2 = run_login(&["login", "import-cookie", "a1=pos_ck"]);
+    assert_eq!(o2.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&o2.stderr));
+    assert_eq!(read_a1(), "pos_ck");
+
+    let o3 = run_login(&["login", "import-cookie", "a1=pos_should_lose", "--cookie", "a1=flag_wins"]);
+    assert_eq!(o3.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&o3.stderr));
+    assert_eq!(read_a1(), "flag_wins");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xhs-cli"))
+        .args(["login", "import-cookie"])
+        .env("XHS_HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"a1=stdin_fallback").unwrap();
+    let o4 = child.wait_with_output().unwrap();
+    assert_eq!(o4.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&o4.stderr));
+    assert_eq!(read_a1(), "stdin_fallback");
+    let text = std::fs::read_to_string(home.join("bin/cookies.json")).unwrap();
+    assert!(text.contains("orig-ws"), "web_session 应保留: {text}");
+
+    let o_none = run_login(&["login"]);
+    assert_eq!(o_none.status.code(), Some(2), "stdout={} stderr={}", String::from_utf8_lossy(&o_none.stdout), String::from_utf8_lossy(&o_none.stderr));
+    assert!(String::from_utf8_lossy(&o_none.stderr).contains("用法"));
+    let o_bad = run_login(&["login", "bogus-sub"]);
+    assert_eq!(o_bad.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o_bad.stderr).contains("用法"));
+
+    std::fs::remove_dir_all(&home).ok();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(counter.count.load(Ordering::Relaxed), 0, "import-cookie 与 login 参数错误均不得产生网络连接");
+}
+
+#[test]
+fn subprocess_search_non_numeric_count_exits_2_without_network() {
+    let counter = ConnCounter::spawn();
+    let (code, stdout, stderr) = run_bin_isolated("search-bad-count", &["search", "露营", "abc"], &counter);
+    assert_eq!(code, 2, "stdout={stdout} stderr={stderr}");
+    assert!(stderr.contains("条数必须是非负整数"), "stderr={stderr}");
+
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(counter.count.load(Ordering::Relaxed), 0, "参数错误不得产生任何网络连接");
+}
