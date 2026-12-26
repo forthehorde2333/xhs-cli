@@ -580,19 +580,29 @@ async fn cmd_creator_post(rest: &[String]) -> i32 {
     if !has_yes {
         let image_info_preview: Vec<serde_json::Value> = imgs.iter().map(|p| {
             let dim = std::fs::read(p).ok().and_then(|b| xhs_cli::creator::image_size(&b));
-            serde_json::json!({ "local_path": p, "width": dim.map(|d| d.0), "height": dim.map(|d| d.1), "file_id": "（上传后填充）" })
+            let mut item = serde_json::json!({
+                "local_path": p,
+                "width": dim.map(|d| d.0),
+                "height": dim.map(|d| d.1),
+                "file_id": "（上传后填充）",
+            });
+            if dim.is_none() {
+                item["warning"] = serde_json::json!("无法解析图片尺寸或格式");
+            }
+            item
         }).collect();
-        let desc_preview = if topics.is_empty() { text_v.to_string() } else { format!("{} {}", text_v, topics.iter().map(|t| format!("#{t}[话题]#")).collect::<Vec<_>>().join(" ")) };
         emit_json(&serde_json::json!({
             "ok": true,
             "dry_run": true,
             "action": "post",
             "title": title_v,
-            "desc": desc_preview,
-            "common": { "type": "normal", "privacy_info": { "type": privacy_type } },
+            "desc": text_v,
+            "common": { "type": "normal", "privacy_info": { "type": privacy_type, "op_type": 1 }, "hash_tag": [] },
             "image_info": image_info_preview,
             "local_images": imgs,
             "topics": topics,
+            "topics_requested": topics,
+            "topics_note": "话题 ID 将在 --yes 执行时查询解析；解析到的写入平台话题并拼 [话题]#，未找到的在 warnings 中列明且不附加",
             "privacy_type": privacy_type,
             "warning": xhs_cli::creator::risk_warning(&format!("{title_v} {text_v}")),
             "msg": "预览：未上传图片、未发布；确认无误后加 --yes 才会按【话题查询 → 图片上传 → 发布】顺序执行"
@@ -615,16 +625,43 @@ async fn cmd_creator_post(rest: &[String]) -> i32 {
     }
 
     let mut desc = text_v.to_string();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut topic_entities: Vec<serde_json::Value> = Vec::new();
     for kw in &topics {
         match search_topic_name(&mut session, kw).await {
-            Ok(Some((_, name))) => desc = format!("{desc} #{name}[话题]#"),
-            Ok(None) => {}
+            Ok(Some(t)) => {
+                let tag = format!("#{}[话题]#", t.name);
+                if !desc.contains(&tag) {
+                    if desc.ends_with(char::is_whitespace) {
+                        desc.push_str(&tag);
+                    } else {
+                        desc.push(' ');
+                        desc.push_str(&tag);
+                    }
+                }
+                let entity = xhs_cli::creator::topic_entity_json(&t);
+                let dup = topic_entities.iter().any(|e| e.get("id").and_then(|v| v.as_str()) == Some(t.id.as_str()));
+                if !dup {
+                    topic_entities.push(entity);
+                }
+            }
+            Ok(None) => {
+                warnings.push(format!("话题「{kw}」未找到对应平台话题，本次未附加该话题"));
+            }
             Err(e) => {
                 let code = exit_code_of(&e);
                 emit_json(&serde_json::json!({"ok": false, "stage": "topic", "msg": e.message}));
                 return code;
             }
         }
+    }
+    if desc.chars().count() > 1000 {
+        emit_json(&serde_json::json!({
+            "ok": false,
+            "stage": "validate",
+            "msg": format!("话题标签拼接后正文超过 1000 字（当前 {} 字），未上传图片也未发布", desc.chars().count()),
+        }));
+        return 2;
     }
 
     let mut uploaded = Vec::new();
@@ -639,17 +676,21 @@ async fn cmd_creator_post(rest: &[String]) -> i32 {
         }
     }
 
-    let payload = build_post_payload(title_v, &desc, &uploaded, privacy_type, None);
+    let payload = build_post_payload(title_v, &desc, &uploaded, privacy_type, None, &topic_entities);
     match post_note_typed(&mut session, &payload).await {
         Ok(v) => {
-            emit_json(&serde_json::json!({
+            let mut out = serde_json::json!({
                 "ok": true,
                 "dry_run": false,
                 "action": "post",
                 "warning": xhs_cli::creator::risk_warning(&format!("{title_v} {desc}")),
                 "result": v,
                 "tip": "笔记发布请求已提交一次；平台可能存在审核，请稍后人工确认公开状态，切勿重复发布"
-            }));
+            });
+            if !warnings.is_empty() {
+                out["warnings"] = serde_json::json!(warnings);
+            }
+            emit_json(&out);
             0
         }
         Err(e) => {

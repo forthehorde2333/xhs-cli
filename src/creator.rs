@@ -177,6 +177,7 @@ pub async fn get_permit(session: &mut crate::session::Session) -> Result<PermitI
     Ok(info)
 }
 
+#[derive(Debug)]
 pub struct UploadedImage {
     pub file_id: String,
     pub width: u32,
@@ -185,10 +186,32 @@ pub struct UploadedImage {
     pub file_size: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopicInfo {
+    pub id: String,
+    pub name: String,
+    pub link: Option<String>,
+}
+
+/// 话题实体 JSON：最小形态 {id, name, type:"topic"}，link 非空时附带。
+pub fn topic_entity_json(t: &TopicInfo) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".to_string(), json!(t.id));
+    obj.insert("name".to_string(), json!(t.name));
+    obj.insert("type".to_string(), json!("topic"));
+    if let Some(link) = &t.link {
+        if !link.trim().is_empty() {
+            obj.insert("link".to_string(), json!(link));
+        }
+    }
+    Value::Object(obj)
+}
+
 pub async fn upload_one_image(session: &mut crate::session::Session, path: &Path) -> Result<UploadedImage, ApiError> {
     // 先读本地文件与尺寸，路径错误时不浪费 permit 配额
     let bytes = std::fs::read(path).map_err(|e| business_err(format!("读取图片失败 {}: {e}", path.display())))?;
     let (width, height, mime) = image_size(&bytes).ok_or_else(|| business_err(format!("不支持的图片格式或无法解析宽高：{}", path.display())))?;
+    let file_size = bytes.len();
     let permit = get_permit(session).await?;
 
     // xt 与 expire_time 前 10 位秒数
@@ -196,7 +219,7 @@ pub async fn upload_one_image(session: &mut crate::session::Session, path: &Path
     let xt = if now_sec.len() > 10 { now_sec[..10].to_string() } else { now_sec };
     let exp = if permit.expire_time.len() >= 10 { permit.expire_time[..10].to_string() } else { permit.expire_time.clone() };
     let message = format!("{xt};{exp}");
-    let sig = ros_signature(&message, &permit.file_id, bytes.len() as u64, &permit.upload_host);
+    let sig = ros_signature(&message, &permit.file_id, file_size as u64, &permit.upload_host);
     let auth = ros_auth_header(&message, &sig);
 
     let upload_origin = if env_override_url("XHS_ROS_BASE_URL_OVERRIDE").is_some() {
@@ -222,7 +245,7 @@ pub async fn upload_one_image(session: &mut crate::session::Session, path: &Path
         hmap.insert(wreq::header::HeaderName::from_bytes(k.as_bytes()).unwrap(), wreq::header::HeaderValue::from_str(v).unwrap());
         orig.insert(k.clone());
     }
-    hmap.insert(wreq::header::HeaderName::from_static("content-length"), wreq::header::HeaderValue::from_str(&bytes.len().to_string()).unwrap());
+    hmap.insert(wreq::header::HeaderName::from_static("content-length"), wreq::header::HeaderValue::from_str(&file_size.to_string()).unwrap());
     orig.insert("content-length".to_string());
 
     let resp = session.client
@@ -230,14 +253,21 @@ pub async fn upload_one_image(session: &mut crate::session::Session, path: &Path
         .default_headers(false)
         .headers(hmap)
         .orig_headers(orig)
-        .body(bytes.clone())
+        .body(bytes)
         .timeout(std::time::Duration::from_secs(60))
         .send()
         .await
         .map_err(|e| business_err(format!("图片上传请求失败：{e}")))?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
-        return Err(business_err(format!("图片上传被拒绝（HTTP {status}）")));
+        let body_text = resp.text().await.unwrap_or_default();
+        let snippet: String = body_text.trim().chars().take(300).collect();
+        let msg = if snippet.is_empty() {
+            format!("图片上传被拒绝（HTTP {status}）")
+        } else {
+            format!("图片上传被拒绝（HTTP {status}）：{snippet}")
+        };
+        return Err(business_err(msg));
     }
 
     Ok(UploadedImage {
@@ -245,7 +275,7 @@ pub async fn upload_one_image(session: &mut crate::session::Session, path: &Path
         width,
         height,
         mime: mime.to_string(),
-        file_size: bytes.len(),
+        file_size,
     })
 }
 pub fn creator_rap_fingerprint() -> Vec<u8> {
@@ -275,6 +305,7 @@ pub fn build_post_payload(
     images: &[(String, u32, u32, String, usize)],
     privacy_type: u8,
     location: Option<Value>,
+    topics: &[Value],
 ) -> Value {
     let business_binds = "{\"version\":1,\"noteId\":0,\"bizType\":0,\"noteOrderBind\":{},\"notePostTiming\":{},\"noteCollectionBind\":{\"id\":\"\"},\"noteSketchCollectionBind\":{\"id\":\"\"},\"noteCopyBind\":{\"copyable\":false},\"interactionPermissionBind\":{\"commentPermission\":0},\"optionRelationList\":[]}";
     let source = "{\"type\":\"web\",\"ids\":\"\",\"extraInfo\":\"{\\\"subType\\\":\\\"official\\\",\\\"systemId\\\":\\\"web\\\"}\"}";
@@ -295,7 +326,12 @@ pub fn build_post_payload(
         })
     }).collect();
 
-    json!({
+    let has_loc = location
+        .as_ref()
+        .and_then(|v| v.as_object())
+        .map(|m| !m.is_empty())
+        .unwrap_or(false);
+    let mut payload = json!({
         "common": {
             "type": "normal",
             "title": title,
@@ -304,7 +340,7 @@ pub fn build_post_payload(
             "source": source,
             "business_binds": business_binds,
             "ats": [],
-            "hash_tag": [],
+            "hash_tag": json!(topics),
             "post_loc": location.unwrap_or_else(|| json!({})),
             "privacy_info": {
                 "op_type": 1,
@@ -317,31 +353,63 @@ pub fn build_post_payload(
         },
         "image_info": { "images": img_items },
         "video_info": null
-    })
+    });
+    if !has_loc {
+        // 未选地点时带 post_loc:{} 会触发平台 -9059 参数错误，必须整键移除
+        if let Some(common) = payload.get_mut("common").and_then(|c| c.as_object_mut()) {
+            common.remove("post_loc");
+        }
+    }
+    payload
 }
 
-pub async fn search_topic_name(session: &mut crate::session::Session, keyword: &str) -> Result<Option<(String, String)>, ApiError> {
+pub async fn search_topic_name(session: &mut crate::session::Session, keyword: &str) -> Result<Option<TopicInfo>, ApiError> {
     let api = "/web_api/sns/v1/search/topic";
     let body = json!({
         "keyword": keyword,
         "suggest_topic_request": { "title": "", "desc": format!("#{keyword}") },
         "page": { "page_size": 20, "page": 1 }
     });
-    let v = post_creator_api(session, api, &body.to_string()).await?;
-    let arr = v.pointer("/data/result").and_then(|a| a.as_array())
+    // 话题查询走 edith 域名 + www Origin/Referer（对齐上游 get_topic），不是 creator 域
+    let v = crate::http::post_api_typed(session, api, &body.to_string()).await?;
+    let arr = v
+        .pointer("/data/topic_info_dtos")
+        .and_then(|a| a.as_array())
+        .or_else(|| v.pointer("/data/result").and_then(|a| a.as_array()))
         .or_else(|| v.pointer("/data/topics").and_then(|a| a.as_array()));
-    if let Some(first) = arr.and_then(|a| a.first()) {
-        let id = first.get("id").or_else(|| first.get("topic_id")).and_then(|x| match x {
-            Value::String(s) => Some(s.clone()),
-            Value::Number(n) => Some(n.to_string()),
-            _ => None,
-        });
-        let name = first.get("name").or_else(|| first.get("topic_name")).and_then(|s| s.as_str()).unwrap_or(keyword).to_string();
-        if let Some(id) = id.filter(|s| !s.is_empty()) {
-            return Ok(Some((id, name)));
-        }
+    let Some(arr) = arr else { return Ok(None) };
+    let parse = |item: &Value| -> Option<TopicInfo> {
+        let id = item
+            .get("id")
+            .or_else(|| item.get("topic_id"))
+            .and_then(|x| match x {
+                Value::String(s) => Some(s.trim().to_string()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .filter(|s| !s.is_empty())?;
+        let name = item
+            .get("name")
+            .or_else(|| item.get("topic_name"))
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(keyword)
+            .to_string();
+        let link = item
+            .get("link")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Some(TopicInfo { id, name, link })
+    };
+    // 精确匹配 name == keyword 优先于第一条（对齐上游 select_topic）
+    let exact = arr.iter().filter_map(parse).find(|t| t.name == keyword.trim());
+    if exact.is_some() {
+        return Ok(exact);
     }
-    Ok(None)
+    Ok(arr.iter().filter_map(parse).next())
 }
 
 pub async fn post_note_typed(
@@ -365,25 +433,6 @@ pub async fn post_note_typed(
     let raw = crate::http::send_request(&session.client, "POST", &url, &headers, Some(body.as_str()), Some(std::time::Duration::from_secs(30)))
         .await
         .map_err(|e| business_err(format!("发布请求失败：{e}")))?;
-    let host = crate::headers::host_of(&url);
-    crate::session::merge_response_cookies(session, &raw.set_cookies, &host);
-    crate::error::classify_response(raw.status, &raw.body, &raw.headers)
-}
-
-/// 发送带创作者 Referer/Origin 的 POST 请求并合并 Set-Cookie。
-pub async fn post_creator_api(
-    session: &mut crate::session::Session,
-    api: &str,
-    data_json: &str,
-) -> Result<Value, ApiError> {
-    let overrides = crate::headers::SignOverrides::default();
-    let (headers_raw, body) = crate::headers::signed_request_params(session, api, data_json, "POST", &overrides)
-        .map_err(|e| business_err(e))?;
-    let headers = with_creator_origin(headers_raw);
-    let url = crate::http::full_url(api);
-    let raw = crate::http::send_request(&session.client, "POST", &url, &headers, Some(body.as_str()), Some(std::time::Duration::from_secs(30)))
-        .await
-        .map_err(|e| business_err(e))?;
     let host = crate::headers::host_of(&url);
     crate::session::merge_response_cookies(session, &raw.set_cookies, &host);
     crate::error::classify_response(raw.status, &raw.body, &raw.headers)

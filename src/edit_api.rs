@@ -13,8 +13,6 @@ pub const DETAIL_API: &str = "/web_api/sns/capa/postgw/note/detail";
 pub const BUSINESS_BIND_API: &str = "/web_api/sns/capa/postgw/note/business_bind";
 pub const UPDATE_API: &str = "/web_api/sns/capa/postgw/note/update";
 
-const OWNERSHIP_ERR_MSG: &str = "无法读取本人可编辑原稿（仅支持修改当前登录账号本人的笔记）";
-
 #[derive(Debug, Clone, Default)]
 pub struct EditOptions {
     pub title: Option<String>,
@@ -95,17 +93,11 @@ fn extract_original_id(original: &Value) -> Option<String> {
         .or_else(|| non_empty_trimmed(original.pointer("/common/id")))
 }
 
-fn envelope_failed(env: &Value) -> bool {
-    let code_ok = env.get("code").and_then(|c| c.as_i64()) == Some(0);
-    let success_true = env.get("success").and_then(|s| s.as_bool()) == Some(true);
-    !code_ok && !success_true
-}
-
 fn business_err(code: Option<i64>, detail: impl Into<String>) -> ApiError {
     ApiError {
         kind: ErrorKind::Business,
         code,
-        message: format!("{OWNERSHIP_ERR_MSG}：{}", detail.into()),
+        message: detail.into(),
         verify_type: None,
         verify_uuid: None,
     }
@@ -115,23 +107,11 @@ fn truncate_200(s: &str) -> String {
     s.chars().take(200).collect()
 }
 
-fn business_bind_err_from_env(env: &Value) -> ApiError {
-    let code = env.get("code").and_then(|c| c.as_i64());
-    let msg = truncate_200(env.get("msg").and_then(|m| m.as_str()).unwrap_or("business_bind 返回业务错误"));
-    ApiError {
-        kind: ErrorKind::Business,
-        code,
-        message: format!("business_bind 拉取失败（拒绝丢弃原话题绑定）: {msg}"),
-        verify_type: None,
-        verify_uuid: None,
-    }
-}
-
 fn wrap_bind_business_err(e: &ApiError) -> ApiError {
     ApiError {
         kind: ErrorKind::Business,
         code: e.code,
-        message: format!("business_bind 拉取失败（拒绝丢弃原话题绑定）: {}", truncate_200(&e.message)),
+        message: format!("拉取原稿绑定（business_bind）失败：{}", truncate_200(&e.message)),
         verify_type: None,
         verify_uuid: None,
     }
@@ -143,24 +123,28 @@ pub async fn fetch_editable_note(session: &mut Session, note_id: &str) -> Result
         &format!("{DETAIL_API}?note_id={note_id}&source=web&edit_mode=1"),
     )
     .await?;
-    if envelope_failed(&detail) {
-        let code = detail.get("code").and_then(|c| c.as_i64());
-        let msg = detail.get("msg").and_then(|m| m.as_str()).unwrap_or("detail 返回业务失败");
-        return Err(business_err(code, truncate_200(msg)));
-    }
 
     // 归属硬校验前置：非本人笔记在 sleep 与第二次 GET 之前立即拒绝。
     let data = detail
         .get("data")
         .filter(|d| !d.is_null() && d.is_object())
         .cloned()
-        .ok_or_else(|| business_err(detail.get("code").and_then(|c| c.as_i64()), "detail.data 缺失或为空"))?;
-    let orig_id = extract_original_id(&data)
-        .ok_or_else(|| business_err(detail.get("code").and_then(|c| c.as_i64()), "原稿缺少可校验的归属 ID"))?;
+        .ok_or_else(|| {
+            business_err(
+                detail.get("code").and_then(|c| c.as_i64()),
+                "原稿数据不完整（无法确认归属），已拒绝修改",
+            )
+        })?;
+    let orig_id = extract_original_id(&data).ok_or_else(|| {
+        business_err(
+            detail.get("code").and_then(|c| c.as_i64()),
+            "原稿数据不完整（无法确认归属），已拒绝修改",
+        )
+    })?;
     if orig_id != note_id {
         return Err(business_err(
             detail.get("code").and_then(|c| c.as_i64()),
-            format!("原稿归属 ID ({orig_id}) 与目标 note_id ({note_id}) 不一致"),
+            format!("非本人笔记或归属不匹配（原稿归属 {orig_id} 与目标 {note_id} 不一致，仅支持修改本人笔记）"),
         ));
     }
 
@@ -177,13 +161,7 @@ pub async fn fetch_editable_note(session: &mut Session, note_id: &str) -> Result
         Err(e) => return Err(wrap_bind_business_err(&e)),
     };
 
-    if envelope_failed(&bind_env) {
-        return Err(business_bind_err_from_env(&bind_env));
-    }
-    let bind_data = match bind_env.get("data") {
-        None | Some(Value::Null) => json!([]),
-        Some(v) => v.clone(),
-    };
+    let bind_data = bind_env.get("data").cloned().unwrap_or(Value::Null);
     Ok((data, bind_data))
 }
 
@@ -211,9 +189,15 @@ fn extract_original_images(original: &Value) -> Vec<Value> {
     ];
     for cand in candidates.into_iter().flatten() {
         if let Some(arr) = cand.as_array() {
+            if arr.is_empty() {
+                continue;
+            }
             return normalize_image_array(arr);
         }
         if let Some(inner) = cand.get("images").and_then(|v| v.as_array()) {
+            if inner.is_empty() {
+                continue;
+            }
             return normalize_image_array(inner);
         }
     }
@@ -221,42 +205,50 @@ fn extract_original_images(original: &Value) -> Vec<Value> {
 }
 
 fn build_image_info(original: &Value, opts: &EditOptions, uploaded_images: Option<&[Value]>) -> Result<Value, String> {
+    let wrap = |list: Vec<Value>| -> Value {
+        if let Some(obj) = original.get("image_info").and_then(|v| v.as_object()) {
+            let mut m = obj.clone();
+            m.insert("images".to_string(), Value::Array(list));
+            Value::Object(m)
+        } else {
+            json!({ "images": list })
+        }
+    };
     if !opts.images.is_empty() {
         if let Some(list) = uploaded_images {
             if list.is_empty() {
                 return Err("PARAM:替换图片列表为空，图文笔记至少保留一张图片".to_string());
             }
-            return Ok(Value::Array(list.to_vec()));
+            return Ok(wrap(list.to_vec()));
         }
         let placeholders: Vec<Value> = opts.images.iter().map(|p| {
-            let (w, h) = std::fs::read(p)
+            let dim = std::fs::read(p)
                 .ok()
-                .and_then(|b| crate::creator::image_size(&b))
-                .map(|(w, h, _)| (w, h))
-                .unwrap_or((0, 0));
+                .and_then(|b| crate::creator::image_size(&b));
             json!({
                 "local_path": p.to_string_lossy(),
-                "width": w,
-                "height": h,
+                "width": dim.map(|d| json!(d.0)).unwrap_or(Value::Null),
+                "height": dim.map(|d| json!(d.1)).unwrap_or(Value::Null),
                 "file_id": "（--yes 执行时上传后填充）",
             })
         }).collect();
-        return Ok(Value::Array(placeholders));
+        return Ok(wrap(placeholders));
     }
     let arr = extract_original_images(original);
     if arr.is_empty() {
-        return Err("PARAM:image_info 为空，图文笔记必须至少包含一张带 file_id 的图片".to_string());
+        return Err("PARAM:image_info.images 为空，图文笔记必须至少保留一张图片".to_string());
     }
-    Ok(Value::Array(arr))
+    Ok(wrap(arr))
 }
 
 fn append_topic_tags(desc: &str, resolved: &[(String, String)], opts_topics: &[String]) -> String {
     let mut out = desc.to_string();
-    let pairs: Vec<(&str, &str)> = if !resolved.is_empty() {
-        resolved.iter().map(|(id, name)| (id.as_str(), name.as_str())).collect()
-    } else {
-        opts_topics.iter().map(|name| ("", name.as_str())).collect()
-    };
+    let mut pairs: Vec<(&str, &str)> = resolved.iter().map(|(id, name)| (id.as_str(), name.as_str())).collect();
+    for kw in opts_topics {
+        if !resolved.iter().any(|(_, name)| name == kw) {
+            pairs.push(("", kw.as_str()));
+        }
+    }
     for (tag_id, tag_name) in pairs {
         if tag_name.trim().is_empty() { continue; }
         let tag = if !tag_id.trim().is_empty() {
@@ -279,66 +271,66 @@ fn append_topic_tags(desc: &str, resolved: &[(String, String)], opts_topics: &[S
     out
 }
 
-fn merge_business_binds(binds: &Value, resolved: &[(String, String)], opts_topics: &[String]) -> String {
-    let mut arr: Vec<Value> = if let Some(a) = binds.as_array() {
-        a.clone()
-    } else if let Some(a) = binds.get("binds").and_then(|v| v.as_array()) {
-        a.clone()
-    } else if let Some(a) = binds.get("list").and_then(|v| v.as_array()) {
-        a.clone()
-    } else {
-        Vec::new()
-    };
-    if !opts_topics.is_empty() {
-        let pairs: Vec<(&str, &str)> = if !resolved.is_empty() {
-            resolved.iter().map(|(id, name)| (id.as_str(), name.as_str())).collect()
-        } else {
-            opts_topics.iter().map(|name| ("", name.as_str())).collect()
-        };
-        for (id, name) in pairs {
-            if name.is_empty() { continue; }
-            let exists = arr.iter().any(|item| {
-                let id_match = !id.is_empty() && item.get("id").and_then(|v| v.as_str()) == Some(id);
-                let name_match = item.get("name").and_then(|v| v.as_str()) == Some(name);
-                id_match || name_match
-            });
-            if !exists {
-                let mut obj = Map::new();
-                if !id.is_empty() {
-                    obj.insert("id".to_string(), json!(id));
-                }
-                obj.insert("name".to_string(), json!(name));
-                obj.insert("type".to_string(), json!("topic"));
-                arr.push(Value::Object(obj));
-            }
-        }
-    }
-    serde_json::to_string(&arr).unwrap_or_else(|_| "[]".to_string())
+fn default_binds_object() -> Value {
+    json!({
+        "version": 1,
+        "noteId": 0,
+        "bizType": 0,
+        "noteOrderBind": {},
+        "notePostTiming": {"postTime": null},
+        "noteCollectionBind": {"id": ""},
+        "optionRelationList": []
+    })
 }
 
-fn build_privacy_info(original: &Value, common_src: Option<&Map<String, Value>>, opts_privacy: Option<u8>) -> Value {
+/// 解析 business_bind 接口返回的 data：对象原样透传，null/空数组用默认对象，其余形态报错。
+fn resolve_binds_value(binds: &Value) -> Result<Value, String> {
+    let parsed: Value = match binds {
+        Value::String(s) => serde_json::from_str(s)
+            .map_err(|e| format!("business_binds JSON 解析失败: {e}"))?,
+        other => other.clone(),
+    };
+    match parsed {
+        Value::Object(obj) => Ok(Value::Object(obj)),
+        Value::Null => Ok(default_binds_object()),
+        Value::Array(arr) if arr.is_empty() => Ok(default_binds_object()),
+        _ => Err("原稿 business_binds 形态异常，拒绝丢弃绑定".to_string()),
+    }
+}
+
+fn build_privacy_info(
+    original: &Value,
+    common_src: Option<&Map<String, Value>>,
+    opts_privacy: Option<u8>,
+) -> Result<Value, String> {
     let obj_from = |v: &Value| v.as_object().cloned();
     let base = common_src.and_then(|c| c.get("privacy_info")).and_then(obj_from)
         .or_else(|| original.get("privacy_info").and_then(obj_from))
         .or_else(|| common_src.and_then(|c| c.get("privacy")).and_then(obj_from))
         .or_else(|| original.get("privacy").and_then(obj_from));
     if let Some(mut obj) = base {
-        if let Some(t) = opts_privacy {
-            obj.insert("op_type".to_string(), json!(1));
-            obj.insert("type".to_string(), json!(t));
+        let has_type = obj.get("type").and_then(|v| v.as_u64()).is_some();
+        if has_type || opts_privacy.is_some() {
+            if let Some(t) = opts_privacy {
+                obj.insert("op_type".to_string(), json!(1));
+                obj.insert("type".to_string(), json!(t));
+            } else if !obj.contains_key("op_type") {
+                obj.insert("op_type".to_string(), json!(1));
+            }
+            return Ok(Value::Object(obj));
         }
-        return Value::Object(obj);
     }
     let numeric = common_src.and_then(|c| c.get("privacy")).and_then(|v| v.as_u64())
-        .or_else(|| original.get("privacy").and_then(|v| v.as_u64()));
+        .or_else(|| original.get("privacy").and_then(|v| v.as_u64()))
+        .or_else(|| original.pointer("/privacy/type").and_then(|v| v.as_u64()));
     if let Some(n) = numeric {
         let t = opts_privacy.unwrap_or(n as u8);
-        return json!({"type": t, "op_type": 1});
+        return Ok(json!({"type": t, "op_type": 1}));
     }
     if let Some(t) = opts_privacy {
-        return json!({"type": t, "op_type": 1});
+        return Ok(json!({"type": t, "op_type": 1}));
     }
-    json!({"type": 0, "op_type": 1})
+    Err("原稿隐私信息缺失，拒绝猜测可见范围".to_string())
 }
 
 pub fn merge_edit_payload(
@@ -356,7 +348,6 @@ pub fn merge_edit_payload(
     }
 
     let common_src = original.get("common").and_then(|c| c.as_object());
-    let is_flat = common_src.is_none();
     let pick_str = |key: &str| -> Option<String> {
         common_src.and_then(|c| c.get(key)).and_then(|v| v.as_str()).map(str::to_string)
             .or_else(|| original.get(key).and_then(|v| v.as_str()).map(str::to_string))
@@ -384,46 +375,79 @@ pub fn merge_edit_payload(
 
     let image_info = build_image_info(original, opts, uploaded_images)?;
 
+    // common 白名单组装：优先原稿 common，否则从扁平 data 提取白名单键
+    const COMMON_WHITELIST: &[&str] = &[
+        "type", "title", "desc", "ats", "hash_tag", "post_loc", "post_locs",
+        "metadata", "source", "business_binds", "biz_relations", "capa_version",
+    ];
     let mut common: Map<String, Value> = Map::new();
-    if is_flat {
-        const SKIP_FLAT: &[&str] = &[
-            "note_id", "id", "type", "title", "desc", "privacy", "privacy_info",
-            "business_binds", "image_info", "images", "images_list", "location", "at_user",
-            "common", "url", "xsec_token", "xsec_source", "time", "last_update_time",
-        ];
-        if let Some(obj) = original.as_object() {
-            for (k, v) in obj {
-                if !SKIP_FLAT.contains(&k.as_str()) {
-                    common.insert(k.clone(), v.clone());
-                }
+    if let Some(cs) = common_src {
+        for k in COMMON_WHITELIST {
+            if let Some(v) = cs.get(*k) {
+                common.insert((*k).to_string(), v.clone());
             }
         }
-    }
-    if let Some(cs) = common_src {
-        common.extend(cs.iter().map(|(k, v)| (k.clone(), v.clone())));
+        if let Some(g) = cs.get("goods_info").filter(|v| !v.is_null() && v.as_object().map(|m| !m.is_empty()).unwrap_or(false)) {
+            common.insert("goods_info".to_string(), g.clone());
+        }
+    } else if let Some(obj) = original.as_object() {
+        for k in COMMON_WHITELIST {
+            if let Some(v) = obj.get(*k) {
+                common.insert((*k).to_string(), v.clone());
+            }
+        }
+        if let Some(g) = obj.get("goods_info").filter(|v| !v.is_null() && v.as_object().map(|m| !m.is_empty()).unwrap_or(false)) {
+            common.insert("goods_info".to_string(), g.clone());
+        }
     }
 
     common.insert("note_id".to_string(), json!(target_note_id));
     common.insert("type".to_string(), json!(pick_str("type").unwrap_or_else(|| "normal".to_string())));
     common.insert("title".to_string(), json!(title));
     common.insert("desc".to_string(), json!(desc));
-    common.insert("privacy_info".to_string(), build_privacy_info(original, common_src, opts.privacy));
+    let privacy_info = build_privacy_info(original, common_src, opts.privacy)?;
+    common.insert("privacy_info".to_string(), privacy_info);
     common.remove("privacy");
 
-    let business_binds_str = merge_business_binds(binds, resolved_topic_tags, &opts.topics);
+    let base_hash_tag: Vec<Value> = common_src
+        .and_then(|c| c.get("hash_tag"))
+        .or_else(|| original.get("hash_tag"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut hash_tag = base_hash_tag;
+    for (id, name) in resolved_topic_tags {
+        let id = id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let exists = hash_tag.iter().any(|item| item.get("id").and_then(|v| v.as_str()) == Some(id));
+        if !exists {
+            hash_tag.push(json!({"id": id, "name": name, "type": "topic"}));
+        }
+    }
+    common.insert("hash_tag".to_string(), Value::Array(hash_tag));
+
+    let binds_value = resolve_binds_value(binds)?;
+    let business_binds_str = binds_value.to_string();
     common.insert("business_binds".to_string(), json!(business_binds_str));
+
+    // post_loc 非非空对象时移除，防平台 -9059 参数错误
+    let post_loc_ok = common.get("post_loc").map(|v| v.as_object().map(|m| !m.is_empty()).unwrap_or(false)).unwrap_or(false);
+    if !post_loc_ok {
+        common.remove("post_loc");
+    }
+
+    let video_info = original
+        .get("video_info")
+        .or_else(|| common_src.and_then(|c| c.get("video_info")))
+        .cloned()
+        .unwrap_or(Value::Null);
 
     let mut out: Map<String, Value> = Map::new();
     out.insert("common".to_string(), Value::Object(common));
     out.insert("image_info".to_string(), image_info);
-    out.insert("business_binds".to_string(), json!(business_binds_str));
-    if let Some(obj) = original.as_object() {
-        for key in ["location", "at_user"] {
-            if let Some(v) = obj.get(key) {
-                out.insert(key.to_string(), v.clone());
-            }
-        }
-    }
+    out.insert("video_info".to_string(), video_info);
     Ok(Value::Object(out))
 }
 
@@ -495,29 +519,18 @@ fn orig_str(orig: &Value, key: &str) -> String {
         .to_string()
 }
 
-fn orig_privacy(orig: &Value) -> u8 {
-    orig.pointer("/common/privacy_info/type")
-        .or_else(|| orig.pointer("/privacy_info/type"))
+/// 原稿隐私 type：依次查 /privacy/type、/common/privacy_info/type、/privacy_info/type、数值 privacy；缺失返回 None（不默认 0）。
+fn orig_privacy(orig: &Value) -> Option<u64> {
+    orig.pointer("/privacy/type")
         .and_then(|v| v.as_u64())
-        .map(|n| n as u8)
-        .unwrap_or(0)
+        .or_else(|| orig.pointer("/common/privacy_info/type").and_then(|v| v.as_u64()))
+        .or_else(|| orig.pointer("/privacy_info/type").and_then(|v| v.as_u64()))
+        .or_else(|| orig.pointer("/common/privacy").and_then(|v| v.as_u64()))
+        .or_else(|| orig.get("privacy").and_then(|v| v.as_u64()))
 }
 
 fn orig_images(orig: &Value) -> Vec<Value> {
-    for cand in [
-        orig.get("image_info"),
-        orig.pointer("/common/image_info"),
-        orig.get("images_list"),
-        orig.get("images"),
-    ].into_iter().flatten() {
-        if let Some(arr) = cand.as_array() {
-            return arr.clone();
-        }
-        if let Some(arr) = cand.get("images").and_then(|v| v.as_array()) {
-            return arr.clone();
-        }
-    }
-    Vec::new()
+    extract_original_images(orig)
 }
 
 fn readback_summary_of(orig: &Value) -> Value {
@@ -526,19 +539,38 @@ fn readback_summary_of(orig: &Value) -> Value {
         "title": orig_str(orig, "title"),
         "desc_excerpt": desc,
         "image_count": orig_images(orig).len(),
-        "privacy_type": orig_privacy(orig),
+        "privacy_type": orig_privacy(orig).map(|n| json!(n)).unwrap_or(Value::Null),
     })
+}
+
+/// 平台回读会把正文中的连续换行折叠为单个换行（含 \r\n 先归一为 \n）。
+fn collapse_newlines(s: &str) -> String {
+    let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len());
+    let mut prev_nl = false;
+    for ch in normalized.chars() {
+        if ch == '\n' {
+            if !prev_nl {
+                out.push(ch);
+            }
+            prev_nl = true;
+        } else {
+            out.push(ch);
+            prev_nl = false;
+        }
+    }
+    out
 }
 
 async fn resolve_edit_topics(session: &mut Session, topics: &[String], warnings: &mut Vec<String>) -> Result<Vec<(String, String)>, ApiError> {
     let mut out = Vec::with_capacity(topics.len());
     for kw in topics {
         match search_topic_name(session, kw).await {
-            Ok(Some((id, name))) => {
-                out.push((id, if name.is_empty() { kw.clone() } else { name }));
+            Ok(Some(info)) => {
+                out.push((info.id, if info.name.is_empty() { kw.clone() } else { info.name }));
             }
             Ok(None) => {
-                warnings.push(format!("话题「{kw}」未解析到平台话题 ID，降级为普通文本标签 #{kw}#"));
+                warnings.push(format!("话题「{kw}」未解析到平台话题 ID，仅作为普通文本标签 #{kw}# 写入正文，不绑定平台话题"));
                 out.push((String::new(), kw.clone()));
             }
             Err(e) => {
@@ -546,7 +578,7 @@ async fn resolve_edit_topics(session: &mut Session, topics: &[String], warnings:
                 if code == 5 || code == 3 {
                     return Err(e);
                 }
-                warnings.push(format!("话题「{kw}」解析失败（{}），降级为普通文本标签 #{kw}#", e.message));
+                warnings.push(format!("话题「{kw}」解析失败（{}），仅作为普通文本标签 #{kw}# 写入正文，不绑定平台话题", e.message));
                 out.push((String::new(), kw.clone()));
             }
         }
@@ -653,6 +685,11 @@ pub async fn cmd_edit(env: Option<&str>, note_arg: &str, opts: EditOptions, yes:
             Err(e) => return edit_api_err(action, &note_id, &e),
         }
     };
+    // 参数类校验（标题/正文长度、隐私、binds、image_info 占位）前置到上传前，0 上传 0 PUT
+    if let Err(msg) = merge_edit_payload(&note_id, &orig, &binds, &opts, &resolved_tags, None) {
+        let (code, text) = split_param_err(&msg);
+        return edit_fail(action, &note_id, code, text);
+    }
     let mut uploaded_images: Vec<Value> = Vec::new();
     if !opts.images.is_empty() {
         for (idx, path) in opts.images.iter().enumerate() {
@@ -687,7 +724,12 @@ pub async fn cmd_edit(env: Option<&str>, note_arg: &str, opts: EditOptions, yes:
         .map(|d| d.chars().count() <= 1000)
         .unwrap_or(false);
     let note_ok = payload.pointer("/common/note_id").and_then(|v| v.as_str()) == Some(note_id.as_str());
-    let imgs_ok = payload.get("image_info").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
+    let imgs_ok = payload
+        .get("image_info")
+        .and_then(|v| v.get("images"))
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
     if !(note_ok && title_ok && desc_ok && imgs_ok) {
         return edit_fail(action, &note_id, 1, "合并后的编辑 payload 未通过本地硬校验（note_id/title/desc/image_info），拒绝发送 PUT");
     }
@@ -696,24 +738,10 @@ pub async fn cmd_edit(env: Option<&str>, note_arg: &str, opts: EditOptions, yes:
     let put_body = payload.to_string();
     let sub_title = payload.pointer("/common/title").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let sub_desc = payload.pointer("/common/desc").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let sub_privacy_type = payload.pointer("/common/privacy_info/type").and_then(|v| v.as_u64());
+    let sub_image_count = payload.pointer("/image_info/images").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
     match put_api_typed(&mut session, UPDATE_API, &put_body).await {
         Ok(v) => {
-            let success = v.get("success").and_then(|b| b.as_bool()) == Some(true)
-                || v.get("code").and_then(|c| c.as_i64()) == Some(0);
-            if !success {
-                let msg = v.get("msg").and_then(|m| m.as_str()).unwrap_or("平台返回业务失败").to_string();
-                let code = v.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
-                edit_out_json(&json!({
-                    "ok": false,
-                    "action": action,
-                    "note_id": note_id,
-                    "code": code,
-                    "msg": msg,
-                    "result": v,
-                }));
-                return 1;
-            }
-
             let wait = if std::env::var("XHS_EDIT_STEP_DELAY_MS").is_ok() {
                 step_delay()
             } else {
@@ -721,27 +749,54 @@ pub async fn cmd_edit(env: Option<&str>, note_arg: &str, opts: EditOptions, yes:
             };
             tokio::time::sleep(wait).await;
             let readback = get_creator_api_typed(&mut session, &format!("{DETAIL_API}?note_id={note_id}&source=web&edit_mode=1")).await;
-            let (verified, summary) = match readback {
+            let (verified, mismatches, summary): (bool, Vec<&'static str>, Value) = match readback {
                 Ok(rb) => {
-                    let rob = rb.get("data").filter(|d| d.is_object()).unwrap_or(&rb);
-                    let rb_title = orig_str(rob, "title").trim().to_string();
-                    let rb_desc = orig_str(rob, "desc");
-                    let title_match = rb_title == sub_title;
-                    let desc_match = rb_desc.trim() == sub_desc.trim();
-                    (title_match && desc_match, readback_summary_of(rob))
+                    match rb.get("data").filter(|d| d.is_object()) {
+                        Some(rob) => {
+                            let mut mismatches: Vec<&'static str> = Vec::new();
+                            if orig_str(rob, "title").trim() != sub_title {
+                                mismatches.push("title");
+                            }
+                            if collapse_newlines(&orig_str(rob, "desc")).trim() != collapse_newlines(&sub_desc).trim() {
+                                mismatches.push("desc");
+                            }
+                            if orig_privacy(rob) != sub_privacy_type {
+                                mismatches.push("privacy");
+                            }
+                            if orig_images(rob).len() != sub_image_count {
+                                mismatches.push("images");
+                            }
+                            let rb_hash_ids: Vec<String> = rob
+                                .get("hash_tag")
+                                .or_else(|| rob.pointer("/common/hash_tag"))
+                                .and_then(|v| v.as_array())
+                                .map(|arr| arr.iter().filter_map(|it| it.get("id").and_then(|v| v.as_str()).map(str::to_string)).collect())
+                                .unwrap_or_default();
+                            let tag_missing = resolved_tags.iter().any(|(id, _)| {
+                                let id = id.trim();
+                                !id.is_empty() && !rb_hash_ids.iter().any(|x| x == id)
+                            });
+                            if tag_missing {
+                                mismatches.push("hash_tag");
+                            }
+                            (mismatches.is_empty(), mismatches, readback_summary_of(rob))
+                        }
+                        None => (false, vec!["readback"], Value::Null),
+                    }
                 }
-                Err(_) => (false, Value::Null),
+                Err(_) => (false, vec!["readback"], Value::Null),
             };
             let msg = if verified {
                 "笔记已原地更新并回读确认"
             } else {
-                "平台编辑已提交，可能仍在审核刷新中，请勿重复提交"
+                "平台编辑已提交，但部分字段尚未回读确认（见 mismatches），可能仍在审核刷新中，请勿重复提交"
             };
             let mut out = json!({
                 "ok": true,
                 "action": "edit",
                 "note_id": note_id,
                 "verified": verified,
+                "mismatches": mismatches,
                 "result": v,
                 "readback_summary": summary,
                 "msg": msg,
@@ -753,7 +808,7 @@ pub async fn cmd_edit(env: Option<&str>, note_arg: &str, opts: EditOptions, yes:
             0
         }
         Err(e) => {
-            if e.message.starts_with("UNCERTAIN_PUT:") || (e.kind == ErrorKind::Business && e.message.starts_with("HTTP 5")) {
+            if e.message.starts_with("UNCERTAIN_PUT:") {
                 edit_out_json(&json!({
                     "ok": false,
                     "action": action,
@@ -807,4 +862,3 @@ pub async fn cmd_edit_status(env: Option<&str>, note_arg: &str, json: bool) -> i
     }));
     0
 }
-
