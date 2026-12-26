@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{err_msg, image_formats_value, num_of, text_of};
-use crate::http::post_json_async;
 use crate::session::Session;
 
 const FEED_API: &str = "/api/sns/web/v1/feed";
@@ -205,13 +204,3 @@ pub async fn get_note_typed(s: &mut Session, url: &str) -> Result<Note, crate::e
     })
 }
 
-/// 取笔记详情。
-pub async fn get_note(s: &mut Session, url: &str) -> Result<Note, String> {
-    let parsed = parse_note_url(url);
-    let body = feed_body(&parsed.note_id, &parsed.xsec_source, &parsed.xsec_token);
-    let v = post_json_async(s, FEED_API, &body).await?;
-    if v.get("success").and_then(|x| x.as_bool()) == Some(false) {
-        return Err(err_msg(&v, "detail 失败"));
-    }
-    map_note(&v).ok_or_else(|| err_msg(&v, "detail: 空 note_card"))
-}

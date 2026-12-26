@@ -424,3 +424,596 @@ fn fetch_note_bare_id_uses_indexed_token() {
     assert!(feed_req.1.contains("IndexedTok999"), "feed 请求应使用索引里的 xsec_token: {}", feed_req.1);
     let _ = std::fs::remove_dir_all(&home);
 }
+// ===================== Task 4 additions =====================
+
+struct RouteMock {
+    pub base_url: String,
+    pub requests: Arc<Mutex<Vec<(String, String)>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for RouteMock {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn spawn_route_mock<F>(handler: F) -> RouteMock
+where
+    F: Fn(&str, &str, &str) -> (u16, String, Vec<(String, String)>) + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let r2 = requests.clone();
+    let s2 = stop.clone();
+    let handler = Arc::new(handler);
+    let handle = std::thread::spawn(move || {
+        while !s2.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut raw: Vec<u8> = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                raw.extend_from_slice(&buf[..n]);
+                                let s = String::from_utf8_lossy(&raw);
+                                if let Some(pos) = s.find("\r\n\r\n") {
+                                    let head = &s[..pos];
+                                    let mut cl = 0usize;
+                                    for line in head.lines() {
+                                        let lower = line.to_ascii_lowercase();
+                                        if let Some(v) = lower.strip_prefix("content-length:") {
+                                            cl = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                    if raw.len() >= pos + 4 + cl {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    let first_line = text.lines().next().unwrap_or("").to_string();
+                    let method = first_line.split_whitespace().next().unwrap_or("").to_string();
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let body_str = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                    r2.lock().unwrap().push((method.clone(), format!("{path} BODY={body_str}")));
+                    let (status, body, extra) = handler(&method, &path, &body_str);
+                    let status_line = match status {
+                        200 => "200 OK".to_string(),
+                        461 => "461 Precondition Required".to_string(),
+                        471 => "471 Precondition Required".to_string(),
+                        other => format!("{other} Error"),
+                    };
+                    let mut extra_block = String::new();
+                    for (k, v) in extra {
+                        extra_block.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra_block}\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    RouteMock {
+        base_url: format!("http://{addr}"),
+        requests,
+        stop,
+        handle: Some(handle),
+    }
+}
+
+fn user_me_body() -> String {
+    r#"{"success":true,"data":{"user_id":"mock-user-1"}}"#.to_string()
+}
+
+fn feed_ok_json(note_id: &str, title: &str, images: &[String]) -> String {
+    let image_list: Vec<serde_json::Value> = images
+        .iter()
+        .map(|u| serde_json::json!({"url_default": u}))
+        .collect();
+    serde_json::json!({
+        "success": true,
+        "data": {"items": [{
+            "id": note_id,
+            "note_card": {
+                "title": title,
+                "desc": "Mock 正文",
+                "type": "normal",
+                "user": {"nickname": "作者"},
+                "interact_info": {"liked_count": "10", "collected_count": "2", "comment_count": "3"},
+                "image_list": image_list
+            }
+        }]}
+    })
+    .to_string()
+}
+
+fn comment_empty_body() -> String {
+    r#"{"success":true,"data":{"has_more":false,"comments":[]}}"#.to_string()
+}
+
+fn source_note_id(body: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("source_note_id").and_then(|x| x.as_str()).map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+fn run_fetch_dir(home: &Path, dir: &Path, picks: &str, override_url: &str) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xhs-cli"));
+    cmd.arg("fetch").arg(dir).arg("--picks").arg(picks);
+    cmd.env("XHS_HOME", home);
+    cmd.env("USERPROFILE", home);
+    cmd.env("HOME", home);
+    cmd.env_remove("XHS_EDITH_BASE_URL_OVERRIDE");
+    cmd.env("XHS_EDITH_BASE_URL_OVERRIDE", override_url);
+    cmd.output().expect("run xhs-cli fetch dir")
+}
+
+fn run_search(home: &Path, keyword: &str, count: &str, override_url: &str) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xhs-cli"));
+    cmd.arg("search").arg(keyword).arg(count);
+    cmd.env("XHS_HOME", home);
+    cmd.env("USERPROFILE", home);
+    cmd.env("HOME", home);
+    cmd.env_remove("XHS_EDITH_BASE_URL_OVERRIDE");
+    cmd.env("XHS_EDITH_BASE_URL_OVERRIDE", override_url);
+    cmd.output().expect("run xhs-cli search")
+}
+
+fn search_row(id: &str, share: &str, title: &str) -> xhs_cli::api::SearchRow {
+    xhs_cli::api::SearchRow {
+        id: id.to_string(),
+        share: share.to_string(),
+        title: title.to_string(),
+        user: "作者".to_string(),
+        r#type: "normal".to_string(),
+        liked: 0,
+        collected: 0,
+        comments: 0,
+        images: 0,
+    }
+}
+
+#[test]
+fn fetch_note_multi_targets_share_one_parent_dir() {
+    let home = tmp_home("multi-parent");
+    write_valid_cookies(&home);
+    let mock = spawn_route_mock(|_method, path, body| {
+        if path.starts_with("/api/sns/web/v2/user/me") {
+            (200, user_me_body(), vec![])
+        } else if path.starts_with("/api/sns/web/v1/feed") {
+            let id = source_note_id(body);
+            let title = format!("标题-{id}");
+            (200, feed_ok_json(&id, &title, &[]), vec![])
+        } else {
+            (200, r#"{"success":true,"data":{}}"#.to_string(), vec![])
+        }
+    });
+    let u1 = "https://www.xiaohongshu.com/explore/68abc123?xsec_token=T1";
+    let u2 = "https://www.xiaohongshu.com/explore/68abc124?xsec_token=T2";
+    let out = run_fetch(&home, &["--note", u1, "--note", u2], Some(&mock.base_url));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stdout={stdout} stderr={stderr}");
+    std::thread::sleep(Duration::from_millis(150));
+    let multi_dirs: Vec<PathBuf> = std::fs::read_dir(&home)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .map(|n| n.to_string_lossy().starts_with("note-multi-"))
+                    .unwrap_or(false)
+        })
+        .collect();
+    assert_eq!(multi_dirs.len(), 1, "多目标必须共享同一父目录: {multi_dirs:?}");
+    let subdirs: Vec<_> = std::fs::read_dir(&multi_dirs[0])
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_dir())
+        .collect();
+    assert_eq!(subdirs.len(), 2, "父目录下应有 2 篇子目录: {subdirs:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fetch_dir_stops_on_risk_writes_partial_md_and_skips_later_notes() {
+    let home = tmp_home("fetch-dir-risk");
+    write_valid_cookies(&home);
+    let dir = home.join("feeds-dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rows = vec![
+        search_row("noteA", "tokA", "首篇"),
+        search_row("noteB", "tokB", "次篇"),
+        search_row("noteC", "tokC", "三篇"),
+    ];
+    std::fs::write(dir.join("feeds.json"), serde_json::to_string(&rows).unwrap()).unwrap();
+    let mock = spawn_route_mock(|_method, path, body| {
+        if path.starts_with("/api/sns/web/v2/user/me") {
+            (200, user_me_body(), vec![])
+        } else if path.starts_with("/api/sns/web/v1/feed") {
+            let id = source_note_id(body);
+            match id.as_str() {
+                "noteA" => (200, feed_ok_json("noteA", "首篇标题", &[]), vec![]),
+                "noteB" => (
+                    461,
+                    r#"{"success":false,"code":300012,"msg":"risk"}"#.to_string(),
+                    vec![
+                        ("verifytype".to_string(), "60".to_string()),
+                        ("verifyuuid".to_string(), "u-1".to_string()),
+                    ],
+                ),
+                other => (200, feed_ok_json(other, "不该请求", &[]), vec![]),
+            }
+        } else if path.starts_with("/api/sns/web/v2/comment/page") {
+            (200, comment_empty_body(), vec![])
+        } else {
+            (200, r#"{"success":true,"data":{}}"#.to_string(), vec![])
+        }
+    });
+    let out = run_fetch_dir(&home, &dir, "1,2,3", &mock.base_url);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(5), "stderr={stderr}");
+    std::thread::sleep(Duration::from_millis(150));
+    let reqs = mock.requests.lock().unwrap();
+    let feed_reqs: Vec<_> = reqs
+        .iter()
+        .filter(|(m, p)| m == "POST" && p.starts_with("/api/sns/web/v1/feed"))
+        .collect();
+    assert_eq!(feed_reqs.len(), 2, "第 3 篇不得请求: {feed_reqs:?}");
+    assert!(!feed_reqs.iter().any(|(_, p)| p.contains("noteC")), "{feed_reqs:?}");
+    drop(reqs);
+    let md_path = dir.join("笔记-feeds-dir.md");
+    let md = std::fs::read_to_string(&md_path).expect("风控前已成功篇目应落盘 笔记-*.md");
+    assert!(md.contains("首篇标题"), "md 应含第 1 篇标题: {md}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fetch_dir_stops_on_login_expired_returns_3() {
+    let home = tmp_home("fetch-dir-login");
+    write_valid_cookies(&home);
+    let dir = home.join("feeds-login");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rows = vec![search_row("noteA", "tokA", "甲"), search_row("noteB", "tokB", "乙")];
+    std::fs::write(dir.join("feeds.json"), serde_json::to_string(&rows).unwrap()).unwrap();
+    let mock = spawn_route_mock(|_method, path, body| {
+        if path.starts_with("/api/sns/web/v2/user/me") {
+            (200, user_me_body(), vec![])
+        } else if path.starts_with("/api/sns/web/v1/feed") {
+            let id = source_note_id(body);
+            if id == "noteA" {
+                (200, feed_ok_json("noteA", "甲标题", &[]), vec![])
+            } else {
+                (200, r#"{"success":false,"code":-100,"msg":"login"}"#.to_string(), vec![])
+            }
+        } else if path.starts_with("/api/sns/web/v2/comment/page") {
+            (200, comment_empty_body(), vec![])
+        } else {
+            (200, r#"{"success":true,"data":{}}"#.to_string(), vec![])
+        }
+    });
+    let out = run_fetch_dir(&home, &dir, "1,2", &mock.base_url);
+    assert_eq!(out.status.code(), Some(3), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let md = std::fs::read_to_string(dir.join("笔记-feeds-login.md")).expect("md 已落盘");
+    assert!(md.contains("甲标题"), "{md}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+struct ImageMock {
+    pub base_url: String,
+    pub max_in_flight: Arc<AtomicUsize>,
+    pub user_agents: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ImageMock {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn spawn_image_mock() -> ImageMock {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max = Arc::new(AtomicUsize::new(0));
+    let uas = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let in2 = in_flight.clone();
+    let max2 = max.clone();
+    let uas2 = uas.clone();
+    let stop2 = stop.clone();
+    let handle = std::thread::spawn(move || {
+        while !stop2.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let in3 = in2.clone();
+                    let max3 = max2.clone();
+                    let uas3 = uas2.clone();
+                    std::thread::spawn(move || {
+                        let cur = in3.fetch_add(1, Ordering::SeqCst) + 1;
+                        max3.fetch_max(cur, Ordering::SeqCst);
+                        stream.set_nonblocking(false).unwrap();
+                        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                        let mut raw: Vec<u8> = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            match stream.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    raw.extend_from_slice(&buf[..n]);
+                                    let s = String::from_utf8_lossy(&raw);
+                                    if s.contains("\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&raw).to_string();
+                        let first = text.lines().next().unwrap_or("");
+                        let path = first.split_whitespace().nth(1).unwrap_or("");
+                        let idx: usize = path
+                            .rsplit('/')
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        let ua = text
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.eq_ignore_ascii_case("user-agent") {
+                                    Some(v.trim().to_string())
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or_default();
+                        uas3.lock().unwrap().push(ua);
+                        std::thread::sleep(Duration::from_millis(50));
+                        let mut body = vec![b'x'; 70000];
+                        let marker = format!("IMG{idx:02}");
+                        body[..marker.len()].copy_from_slice(marker.as_bytes());
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/webp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&body);
+                        let _ = stream.flush();
+                        in3.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    ImageMock {
+        base_url: format!("http://{addr}"),
+        max_in_flight: max,
+        user_agents: uas,
+        stop,
+        handle: Some(handle),
+    }
+}
+
+#[tokio::test]
+async fn download_images_limits_concurrency_to_three_and_preserves_order() {
+    let home = tmp_home("img-conc");
+    let dir = home.join("imgs");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mock = spawn_image_mock();
+    let images: Vec<String> = (1..=6)
+        .map(|i| format!("{}/img/{i}", mock.base_url))
+        .collect();
+    let client = xhs_cli::http::build_client().unwrap();
+    let ua = "TestUA/1.0 (Mock)";
+    let big = xhs_cli::cli::download_images(&client, &images, &dir, "note1", ua).await;
+    assert_eq!(big.len(), 6, "6 张大图都应落盘: {big:?}");
+    let max = mock.max_in_flight.load(Ordering::SeqCst);
+    assert!(max <= 3, "并发上限应为 3，实际 {max}");
+    assert!(max >= 2, "应实际并发（非串行），实际 {max}");
+    for i in 0..6 {
+        let p = dir.join(format!("note1-{:02}.webp", i + 1));
+        let bytes = std::fs::read(&p).unwrap_or_else(|e| panic!("缺 {}: {e}", p.display()));
+        let marker = format!("IMG{:02}", i + 1);
+        assert!(
+            bytes.starts_with(marker.as_bytes()),
+            "顺序错位 {}: {:?}",
+            p.display(),
+            String::from_utf8_lossy(&bytes[..8])
+        );
+    }
+    let uas = mock.user_agents.lock().unwrap().clone();
+    assert_eq!(uas.len(), 6, "应请求 6 次");
+    assert!(uas.iter().all(|u| u == ua), "所有图片请求应带传入 UA: {uas:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fetch_note_images_use_session_user_agent() {
+    let home = tmp_home("img-session-ua");
+    write_valid_cookies(&home);
+    let img_mock = spawn_image_mock();
+    let img_urls = vec![
+        format!("{}/img/1", img_mock.base_url),
+        format!("{}/img/2", img_mock.base_url),
+    ];
+    let urls_for_handler = img_urls.clone();
+    let mock = spawn_route_mock(move |_method, path, body| {
+        if path.starts_with("/api/sns/web/v2/user/me") {
+            (200, user_me_body(), vec![])
+        } else if path.starts_with("/api/sns/web/v1/feed") {
+            let id = source_note_id(body);
+            (200, feed_ok_json(&id, "带图标题", &urls_for_handler), vec![])
+        } else {
+            (200, r#"{"success":true,"data":{}}"#.to_string(), vec![])
+        }
+    });
+    let out_dir = home.join("out-images");
+    let url = "https://www.xiaohongshu.com/explore/68abc123?xsec_token=ABxyz";
+    let out = run_fetch(
+        &home,
+        &["--note", url, "--images", "--out", out_dir.to_str().unwrap()],
+        Some(&mock.base_url),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stdout={stdout} stderr={stderr}");
+    assert!(out_dir.join("images").join("68abc123-01.webp").is_file());
+    assert!(out_dir.join("images").join("68abc123-02.webp").is_file());
+    let uas = img_mock.user_agents.lock().unwrap().clone();
+    assert_eq!(uas.len(), 2, "应下载 2 张图: {uas:?}");
+    // webBuild 6.32.2 → Chrome150 UA（state::release_for_web_build）
+    let expected = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36";
+    assert!(uas.iter().all(|u| u == expected), "图片请求应带会话 UA: {uas:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn search_risk_461_exits_5() {
+    let home = tmp_home("search-risk");
+    write_valid_cookies(&home);
+    let mock = spawn_route_mock(|_method, path, _body| {
+        if path.starts_with("/api/sns/web/v2/user/me") {
+            (200, user_me_body(), vec![])
+        } else if path.starts_with("/api/sns/web/v2/search/notes") {
+            (
+                461,
+                r#"{"success":false,"code":300012,"msg":"risk"}"#.to_string(),
+                vec![
+                    ("verifytype".to_string(), "60".to_string()),
+                    ("verifyuuid".to_string(), "s-1".to_string()),
+                ],
+            )
+        } else {
+            (200, r#"{"success":true,"data":{}}"#.to_string(), vec![])
+        }
+    });
+    let out = run_search(&home, "咖啡", "5", &mock.base_url);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(5), "stderr={stderr}");
+    assert!(stderr.contains("60") || stderr.contains("s-1"), "应带 verify 信息: {stderr}");
+    std::thread::sleep(Duration::from_millis(150));
+    let reqs = mock.requests.lock().unwrap();
+    let search_reqs: Vec<_> = reqs
+        .iter()
+        .filter(|(_, p)| p.starts_with("/api/sns/web/v2/search/notes"))
+        .collect();
+    assert_eq!(search_reqs.len(), 1, "风控后不得重试: {search_reqs:?}");
+    drop(reqs);
+    let feeds_dirs: Vec<_> = std::fs::read_dir(&home)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("咖啡-"))
+        .collect();
+    assert!(feeds_dirs.is_empty(), "风控失败不应落盘 feeds 目录");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn search_login_expired_exits_3() {
+    let home = tmp_home("search-login");
+    write_valid_cookies(&home);
+    let mock = spawn_route_mock(|_method, path, _body| {
+        if path.starts_with("/api/sns/web/v2/user/me") {
+            (200, user_me_body(), vec![])
+        } else if path.starts_with("/api/sns/web/v2/search/notes") {
+            (200, r#"{"success":false,"code":-100,"msg":"login"}"#.to_string(), vec![])
+        } else {
+            (200, r#"{"success":true,"data":{}}"#.to_string(), vec![])
+        }
+    });
+    let out = run_search(&home, "咖啡", "5", &mock.base_url);
+    assert_eq!(out.status.code(), Some(3), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn search_typed_success_writes_feeds_json() {
+    let home = tmp_home("search-ok");
+    write_valid_cookies(&home);
+    let mock = spawn_route_mock(|_method, path, _body| {
+        if path.starts_with("/api/sns/web/v2/user/me") {
+            (200, user_me_body(), vec![])
+        } else if path.starts_with("/api/sns/web/v2/search/notes") {
+            (
+                200,
+                serde_json::json!({
+                    "success": true,
+                    "data": {
+                        "has_more": false,
+                        "items": [{
+                            "id": "noteA",
+                            "xsec_token": "tokA",
+                            "note_card": {
+                                "type": "normal",
+                                "display_title": "咖啡测评",
+                                "user": {"nickname": "作者"},
+                                "interact_info": {"liked_count": "10", "collected_count": "2", "comment_count": "1"},
+                                "image_list": []
+                            }
+                        }]
+                    }
+                })
+                .to_string(),
+                vec![],
+            )
+        } else {
+            (200, r#"{"success":true,"data":{}}"#.to_string(), vec![])
+        }
+    });
+    let out = run_search(&home, "咖啡", "5", &mock.base_url);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stdout={stdout} stderr={stderr}");
+    let feeds_dir = std::fs::read_dir(&home)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .map(|n| n.to_string_lossy().starts_with("咖啡-"))
+                    .unwrap_or(false)
+        })
+        .expect("应生成搜索目录");
+    let feeds = std::fs::read_to_string(feeds_dir.join("feeds.json")).expect("feeds.json");
+    assert!(feeds.contains("咖啡测评"), "{feeds}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+

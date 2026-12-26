@@ -37,18 +37,44 @@ pub fn build_client_no_redirect() -> Result<wreq::Client, String> {
         .map_err(|e| format!("wreq client 构造失败: {e}"))
 }
 
-/// 脱敏 URL：保留 scheme://host/path，query 的每个值替换为 `***`，去掉 fragment。
+fn is_safe_query_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
+/// 脱敏 URL：保留 scheme://host/path，剥离 userinfo（`user:pass@`），
+/// query 合法 key 输出 `{key}=***`，裸段/空 key/非法 key 整段输出 `***`，去掉 fragment。
 /// 用于错误消息，避免把 `code` / `phone` / `xsec_token` 等敏感参数写进日志或 stdout。
 pub fn redact_url(url: &str) -> String {
     let no_frag = url.split('#').next().unwrap_or(url);
-    match no_frag.split_once('?') {
+    let cleaned = match no_frag.find("://") {
+        Some(idx) => {
+            let scheme_end = idx + 3;
+            let after = &no_frag[scheme_end..];
+            let auth_end = after.find(['/', '?']).unwrap_or(after.len());
+            let authority = &after[..auth_end];
+            match authority.rfind('@') {
+                Some(at) => format!(
+                    "{}{}{}",
+                    &no_frag[..scheme_end],
+                    &authority[at + 1..],
+                    &after[auth_end..]
+                ),
+                None => no_frag.to_string(),
+            }
+        }
+        None => no_frag.to_string(),
+    };
+    match cleaned.split_once('?') {
         Some((base, query)) => {
             let pairs: Vec<String> = query
                 .split('&')
                 .filter(|kv| !kv.is_empty())
-                .map(|kv| {
-                    let key = kv.split('=').next().unwrap_or("");
-                    format!("{key}=***")
+                .map(|kv| match kv.split_once('=') {
+                    Some((key, _)) if is_safe_query_key(key) => format!("{key}=***"),
+                    _ => "***".to_string(),
                 })
                 .collect();
             if pairs.is_empty() {
@@ -57,13 +83,37 @@ pub fn redact_url(url: &str) -> String {
                 format!("{base}?{}", pairs.join("&"))
             }
         }
-        None => no_frag.to_string(),
+        None => cleaned,
     }
 }
 
-/// 把错误文本里出现的完整 URL 替换成脱敏 URL（wreq 的 Display 会附带 `for uri (...)`）。
-fn scrub_url(text: &str, url: &str, safe: &str) -> String {
-    text.replace(url, safe)
+/// 计算 host 后斜杠规范化变体：`scheme://host?...` ↔ `scheme://host/?...`。
+fn alt_host_slash_url(url: &str) -> Option<String> {
+    let idx = url.find("://")?;
+    let scheme_end = idx + 3;
+    let after = &url[scheme_end..];
+    let host_end = after.find(['/', '?']).unwrap_or(after.len());
+    let rest = &after[host_end..];
+    if let Some(stripped) = rest.strip_prefix('/') {
+        if stripped.starts_with('?') {
+            return Some(format!("{}{}{}", &url[..scheme_end], &after[..host_end], stripped));
+        }
+        None
+    } else if rest.starts_with('?') {
+        Some(format!("{}{}/{}", &url[..scheme_end], &after[..host_end], rest))
+    } else {
+        None
+    }
+}
+
+/// 把错误文本里出现的完整 URL 替换成脱敏 URL（wreq 的 Display 会附带 `for uri (...)`）；
+/// 同时处理 host 后补 `/` 的规范化变体，避免回显漏替换。
+pub fn scrub_url(text: &str, url: &str, safe: &str) -> String {
+    let mut out = text.replace(url, safe);
+    if let Some(alt) = alt_host_slash_url(url) {
+        out = out.replace(&alt, &redact_url(&alt));
+    }
+    out
 }
 
 /// 解析 Set-Cookie 响应头为 (name, value) 列表。
@@ -175,42 +225,6 @@ pub fn full_url(api: &str) -> String {
     } else {
         format!("{}{}", base_origin(api), api)
     }
-}
-
-fn parse_json_body(status: u16, body: &str, url: &str) -> Result<serde_json::Value, String> {
-    let safe_url = redact_url(url);
-    if status < 200 || status >= 300 {
-        let snippet: String = body.chars().take(200).collect();
-        return Err(format!("HTTP {status} {safe_url}: {snippet}"));
-    }
-    serde_json::from_str(body).map_err(|e| {
-        let snippet: String = body.chars().take(200).collect();
-        format!("JSON 解析失败 {safe_url}: {e}; body={snippet}")
-    })
-}
-
-/// 发送签名请求并返回 JSON（异步）。
-pub async fn request_json_async(
-    session: &mut Session,
-    api: &str,
-    data: &str,
-    method: &str,
-) -> Result<serde_json::Value, String> {
-    let overrides = SignOverrides::default();
-    let (headers, body) = signed_request_params(session, api, data, method, &overrides)?;
-    let url = full_url(api);
-    let client = session.client.clone();
-    let host = host_of(&url);
-    let body_opt = if method.eq_ignore_ascii_case("GET") {
-        None
-    } else {
-        Some(body.as_str())
-    };
-    let raw = send_request(&client, method, &url, &headers, body_opt, None).await?;
-    if !raw.set_cookies.is_empty() {
-        merge_response_cookies(session, &raw.set_cookies, &host);
-    }
-    parse_json_body(raw.status, &raw.body, &url)
 }
 
 /// 发送带签名的 POST 请求并保留 ApiError 类型（写操作专用：单次请求，绝不重试）。
@@ -375,20 +389,6 @@ pub async fn get_api_typed(
     crate::error::classify_response(raw.status, &raw.body, &raw.headers)
 }
 
-/// GET 并解析 JSON（异步）。
-pub async fn get_json_async(session: &mut Session, api: &str) -> Result<serde_json::Value, String> {
-    request_json_async(session, api, "", "GET").await
-}
-
-/// POST 并解析 JSON（异步）。
-pub async fn post_json_async(
-    session: &mut Session,
-    api: &str,
-    data_json: &str,
-) -> Result<serde_json::Value, String> {
-    request_json_async(session, api, data_json, "POST").await
-}
-
 /// 把异步 future 同步执行：兼容无 runtime、current-thread 与 multi-thread 上下文。
 pub fn block_on<F, T>(fut: F) -> T
 where
@@ -421,23 +421,6 @@ where
     }
 }
 
-/// POST JSON 字符串并返回解析后的 JSON。
-pub fn post_json(
-    session: &mut Session,
-    api: &str,
-    data_json: &str,
-) -> Result<serde_json::Value, String> {
-    block_on(post_json_async(session, api, data_json))
-}
-
-/// GET 并返回解析后的 JSON。
-pub fn get_json(session: &mut Session, api: &str) -> Result<serde_json::Value, String> {
-    block_on(get_json_async(session, api))
-}
-
-/// 让 http 模块也能直接调用 bootstrap，方便 Task 6 引用。
-pub use crate::session::bootstrap;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,18 +441,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_json_body_error_hides_query_secret() {
-        let url = "https://edith.xiaohongshu.com/api/sns/web/v1/login/check_code?phone=13800138000&code=123456";
-        let err = parse_json_body(500, "oops", url).unwrap_err();
-        assert!(!err.contains("123456"), "{err}");
-        assert!(!err.contains("13800138000"), "{err}");
-        assert!(err.contains("code=***"), "{err}");
-        let err = parse_json_body(200, "not-json", url).unwrap_err();
-        assert!(!err.contains("123456"), "{err}");
-        assert!(err.contains("code=***"), "{err}");
-    }
-
-    #[test]
     fn scrub_url_replaces_wreq_uri_echo() {
         let url = "https://edith.xiaohongshu.com/api/x?code=123456";
         let safe = redact_url(url);
@@ -477,5 +448,31 @@ mod tests {
         let scrubbed = scrub_url(&detail, url, &safe);
         assert!(!scrubbed.contains("123456"), "{scrubbed}");
         assert!(scrubbed.contains("code=***"), "{scrubbed}");
+    }
+
+    #[test]
+    fn scrub_url_replaces_host_slash_normalized_variant() {
+        let url = "https://edith.xiaohongshu.com?token=SECRET1234";
+        let safe = redact_url(url);
+        let detail = "error sending request for uri (https://edith.xiaohongshu.com/?token=SECRET1234): timeout";
+        let scrubbed = scrub_url(detail, url, &safe);
+        assert!(!scrubbed.contains("SECRET1234"), "{scrubbed}");
+        assert!(scrubbed.contains("token=***"), "{scrubbed}");
+    }
+
+    #[test]
+    fn redact_url_strips_userinfo_and_bare_segments() {
+        assert_eq!(
+            redact_url("https://user:pass@edith.xiaohongshu.com/a?token=secret"),
+            "https://edith.xiaohongshu.com/a?token=***"
+        );
+        assert_eq!(
+            redact_url("https://edith.xiaohongshu.com/api/x?abcDEF123"),
+            "https://edith.xiaohongshu.com/api/x?***"
+        );
+        assert_eq!(
+            redact_url("https://edith.xiaohongshu.com/api/x?=v&bad%20key=1"),
+            "https://edith.xiaohongshu.com/api/x?***&***"
+        );
     }
 }

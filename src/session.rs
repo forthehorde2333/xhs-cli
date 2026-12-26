@@ -190,17 +190,3 @@ pub async fn bootstrap_typed(session: &mut Session) -> Result<(), crate::error::
     Ok(())
 }
 
-/// 调 user/me 写入 user_id（xy-direction 与登录态依赖它）。
-pub async fn bootstrap(session: &mut Session) -> Result<(), String> {
-    let v = http::get_json_async(session, "/api/sns/web/v2/user/me").await?;
-    let uid = v
-        .get("data")
-        .and_then(|d| d.get("user_id"))
-        .and_then(|x| x.as_str())
-        .unwrap_or("");
-    if uid.is_empty() {
-        return Err("bootstrap: user/me 未返回 user_id".to_string());
-    }
-    session.user_id = Some(uid.to_string());
-    Ok(())
-}

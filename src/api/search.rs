@@ -4,8 +4,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{err_msg, image_formats_value, int_to_base36, num_of, text_of, uuid_v4};
-use crate::http::post_json_async;
+use super::{image_formats_value, int_to_base36, num_of, text_of, uuid_v4};
 use crate::session::Session;
 use crate::state::now_ms;
 
@@ -124,46 +123,3 @@ pub async fn search_notes_typed(
     Ok(out)
 }
 
-/// 搜索笔记：翻页累计到 count 条或 has_more=false。
-pub async fn search_notes(
-    s: &mut Session,
-    keyword: &str,
-    count: usize,
-) -> Result<Vec<SearchRow>, String> {
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let search_id = int_to_base36(
-        ((now_ms() as u128) << 64) + (rand::random_range(0..0x7ffffffe_u64) as u128),
-    );
-    let mut out: Vec<SearchRow> = Vec::new();
-    let mut page: u32 = 1;
-    while out.len() < count {
-        let body = search_body(keyword, page, &search_id, &uuid_v4());
-        let v = post_json_async(s, SEARCH_API, &body).await?;
-        if v.get("success").and_then(|x| x.as_bool()) == Some(false) {
-            return Err(err_msg(&v, "search 失败"));
-        }
-        let data = v.get("data");
-        let items = data
-            .and_then(|d| d.get("items"))
-            .and_then(|i| i.as_array());
-        let Some(items) = items else {
-            break;
-        };
-        if items.is_empty() {
-            break;
-        }
-        out.extend(map_search_items(&v));
-        let has_more = data
-            .and_then(|d| d.get("has_more"))
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
-        if !has_more {
-            break;
-        }
-        page += 1;
-    }
-    out.truncate(count);
-    Ok(out)
-}

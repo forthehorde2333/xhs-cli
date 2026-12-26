@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{err_msg, num_of, text_of, urlencode};
-use crate::http::get_json_async;
+use super::{num_of, text_of, urlencode};
+use crate::error::ApiError;
 use crate::session::Session;
 
 const COMMENT_PAGE_API: &str = "/api/sns/web/v2/comment/page";
@@ -111,13 +111,19 @@ async fn expand_sub_comments(
     row: &mut Value,
     note_id: &str,
     xsec_token: &str,
-) -> Result<(), String> {
+) -> Result<(), ApiError> {
     let Some(obj) = row.as_object() else {
         return Ok(());
     };
     let root_id = text_of(obj.get("id"));
     if root_id.is_empty() {
-        return Err("comments: 一级评论缺 id".to_string());
+        return Err(ApiError {
+            kind: crate::error::ErrorKind::Business,
+            code: None,
+            message: "comments: 一级评论缺 id".to_string(),
+            verify_type: None,
+            verify_uuid: None,
+        });
     }
     let mut subs: Vec<Value> = obj
         .get("sub_comments")
@@ -136,10 +142,7 @@ async fn expand_sub_comments(
             ("xsec_token", xsec_token),
         ]);
         let api = format!("{COMMENT_SUB_API}?{query}");
-        let v = get_json_async(s, &api).await?;
-        if v.get("success").and_then(|x| x.as_bool()) == Some(false) {
-            return Err(err_msg(&v, "comments sub 失败"));
-        }
+        let v = crate::http::get_api_typed(s, &api).await?;
         let data = v.get("data");
         if let Some(arr) = data
             .and_then(|d| d.get("comments"))
@@ -186,15 +189,11 @@ pub async fn get_comments_first_page_typed(
     Ok(map_comment_rows(rows))
 }
 
-/// 只取第一页一级评论（cursor=""，请求 1 次，不翻页也不挖楼中楼），按 likes 降序。
-pub async fn get_comments_first_page(s: &mut Session, url: &str) -> Result<Vec<Comment>, String> {
-    get_comments_first_page_typed(s, url)
-        .await
-        .map_err(|e| e.message)
-}
-
-/// 取一条笔记的全部评论（含楼中楼），按 likes 降序。
-pub async fn get_comments(s: &mut Session, url: &str) -> Result<Vec<Comment>, String> {
+/// 取一条笔记的全部评论（含楼中楼），按 likes 降序；保留风控/登录失效 ApiError 类型。
+pub async fn get_comments_typed(
+    s: &mut Session,
+    url: &str,
+) -> Result<Vec<Comment>, crate::error::ApiError> {
     let parsed = super::parse_note_url(url);
     let note_id = parsed.note_id.as_str();
     let xsec_token = parsed.xsec_token.as_str();
@@ -210,10 +209,7 @@ pub async fn get_comments(s: &mut Session, url: &str) -> Result<Vec<Comment>, St
             ("xsec_token", xsec_token),
         ]);
         let api = format!("{COMMENT_PAGE_API}?{query}");
-        let v = get_json_async(s, &api).await?;
-        if v.get("success").and_then(|x| x.as_bool()) == Some(false) {
-            return Err(err_msg(&v, "comments 失败"));
-        }
+        let v = crate::http::get_api_typed(s, &api).await?;
         let data = v.get("data");
         let Some(comments) = data
             .and_then(|d| d.get("comments"))

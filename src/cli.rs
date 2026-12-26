@@ -7,15 +7,14 @@ use chrono::Local;
 use serde::Serialize;
 
 use crate::api::{
-    Comment, Note, SearchRow, SubComment, get_comments, get_comments_first_page_typed, get_note,
-    get_note_typed, parse_note_url, search_notes,
+    Comment, Note, SearchRow, SubComment, get_comments_first_page_typed, get_comments_typed,
+    get_note_typed, parse_note_url, search_notes_typed,
 };
 use crate::config::{read_cookies, resolve_home, resolve_paths};
 use crate::output::{note_to_markdown, now_stamp, parse_picks, row_line, safe_name, url_of};
-use crate::session::{bootstrap, build_session};
+use crate::session::build_session;
 use crate::state::now_ms;
 
-const IMAGE_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0 Safari/537.36";
 const IMAGE_REFERER: &str = "https://www.xiaohongshu.com/";
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(25);
 const IMAGE_MIN_BYTES: usize = 60000;
@@ -39,15 +38,15 @@ pub async fn cmd_search(env: Option<&str>, keyword: &str, count: usize) -> i32 {
             return 1;
         }
     };
-    if let Err(e) = bootstrap(&mut session).await {
-        eprintln!("{e}");
-        return 1;
+    if let Err(e) = crate::session::bootstrap_typed(&mut session).await {
+        eprintln!("{}", format_api_error_brief(&e));
+        return crate::error::exit_code_of(&e);
     }
-    let rows = match search_notes(&mut session, keyword, count).await {
+    let rows = match search_notes_typed(&mut session, keyword, count).await {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("{e}");
-            return 1;
+            eprintln!("{}", format_api_error_brief(&e));
+            return crate::error::exit_code_of(&e);
         }
     };
     if rows.is_empty() {
@@ -106,7 +105,10 @@ fn build_image_client() -> Result<wreq::Client, String> {
         .map_err(|e| format!("图片 client 构造失败: {e}"))
 }
 
-async fn fetch_image(client: &wreq::Client, url: &str) -> Result<Vec<u8>, String> {
+async fn fetch_image(client: &wreq::Client, url: &str, user_agent: &str) -> Result<Vec<u8>, String> {
+    let safe_url = crate::http::redact_url(url);
+    let ua = wreq::header::HeaderValue::from_str(user_agent)
+        .map_err(|e| format!("非法图片 UA: {e}"))?;
     let mut hmap = wreq::header::HeaderMap::new();
     hmap.insert(
         wreq::header::HeaderName::from_static("referer"),
@@ -114,7 +116,7 @@ async fn fetch_image(client: &wreq::Client, url: &str) -> Result<Vec<u8>, String
     );
     hmap.insert(
         wreq::header::HeaderName::from_static("user-agent"),
-        wreq::header::HeaderValue::from_static(IMAGE_UA),
+        ua,
     );
     let resp = client
         .get(url)
@@ -123,14 +125,14 @@ async fn fetch_image(client: &wreq::Client, url: &str) -> Result<Vec<u8>, String
         .timeout(IMAGE_TIMEOUT)
         .send()
         .await
-        .map_err(|e| format!("图片请求失败 {url}: {e}"))?;
+        .map_err(|e| format!("下载图片失败 {safe_url}: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
+        return Err(format!("HTTP {} 下载图片失败 {safe_url}", resp.status().as_u16()));
     }
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| format!("读图失败 {url}: {e}"))?;
+        .map_err(|e| format!("读图失败 {safe_url}: {e}"))?;
     Ok(bytes.to_vec())
 }
 
@@ -154,38 +156,113 @@ fn safe_note_id_for_file(id: &str) -> String {
     }
 }
 
-/// 下载一张笔记的全部图片；返回写入成功的 (path, bytes)。
-async fn download_images(
+/// 下载一张笔记的全部图片（并发上限 3，保持原图顺序）；返回写入成功的 (path, bytes)。
+pub async fn download_images(
     client: &wreq::Client,
     images: &[String],
     img_dir: &Path,
     note_id: &str,
+    user_agent: &str,
 ) -> Vec<(String, u64)> {
     let mut big: Vec<(String, u64)> = Vec::new();
     let safe_id = safe_note_id_for_file(note_id);
-    for (i, url) in images.iter().enumerate() {
-        if url.is_empty() {
-            continue;
-        }
-        let dest = img_dir.join(format!("{safe_id}-{:02}.webp", i + 1));
-        let bytes = match fetch_image(client, url).await {
-            Ok(b) => b,
-            Err(_) => continue,
-        };
-        if bytes.len() < IMAGE_MIN_BYTES {
-            continue;
-        }
-        if std::fs::write(&dest, &bytes).is_ok() {
-            big.push((dest.display().to_string(), bytes.len() as u64));
+    for (batch_idx, chunk) in images.chunks(3).enumerate() {
+        let base = batch_idx * 3;
+        let (ra, rb, rc) = tokio::join!(
+            async {
+                match chunk.first() {
+                    Some(u) if !u.is_empty() => fetch_image(client, u.as_str(), user_agent).await.ok(),
+                    _ => None,
+                }
+            },
+            async {
+                match chunk.get(1) {
+                    Some(u) if !u.is_empty() => fetch_image(client, u.as_str(), user_agent).await.ok(),
+                    _ => None,
+                }
+            },
+            async {
+                match chunk.get(2) {
+                    Some(u) if !u.is_empty() => fetch_image(client, u.as_str(), user_agent).await.ok(),
+                    _ => None,
+                }
+            }
+        );
+        let results = [ra, rb, rc];
+        for (j, maybe_bytes) in results.into_iter().enumerate() {
+            let Some(bytes) = maybe_bytes else {
+                continue;
+            };
+            if bytes.len() < IMAGE_MIN_BYTES {
+                continue;
+            }
+            let i = base + j;
+            let dest = img_dir.join(format!("{safe_id}-{:02}.webp", i + 1));
+            if std::fs::write(&dest, &bytes).is_ok() {
+                big.push((dest.display().to_string(), bytes.len() as u64));
+            }
         }
     }
     big
 }
 
-struct OkEntry {
+struct FetchedNote {
     note: Note,
     comments: Vec<Comment>,
     big: Vec<(String, u64)>,
+}
+
+/// 单篇的评论获取策略：不取 / 首屏容忍失败（warn 后置空）/ 全量严格（失败即报错）。
+enum CommentMode {
+    None,
+    FirstPageTolerant,
+    AllStrict,
+}
+
+/// 单篇详情 + 可选评论 + 可选图片下载；风控/登录失效错误原样返回。
+async fn fetch_one_note(
+    session: &mut crate::session::Session,
+    img_client: Option<&wreq::Client>,
+    url: &str,
+    note_id: &str,
+    img_dir: &Path,
+    mode: CommentMode,
+    user_agent: &str,
+) -> Result<FetchedNote, crate::error::ApiError> {
+    let note = get_note_typed(session, url).await?;
+    let comments = match mode {
+        CommentMode::None => Vec::new(),
+        CommentMode::AllStrict => get_comments_typed(session, url).await?,
+        CommentMode::FirstPageTolerant => match get_comments_first_page_typed(session, url).await {
+            Ok(c) => c,
+            Err(e) => {
+                let code = crate::error::exit_code_of(&e);
+                if code == 3 || code == 5 {
+                    return Err(e);
+                }
+                eprintln!("[warn] 拉取第一页评论失败（{note_id}）: {}", e.message);
+                Vec::new()
+            }
+        },
+    };
+    let big = match img_client {
+        Some(client) if !note.images.is_empty() => {
+            std::fs::create_dir_all(img_dir).map_err(|e| crate::error::ApiError {
+                kind: crate::error::ErrorKind::Business,
+                code: None,
+                message: format!("创建图片目录失败 {}: {e}", img_dir.display()),
+                verify_type: None,
+                verify_uuid: None,
+            })?;
+            download_images(client, &note.images, img_dir, note_id, user_agent).await
+        }
+        _ => Vec::new(),
+    };
+    Ok(FetchedNote {
+        note,
+        comments,
+        big,
+    })
 }
 
 /// 逐条取详情 + 评论 + 下图，汇总 Markdown。
@@ -222,9 +299,9 @@ pub async fn cmd_fetch(env: Option<&str>, dir: &str, picks: &str) -> i32 {
             return 1;
         }
     };
-    if let Err(e) = bootstrap(&mut session).await {
-        eprintln!("{e}");
-        return 1;
+    if let Err(e) = crate::session::bootstrap_typed(&mut session).await {
+        eprintln!("{}", format_api_error_brief(&e));
+        return crate::error::exit_code_of(&e);
     }
     let img_client = match build_image_client() {
         Ok(c) => c,
@@ -234,37 +311,47 @@ pub async fn cmd_fetch(env: Option<&str>, dir: &str, picks: &str) -> i32 {
         }
     };
     let t0 = now_ms();
-    let mut ok: Vec<OkEntry> = Vec::new();
+    let mut ok: Vec<FetchedNote> = Vec::new();
     let mut bad: Vec<String> = Vec::new();
+    let mut stop_err: Option<(i32, String)> = None;
     for n in &picks {
         let row = &feeds[n - 1];
         let url = url_of(&row.id, &row.share);
-        let result: Result<(), String> = async {
-            let note = get_note(&mut session, &url).await?;
-            let comments = get_comments(&mut session, &url).await?;
-            let big = download_images(&img_client, &note.images, &img_dir, &row.id).await;
-            let title_src = if note.title.is_empty() {
-                row.title.as_str()
-            } else {
-                note.title.as_str()
-            };
-            let title: String = title_src.chars().take(28).collect();
-            println!(
-                "  [{n}] {title} | 评论 {} 条 | 大图 {} 张",
-                comments.len(),
-                big.len()
-            );
-            ok.push(OkEntry {
-                note,
-                comments,
-                big,
-            });
-            Ok(())
-        }
-        .await;
-        if let Err(msg) = result {
-            bad.push(format!("[{n}] {msg}"));
-        }
+        let ua = session.user_agent.clone();
+        let fetched = match fetch_one_note(
+            &mut session,
+            Some(&img_client),
+            &url,
+            &row.id,
+            &img_dir,
+            CommentMode::AllStrict,
+            &ua,
+        )
+        .await
+        {
+            Ok(f) => f,
+            Err(e) => {
+                let code = crate::error::exit_code_of(&e);
+                if code == 3 || code == 5 {
+                    stop_err = Some((code, format!("  [{n}] {}", format_api_error_brief(&e))));
+                    break;
+                }
+                bad.push(format!("[{n}] {}", format_api_error_brief(&e)));
+                continue;
+            }
+        };
+        let title_src = if fetched.note.title.is_empty() {
+            row.title.as_str()
+        } else {
+            fetched.note.title.as_str()
+        };
+        let title: String = title_src.chars().take(28).collect();
+        println!(
+            "  [{n}] {title} | 评论 {} 条 | 大图 {} 张",
+            fetched.comments.len(),
+            fetched.big.len()
+        );
+        ok.push(fetched);
     }
     let base = dir_path
         .file_name()
@@ -280,6 +367,11 @@ pub async fn cmd_fetch(env: Option<&str>, dir: &str, picks: &str) -> i32 {
         return 1;
     }
     println!("[md] {}", md_path.display());
+    if let Some((code, msg)) = stop_err {
+        // 风控/登录失效：已成功篇目先落盘，再报错并以对应退出码终止后续篇目。
+        eprintln!("{msg}");
+        return code;
+    }
     println!(
         "[完成 {:.1}s] 成功 {}/{}，失败 {}",
         (now_ms() - t0) as f64 / 1000.0,
@@ -424,6 +516,12 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
 
     let multi = resolved.len() > 1;
     let total = resolved.len();
+    // 多目标未指定 --out 时父目录只计算一次，所有子目录共享同一父目录。
+    let multi_base: Option<String> = if multi && opts.out_dir.is_none() {
+        Some(format!("note-multi-{}", now_stamp(Local::now())))
+    } else {
+        None
+    };
     let mut ok_count = 0usize;
     let mut fail_count = 0usize;
     for (i, (note_id, token)) in resolved.iter().enumerate() {
@@ -441,63 +539,55 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
                     base.clone()
                 }
             }
-            None => {
-                let base_name = if multi {
-                    format!("note-multi-{}", now_stamp(Local::now()))
-                } else {
-                    format!("note-{note_id}-{}", now_stamp(Local::now()))
-                };
-                let folder = session.home.root.join(base_name);
-                if multi {
-                    folder.join(note_id)
-                } else {
-                    folder
-                }
-            }
+            None => match &multi_base {
+                Some(base_name) => session.home.root.join(base_name).join(note_id),
+                None => session
+                    .home
+                    .root
+                    .join(format!("note-{note_id}-{}", now_stamp(Local::now()))),
+            },
         };
         if let Err(e) = std::fs::create_dir_all(&dir) {
             fail_count += 1;
             eprintln!("创建目录失败 {}: {e}", dir.display());
             continue;
         }
-        let note = match get_note_typed(&mut session, &url).await {
-            Ok(n) => n,
+        let img_dir = dir.join("images");
+        let ua = session.user_agent.clone();
+        let mode = if opts.comments {
+            CommentMode::FirstPageTolerant
+        } else {
+            CommentMode::None
+        };
+        let fetched = match fetch_one_note(
+            &mut session,
+            img_client.as_ref(),
+            &url,
+            note_id,
+            &img_dir,
+            mode,
+            &ua,
+        )
+        .await
+        {
+            Ok(f) => f,
             Err(e) => {
                 let code = crate::error::exit_code_of(&e);
-                eprintln!("  [{note_id}] {}", format_api_error_brief(&e));
                 if code == 5 || code == 3 {
+                    eprintln!("  [{note_id}] {}", format_api_error_brief(&e));
                     return code;
                 }
                 fail_count += 1;
+                eprintln!("  [{note_id}] {}", format_api_error_brief(&e));
                 continue;
             }
         };
-        let comments = if opts.comments {
-            match get_comments_first_page_typed(&mut session, &url).await {
-                Ok(c) => c,
-                Err(e) => {
-                    let code = crate::error::exit_code_of(&e);
-                    if code == 5 || code == 3 {
-                        eprintln!("  [{note_id}] {}", format_api_error_brief(&e));
-                        return code;
-                    }
-                    eprintln!("[warn] 拉取第一页评论失败（{note_id}）: {}", e.message);
-                    Vec::new()
-                }
-            }
-        } else {
-            Vec::new()
-        };
-        let write_result: Result<Vec<(String, u64)>, String> = async {
-            let big = match (&img_client, note.images.is_empty()) {
-                (Some(client), false) => {
-                    let img_dir = dir.join("images");
-                    std::fs::create_dir_all(&img_dir)
-                        .map_err(|e| format!("创建图片目录失败 {}: {e}", img_dir.display()))?;
-                    download_images(client, &note.images, &img_dir, note_id).await
-                }
-                _ => Vec::new(),
-            };
+        let FetchedNote {
+            note,
+            comments,
+            big,
+        } = fetched;
+        let write_result: Result<(), String> = (|| {
             let note_json = to_pretty_one_space(&serde_json::json!({
                 "note": note,
                 "comments": comments,
@@ -509,11 +599,10 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
             let md_path = dir.join("笔记.md");
             std::fs::write(&md_path, md)
                 .map_err(|e| format!("写 {} 失败: {e}", md_path.display()))?;
-            Ok(big)
-        }
-        .await;
+            Ok(())
+        })();
         match write_result {
-            Ok(big) => {
+            Ok(()) => {
                 if let Err(e) = crate::token_index::save_single_token(&session.home.root, note_id, token) {
                     eprintln!("[warn] 更新 xsec_token 索引失败: {e}");
                 }
