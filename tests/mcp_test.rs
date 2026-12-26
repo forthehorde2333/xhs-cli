@@ -348,7 +348,7 @@ fn mcp_subprocess_risk_461_trips_breaker_and_max_requests_clamped() {
     assert!(first_text.contains("风控"), "首次风控提示: {first_text}");
     assert!(first_text.chars().count() < 1000);
     let n_hits = hits.load(std::sync::atomic::Ordering::Relaxed);
-    assert!((1..=3).contains(&n_hits), "461 后必须熔断，mock server 不应收到后续工具请求，实际请求数={n_hits}");
+    assert!((1..=2).contains(&n_hits), "461 后必须熔断，mock server 不应收到后续工具请求（至多 ds + user/me 各一次），实际请求数={n_hits}");
     assert_eq!(MIN_INTERVAL_SECS, 3);
     assert_eq!(DEFAULT_MAX_REQUESTS, 100);
     assert_eq!(HARD_MAX_REQUESTS, 500);
