@@ -24,10 +24,10 @@
 ## 安全护栏（所有写操作与 AI 接入的统一底线）
 
 - **`--yes` 写操作安全闸**：`comment` / `like` / `fav` / `post` / `edit` 等写命令不加 `--yes` 一律只输出预览并以退出码 `0` 结束，绝不修改线上数据（其中 `edit` 会只读拉取本人原稿做改前改后对比，但绝不上传图或发 PUT；互动/发帖 dry-run 更是零网络请求）。
-- **参数规则**：`--flag 值` 与 `--flag=值` 等价；值本身以 `--` 开头时（例如正文就是 `--yes`）必须写成等号形式 `--text=--yes`，或用 `--` 分隔符把后续 token 全部当作位置参数。安全闸只认真正的 `--yes` 开关：值里含 `--yes` 不会被识别为开关；空格形式 `--text --yes` 会被判为缺值并以退出码 `2` 拒绝。
+- **参数规则**：`--flag 值` 与 `--flag=值` 等价；值本身以 `--` 开头时（例如正文就是 `--yes`）只能写成等号形式 `--text=--yes`；`--` 分隔符只让后续 token 成为位置参数，不能为值 flag 取值。安全闸只认真正的 `--yes` 开关：值里含 `--yes` 不会被识别为开关；空格形式 `--text --yes` 会被判为缺值并以退出码 `2` 拒绝。
 - **写请求绝不自动重试**：PUT/POST 写请求只发一次。`edit` 遇到网络超时、响应非 JSON 或网关 5xx 时返回 `uncertain:true`，绝不替你重发——请先用只读命令 `edit-status` 核对线上状态。
 - **`edit` 回读核对**：PUT 受理后延时只读回读，核对 title / desc / privacy / 图片数量 / hash_tag；全部一致为 `verified:true`，不一致为 `verified:false` 并在 `mismatches` 列出字段，退出码仍为 `0`，**请勿重复提交**。
-- **`edit` 原地改稿保留笔记 ID**：只改本人笔记的原地更新（改标题/正文/话题/配图/可见范围），不新发笔记；未指定修改的字段一律保留原值，非本人笔记直接拒绝。原稿 `business_binds` 原样透传（不丢绑定，也不把话题写进去）；原稿隐私缺失且未显式传 `--private`/`--public` 时拒绝猜测并退出 `1`。低频自用即可，不要频繁改稿。
+- **`edit` 原地改稿保留笔记 ID**：只改本人笔记的原地更新（改标题/正文/话题/配图/可见范围），不新发笔记；未指定修改的字段一律保留原值，非本人笔记直接拒绝。原稿 `business_binds` 原样透传（不丢绑定，也不把话题写进去；`null`/`[]` 回退平台默认空绑定对象，非空非对象（数组、标量、坏 JSON）报错拒绝退出 1）；原稿隐私缺失且未显式传 `--private`/`--public` 时拒绝猜测并退出 `1`。低频自用即可，不要频繁改稿。
 - **风控熔断，永不模拟滑块**：HTTP `461`/`471` 或业务码 `300012`/`300015` 一律以退出码 **`5`** 停止（保留 `verify_type`/`verify_uuid` 供 `risk-verify` 使用）；`code=-100` 登录失效以退出码 **`3`** 停止。本工具**永不自动模拟滑块轨迹或自动破解验证码**，`risk-verify` 仅在用户显式运行时用手机 App 扫码人工确认。
 - **MCP 只读 + 服务端强制限速/预算/熔断**：MCP 模式只开放 `search_notes` 与 `read_note_basic` 两个只读工具，写工具一律拒绝；进程内串行、最小间隔 **3 秒**、单会话预算默认 **100** 次（硬上限 500），一遇风控立即熔断，后续调用全部在本地拒绝。首次 `user/me` 预检同样受最小间隔 3 秒约束（不占工具预算）；`read_note_basic` 纯 `note_id` 缺 token 的本地预检失败不消耗预算、不发网络请求。
 - **导流词风险提醒**：评论、发帖与 `edit` 预览会检测微信/手机号/扫码加群等站外导流特征并给出 `warning` 提醒（仅提醒不阻断），请勿在内容中发布站外联系方式。
@@ -117,7 +117,7 @@ xhs-cli edit-status <笔记链接或note_id> --json
 ```
 
 - **dry-run 输出说明**：stdout 为单行紧凑 JSON，字段含 `{"ok":true,"dry_run":true,"action":"edit","note_id":...,"method":"PUT","endpoint":...,"changes":[...],"before":{原标题/正文摘要/图片数/隐私},"after_preview":{完整合并后提交预览},"warning":导流风险提示或null,"warnings":[...],"msg":...}`。未指定的字段保持原值；传 `--img` 时预览里图片 `file_id` 为占位提示，`--yes` 时才实际上传替换。
-- **话题写入规则**：`edit` 的 `--topic` 解析到平台话题 ID 时，正文追加 `#话题[话题]#` 且 `common.hash_tag` 写入 `{id,name,type:"topic"}`；未解析到 ID 的话题只以 `#话题#` 纯文本写入正文、不绑定平台话题，并列在 `warnings`。原稿 `common.business_binds` 原样透传为对象 JSON 字符串，话题不会写入 `business_binds`。
+- **话题写入规则**：`edit` 的 `--topic` 解析到平台话题 ID 时，正文追加 `#话题[话题]#` 且 `common.hash_tag` 写入 `{id,name,type:"topic"}`；未解析到 ID 的话题只以 `#话题#` 纯文本写入正文、不绑定平台话题，并列在 `warnings`。原稿 `common.business_binds` 原样透传为对象 JSON 字符串（`null`/`[]` 回退默认空绑定对象，非空非对象报错拒绝退出 1），话题不会写入 `business_binds`。
 - **dry-run 图片宽高**：`after_preview` 中 `--img` 的宽高来自本地图片头解析（PNG / JPEG / GIF / WebP，WebP 支持 VP8 / VP8L / VP8X）；无法解析宽高时输出 `null`（不中断预览）。
 - **`--yes` 结果判读**：
   - `ok:true, verified:true`：平台已受理更新，延时只读回读已确认生效。
@@ -170,7 +170,7 @@ xhs-cli post --title "标题" --text "正文" --img 本地图 [--img 本地图2]
 
 - `post` 本地硬校验：标题非空且 ≤20 字、正文非空且 ≤1000 字（按 Unicode 字符计）、至少 1 张图片；不满足直接返回退出码 2。
 - `post` 加 `--yes` 后严格按 **话题查询 → 图片上传 → 发布** 顺序执行：任一张图片上传失败、超限或触发风控立即中止，**绝不带着残缺图片去调发布接口**；发布请求本身绝不重试。
-- **话题写入规则**：`post` 的 `--topic` 只在 `--yes` 时查询平台话题；查到的话题写入 `common.hash_tag` 并在正文追加 `#话题[话题]#`（已含该标签则不重复），未找到的话题列在输出 `warnings` 且不附加假标签。未传地点时不带 `post_loc`（空 `post_loc` 会触发平台参数错误）。
+- **话题写入规则**：`post` 的 `--topic` 只在 `--yes` 时查询平台话题；查到的话题写入 `common.hash_tag` 并在正文追加 `#话题[话题]#`（已含该标签则不重复），未找到的话题列在输出 `warnings` 且不附加假标签；话题查询失败（非 3/5 业务错误）则以对应退出码中止发布。未传地点时不带 `post_loc`（空 `post_loc` 会触发平台参数错误）。
 - **图片格式**：支持 PNG / JPEG / GIF / WebP（WebP 含 VP8 / VP8L / VP8X）；本地无法解析宽高时 dry-run 预览输出 `null` 并附 warning。
 - 上传到小红书的图片进入平台图床，工具不提供删图接口。
 
@@ -201,10 +201,10 @@ xhs-cli risk-verify [--verify-uuid <uuid>] [--verify-type <type>] [--verify-biz 
 
 每次搜索在 `$XHS_HOME/<关键词>-<YYYYMMDD-HHMMSS>/` 下生成：
 - `feeds.json` / `feeds-index.txt`：搜索索引与精简清单
-- `图/`：下载的笔记大图（小于 60 KB 的封面小图默认跳过）
+- `图/`：下载的笔记大图（小于 60000 字节的封面小图下载后不保留（不落盘））
 - `笔记-<目录名>.md`：详情、全部评论与图片路径汇总
 
-数据目录 `$XHS_HOME/bin/` 下还会生成：`cookies.json`（登录态）、`xsec_index.json`（token 索引）、`ds_cache.json`（`_dsl` 磁盘缓存，5 分钟 TTL，跨进程复用；过期回源失败时 30 秒退避并复用旧值）。
+数据目录 `$XHS_HOME/bin/` 下还会生成：`cookies.json`（登录态）、`xsec_index.json`（token 索引）、`ds_cache.json`（`_dsl` 磁盘缓存，5 分钟 TTL，未过期可跨进程复用；读到过期缓存即丢弃并回源；同一 Session 已持有旧 `_dsl` 时，过期回源失败后 30 秒内退避并复用内存旧值；首次无缓存回源失败返回错误）。
 
 ## 数值解析说明
 
