@@ -137,7 +137,7 @@ xhs-cli.exe risk-verify [--verify-uuid <id>] [--verify-type <type>] [--timeout <
 - **不带 `--yes` = dry-run 预览**：只输出 `dry_run:true` 与待发内容，零网络请求（不上传图片、不发评论/笔记），退出码 0。
 - **参数规则**：`--flag=值` 与 `--flag 值` 等价；值以 `--` 开头（如正文就是 `--yes`）时只能用 `--flag=--yes`；`--` 分隔符只把后续 token 当位置参数，不能给值 flag 取值。值里含 `--yes` 不会被当成开关；空格形式 `--text --yes` 会报缺值退出码 2，请改用 `--text=--yes`。
 - **`post` 话题与地点**：`--topic` 在 `--yes` 时查询平台话题，查到则写 `common.hash_tag` 并在正文追加 `#话题[话题]#`；未找到的列在 `warnings` 且不附加假标签；未传地点不带 `post_loc`。
-- **图片格式**：支持 PNG / JPEG / GIF / WebP（含 VP8 / VP8L / VP8X）；`post` dry-run 无法解析宽高时输出 `null` 并附 warning（`edit` dry-run 占位仅输出 `width`/`height` 为 `null`，无 warning）。
+- **图片格式**：支持 PNG / JPEG / GIF / WebP（含 VP8 / VP8L / VP8X）；`post` 与 `edit` dry-run 无法解析宽高时均输出 `null` 并附 warning（`edit` dry-run 的 warning 列在 `warnings` 数组）。
 - **遇到退出码 5（风控）**：立即停止当前任务，**绝不重试写请求**；向用户说明触发了验证码或 IP/签名风控，由用户决定是否稍后冷却或显式运行 `risk-verify` 用手机 App 扫码验证（绝不由你自动反复跑验证）。
 - **退出码 3（登录过期）**：引导用户重新 `login send` / `login verify`。
 - **退出码 4**：搜索零结果，或 `risk-verify` 扫码超时/取消。

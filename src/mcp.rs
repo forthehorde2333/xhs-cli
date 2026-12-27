@@ -93,7 +93,9 @@ impl McpGuard {
         Ok((scheduled_at, wait))
     }
 
-    /// 仅做限速（推进 last_call_at 以保持与后续请求的间隔），不消耗工具请求预算。
+    /// 仅做限速（推进 last_call_at 以保持与后续请求的间隔），不消耗工具请求预算；
+    /// 同时检查熔断与预算上限（预算用尽时报错）。生产路径的首次 bootstrap 用 `throttle_for_bootstrap`，
+    /// 本方法保留供测试与预算语义校验（spec §6.3）。
     pub fn throttle_only(&mut self) -> Result<Duration, String> {
         let (scheduled_at, wait) = self.check_ready_and_schedule()?;
         self.last_call_at = Some(scheduled_at);

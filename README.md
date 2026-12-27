@@ -118,7 +118,7 @@ xhs-cli edit-status <笔记链接或note_id> --json
 
 - **dry-run 输出说明**：stdout 为单行紧凑 JSON，字段含 `{"ok":true,"dry_run":true,"action":"edit","note_id":...,"method":"PUT","endpoint":...,"changes":[...],"before":{原标题/正文摘要/图片数/隐私},"after_preview":{完整合并后提交预览},"warning":导流风险提示或null,"warnings":[...],"msg":...}`。未指定的字段保持原值；传 `--img` 时预览里图片 `file_id` 为占位提示，`--yes` 时才实际上传替换。
 - **话题写入规则**：`edit` 的 `--topic` 解析到平台话题 ID 时，正文追加 `#话题[话题]#` 且 `common.hash_tag` 写入 `{id,name,type:"topic"}`；未解析到 ID 的话题只以 `#话题#` 纯文本写入正文、不绑定平台话题，并列在 `warnings`；话题查询失败时 3/5 以对应退出码中止，其余错误降级并记入 `warnings`。原稿 `common.business_binds` 原样透传为对象 JSON 字符串（`null`/`[]` 回退默认空绑定对象，非空非对象报错拒绝退出 1），话题不会写入 `business_binds`。
-- **dry-run 图片宽高**：`after_preview` 中 `--img` 的宽高来自本地图片头解析（PNG / JPEG / GIF / WebP，WebP 支持 VP8 / VP8L / VP8X）；无法解析宽高时输出 `null`（不中断预览）。
+- **dry-run 图片宽高**：`after_preview` 中 `--img` 的宽高来自本地图片头解析（PNG / JPEG / GIF / WebP，WebP 支持 VP8 / VP8L / VP8X）；无法解析宽高时输出 `null` 并附 warning（列在 `warnings` 数组，不中断预览）。
 - **`--yes` 结果判读**：
   - `ok:true, verified:true`：平台已受理更新，延时只读回读已确认生效。
    - `ok:true, verified:false`：更新已提交，但回读核对发现差异（`mismatches` 列出 `title` / `desc` / `privacy` / `images` / `hash_tag` / `readback` 中不一致的字段，可能仍在审核刷新中），退出码仍为 `0`，提示「请勿重复提交」。

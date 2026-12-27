@@ -773,8 +773,8 @@ pub async fn cmd_edit(env: Option<&str>, note_arg: &str, opts: EditOptions, yes:
                                 mismatches.push("images");
                             }
                             let rb_hash_ids: Vec<String> = rob
-                                .get("hash_tag")
-                                .or_else(|| rob.pointer("/common/hash_tag"))
+                                .pointer("/common/hash_tag")
+                                .or_else(|| rob.get("hash_tag"))
                                 .and_then(|v| v.as_array())
                                 .map(|arr| arr.iter().filter_map(|it| it.get("id").and_then(|v| v.as_str()).map(str::to_string)).collect())
                                 .unwrap_or_default();

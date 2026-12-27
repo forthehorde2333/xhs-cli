@@ -67,11 +67,6 @@ pub fn fetch_dsl_with_client_and_ua(client: &wreq::Client, user_agent: &str) -> 
     extract_dsl(&raw.body).ok_or_else(|| "ds 响应未匹配 getdss() 模式".to_string())
 }
 
-/// 兼容包装：无会话 UA 时使用默认 UA。
-pub fn fetch_dsl_with_client(client: &wreq::Client) -> Result<String, String> {
-    fetch_dsl_with_client_and_ua(client, DS_UA)
-}
-
 fn fetch_dsl(session: &Session) -> Result<String, String> {
     let client = session.client.clone();
     fetch_dsl_with_client_and_ua(&client, &session.user_agent)

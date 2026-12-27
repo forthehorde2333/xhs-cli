@@ -65,6 +65,11 @@ fn spawn_backend(upload_fails_second: bool, post_status: &str, post_body: &str) 
                 ev.lock().unwrap().push("POST topic".to_string());
                 if body_str.contains("不存在的词") {
                     respond(&mut stream, "200 OK", r#"{"code":0,"success":true,"data":{"topic_info_dtos":[]}}"#);
+                } else if body_str.contains("触发风控") {
+                    let body = r#"{"success":false,"code":300012,"msg":"verify"}"#;
+                    let resp = format!("HTTP/1.1 461 Precondition Required\r\nContent-Type: application/json\r\nVerifytype: 124\r\nVerifyuuid: topic-uuid-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.as_bytes().len(), body);
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
                 } else {
                     respond(&mut stream, "200 OK", r#"{"code":0,"success":true,"data":{"topic_info_dtos":[{"id":"t100","name":"测试话题","link":"https://www.xiaohongshu.com/topic/t100"}]}}"#);
                 }
@@ -268,6 +273,25 @@ fn post_yes_topic_overflow_exits_2_before_upload_and_publish() {
     let ev = m.events.lock().unwrap().clone();
     assert_eq!(ev.iter().filter(|x| *x == "PUT image").count(), 0, "超长应在图片上传前拒绝: {ev:?}");
     assert_eq!(ev.iter().filter(|x| x.starts_with("POST note")).count(), 0, "超长绝不发帖: {ev:?}");
+}
+
+#[test]
+fn post_yes_topic_risk_error_keeps_verify_headers_and_exits_5() {
+    let m = spawn_backend(false, "200 OK", r#"{"code":0,"success":true,"data":{}}"#);
+    let tmp = std::env::temp_dir().join(format!("xhs-post-topic-461-{}", m.port));
+    std::fs::create_dir_all(&tmp).ok();
+    let img = tmp.join("t.png");
+    sample_png(&img);
+    let (c, so) = run_post(&["post", "--title", "标题", "--text", "正文", "--img", img.to_str().unwrap(), "--topic", "触发风控", "--yes"], m.port);
+    assert_eq!(c, 5, "so={so}");
+    let v: serde_json::Value = serde_json::from_str(so.trim()).unwrap();
+    assert_eq!(v["ok"], false, "v={v}");
+    assert_eq!(v["stage"], "topic", "v={v}");
+    assert_eq!(v["verify_type"], "124", "topic 错误应保留 verify_type: {v}");
+    assert_eq!(v["verify_uuid"], "topic-uuid-1", "topic 错误应保留 verify_uuid: {v}");
+    let ev = m.events.lock().unwrap().clone();
+    assert_eq!(ev.iter().filter(|x| *x == "PUT image").count(), 0, "话题查询失败不得上传: {ev:?}");
+    assert_eq!(ev.iter().filter(|x| x.starts_with("POST note")).count(), 0, "话题查询失败不得发布: {ev:?}");
 }
 
 fn spawn_upload_reject_mock(body: String) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {

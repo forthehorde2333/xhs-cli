@@ -699,6 +699,8 @@ struct CliMockCfg {
     readback_desc: Option<String>,
     /// 回读时 data 返回非对象（模拟回读失败）。
     readback_non_object: bool,
+    /// 回读时顶层 hash_tag 保留旧值、仅在 data.common.hash_tag 返回提交后的新话题（模拟平台嵌套形态）。
+    readback_stale_top_hash_tag: bool,
 }
 
 impl Default for CliMockCfg {
@@ -712,6 +714,7 @@ impl Default for CliMockCfg {
             readback_image_count: None,
             readback_desc: None,
             readback_non_object: false,
+            readback_stale_top_hash_tag: false,
         }
     }
 }
@@ -759,6 +762,7 @@ fn spawn_cli_mock(cfg: CliMockCfg) -> CliMock {
                     let readback_image_count = cfg.readback_image_count;
                     let readback_desc = cfg.readback_desc.clone();
                     let readback_non_object = cfg.readback_non_object;
+                    let readback_stale_top_hash_tag = cfg.readback_stale_top_hash_tag;
                     std::thread::spawn(move || {
                         use std::net::Shutdown;
                         stream.set_nonblocking(false).ok();
@@ -834,6 +838,10 @@ fn spawn_cli_mock(cfg: CliMockCfg) -> CliMock {
                                     }
                                     if let Some(ht) = common.get("hash_tag") {
                                         data["hash_tag"] = ht.clone();
+                                        if readback_stale_top_hash_tag {
+                                            data["hash_tag"] = json!([{"id": "old-t", "name": "旧话题", "type": "topic"}]);
+                                            data["common"] = json!({"hash_tag": ht.clone()});
+                                        }
                                     }
                                     let sub_imgs = sub.pointer("/image_info/images").and_then(|a| a.as_array()).cloned().unwrap_or_default();
                                     data["images_list"] = json!(sub_imgs.iter().map(|im| json!({
@@ -1206,6 +1214,15 @@ fn edit_yes_readback_non_object_is_unverified_readback() {
     assert_eq!(v["verified"], false, "v={v}");
     assert_eq!(v["mismatches"], json!(["readback"]), "v={v}");
     assert_eq!(v["readback_summary"], Value::Null, "v={v}");
+}
+
+#[test]
+fn edit_yes_readback_reads_common_hash_tag_before_stale_top_level() {
+    let mock = spawn_cli_mock(CliMockCfg { readback_stale_top_hash_tag: true, ..Default::default() });
+    let (code, v, so, _) = run_edit_cli(&["edit", "n123", "--topic", "穿搭", "--yes", "--json"], &mock, "rbcommon");
+    assert_eq!(code, 0, "so={so}");
+    assert_eq!(v["verified"], true, "回读应优先读 common.hash_tag，不得因顶层旧 hash_tag 误报: {v}");
+    assert_eq!(v["mismatches"], json!([]), "v={v}");
 }
 
 #[test]

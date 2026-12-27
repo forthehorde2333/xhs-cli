@@ -36,6 +36,10 @@ fn num_supports_chinese_and_latin_units_decimals_and_saturation() {
     assert_eq!(num(&serde_json::json!("-1万")), 0);
     assert_eq!(num(&serde_json::json!("999999999999999999999万")), i64::MAX);
     assert_eq!(num(&serde_json::json!("99999999999999999999")), i64::MAX);
+    assert_eq!(num(&serde_json::json!("1.0e30")), i64::MAX);
+    assert_eq!(num(&serde_json::json!("1e30")), i64::MAX);
+    assert_eq!(num(&serde_json::json!("-0.4")), 0);
+    assert_eq!(num(&serde_json::json!("inf万")), i64::MAX);
 }
 
 #[test]

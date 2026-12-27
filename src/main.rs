@@ -22,10 +22,10 @@ async fn main() {
             }
         }
         Some("login") => cmd_login(env.as_deref(), rest).await,
-        Some("post") => cmd_creator_post(rest).await,
+        Some("post") => cmd_creator_post(env.as_deref(), rest).await,
         Some("edit") => cmd_edit_args(env.as_deref(), rest).await,
         Some("edit-status") => cmd_edit_status_args(env.as_deref(), rest).await,
-        Some("upload") => cmd_upload(rest).await,
+        Some("upload") => cmd_upload(env.as_deref(), rest).await,
         Some("risk-verify") => cmd_risk_verify(env.as_deref(), rest).await,
         Some(cmd @ ("comment" | "delete-comment" | "like" | "fav" | "like-comment")) => {
             cmd_write_interact(env.as_deref(), cmd, rest).await
@@ -55,10 +55,7 @@ async fn main() {
 }
 
 async fn cmd_search_args(env: Option<&str>, rest: &[String]) -> i32 {
-    let p = match parse_args(rest, &xhs_cli::cli_args::SEARCH_SPEC) {
-        Ok(p) => p,
-        Err(e) => { eprintln!("{e}"); return 2; }
-    };
+    let Some(p) = parse_or_report(rest, &xhs_cli::cli_args::SEARCH_SPEC, false) else { return 2; };
     let Some(keyword) = p.positionals.first().filter(|s| !s.is_empty()) else {
         eprintln!("用法: xhs-cli search \"<关键词>\" [条数]");
         return 2;
@@ -74,10 +71,7 @@ async fn cmd_search_args(env: Option<&str>, rest: &[String]) -> i32 {
 }
 
 async fn cmd_fetch_unified(env: Option<&str>, rest: &[String]) -> i32 {
-    let p = match parse_args(rest, &xhs_cli::cli_args::FETCH_SPEC) {
-        Ok(p) => p,
-        Err(e) => { eprintln!("{e}"); return 2; }
-    };
+    let Some(p) = parse_or_report(rest, &xhs_cli::cli_args::FETCH_SPEC, false) else { return 2; };
     if !p.values_of("note").is_empty() {
         if !p.positionals.is_empty() || p.value("picks").is_some() {
             eprintln!("参数冲突：--note 模式不能与 <目录> 或 --picks 混用");
@@ -106,23 +100,18 @@ async fn cmd_fetch_unified(env: Option<&str>, rest: &[String]) -> i32 {
 }
 
 async fn cmd_doctor_args(env: Option<&str>, rest: &[String]) -> i32 {
-    match parse_args(rest, &xhs_cli::cli_args::DOCTOR_SPEC) {
-        Ok(p) => xhs_cli::doctor::cmd_doctor(
-            env,
-            xhs_cli::doctor::DoctorOptions {
-                check_network: p.flag("check-network"),
-                json: p.flag("json"),
-            },
-        ).await,
-        Err(e) => { eprintln!("{e}"); 2 }
-    }
+    let Some(p) = parse_or_report(rest, &xhs_cli::cli_args::DOCTOR_SPEC, false) else { return 2; };
+    xhs_cli::doctor::cmd_doctor(
+        env,
+        xhs_cli::doctor::DoctorOptions {
+            check_network: p.flag("check-network"),
+            json: p.flag("json"),
+        },
+    ).await
 }
 
 async fn cmd_mcp_args(env: Option<&str>, rest: &[String]) -> i32 {
-    let p: ParsedArgs = match parse_args(rest, &xhs_cli::cli_args::MCP_SPEC) {
-        Ok(p) => p,
-        Err(e) => { eprintln!("{e}"); return 2; }
-    };
+    let Some(p) = parse_or_report(rest, &xhs_cli::cli_args::MCP_SPEC, false) else { return 2; };
     let mut max = xhs_cli::mcp::DEFAULT_MAX_REQUESTS;
     if let Some(raw) = p.value("max-requests") {
         let parsed = match raw.parse::<usize>() {
@@ -188,6 +177,21 @@ fn emit_json(value: &serde_json::Value) {
     }
 }
 
+/// 解析子命令参数；失败时按各命令既有口径输出错误（stderr 文本或单行 JSON）并返回 `None`。
+fn parse_or_report(rest: &[String], spec: &xhs_cli::cli_args::CommandSpec, json_err: bool) -> Option<ParsedArgs> {
+    match parse_args(rest, spec) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            if json_err {
+                emit_json(&serde_json::json!({"ok": false, "msg": e}));
+            } else {
+                eprintln!("{e}");
+            }
+            None
+        }
+    }
+}
+
 fn login_usage_err() -> i32 {
     eprintln!("用法：login send <手机号> 或 login verify <手机号> <验证码> 或 login import-cookie [--cookie CK]");
     2
@@ -199,10 +203,7 @@ async fn cmd_login(env: Option<&str>, rest: &[String]) -> i32 {
     };
     let sub_args = &rest[1..];
     if sub == "import-cookie" {
-        let p = match parse_args(sub_args, &xhs_cli::cli_args::LOGIN_IMPORT_COOKIE_SPEC) {
-            Ok(p) => p,
-            Err(e) => { eprintln!("{e}"); return 2; }
-        };
+        let Some(p) = parse_or_report(sub_args, &xhs_cli::cli_args::LOGIN_IMPORT_COOKIE_SPEC, false) else { return 2; };
         let ck = p.value("cookie").map(str::to_string).or_else(|| p.positionals.first().cloned());
         return cmd_import_cookie(env, ck);
     }
@@ -353,10 +354,7 @@ async fn cmd_risk_verify(env: Option<&str>, rest: &[String]) -> i32 {
     use xhs_cli::http::post_api_typed;
     use xhs_cli::risk_verify::{QrScanState, extract_rid, parse_qr_init, parse_qr_status, qr_init_body, qr_status_body};
 
-    let p = match parse_args(rest, &xhs_cli::cli_args::RISK_VERIFY_SPEC) {
-        Ok(p) => p,
-        Err(e) => { emit_json(&serde_json::json!({"ok": false, "msg": e})); return 2; }
-    };
+    let Some(p) = parse_or_report(rest, &xhs_cli::cli_args::RISK_VERIFY_SPEC, true) else { return 2; };
     let mut verify_uuid = p.value("verify-uuid").map(str::to_string);
     let mut verify_type = p.value("verify-type").unwrap_or("124").to_string();
     let verify_biz = p.value("verify-biz").unwrap_or("461").to_string();
@@ -464,13 +462,10 @@ async fn cmd_risk_verify(env: Option<&str>, rest: &[String]) -> i32 {
     4
 }
 
-async fn cmd_upload(rest: &[String]) -> i32 {
+async fn cmd_upload(env: Option<&str>, rest: &[String]) -> i32 {
     use xhs_cli::creator::{image_size, upload_one_image};
 
-    let p = match parse_args(rest, &xhs_cli::cli_args::UPLOAD_SPEC) {
-        Ok(p) => p,
-        Err(e) => { emit_json(&serde_json::json!({"ok": false, "msg": e})); return 2; }
-    };
+    let Some(p) = parse_or_report(rest, &xhs_cli::cli_args::UPLOAD_SPEC, true) else { return 2; };
     let has_yes = p.flag("yes");
     let files: Vec<String> = p.positionals.clone();
     if files.is_empty() {
@@ -506,8 +501,7 @@ async fn cmd_upload(rest: &[String]) -> i32 {
         return 0;
     }
 
-    let env = std::env::var("XHS_HOME").ok();
-    let mut session = match xhs_cli::session::build_session(env.as_deref()) {
+    let mut session = match xhs_cli::session::build_session(env) {
         Ok(s) => s,
         Err(e) => {
             emit_json(&serde_json::json!({"ok": false, "msg": e}));
@@ -534,14 +528,11 @@ async fn cmd_upload(rest: &[String]) -> i32 {
     0
 }
 
-async fn cmd_creator_post(rest: &[String]) -> i32 {
+async fn cmd_creator_post(env: Option<&str>, rest: &[String]) -> i32 {
     use xhs_cli::creator::{build_post_payload, post_note_typed, search_topic_name, upload_one_image};
     use xhs_cli::error::exit_code_of;
 
-    let p = match parse_args(rest, &xhs_cli::cli_args::POST_SPEC) {
-        Ok(p) => p,
-        Err(e) => { emit_json(&serde_json::json!({"ok": false, "msg": e})); return 2; }
-    };
+    let Some(p) = parse_or_report(rest, &xhs_cli::cli_args::POST_SPEC, true) else { return 2; };
     let has_yes = p.flag("yes");
     let is_private = p.flag("private");
     let title: Option<String> = p.value("title").map(str::to_string);
@@ -611,8 +602,7 @@ async fn cmd_creator_post(rest: &[String]) -> i32 {
         return 0;
     }
 
-    let env = std::env::var("XHS_HOME").ok();
-    let mut session = match xhs_cli::session::build_session(env.as_deref()) {
+    let mut session = match xhs_cli::session::build_session(env) {
         Ok(s) => s,
         Err(e) => {
             emit_json(&serde_json::json!({"ok": false, "msg": e}));
@@ -651,7 +641,7 @@ async fn cmd_creator_post(rest: &[String]) -> i32 {
             }
             Err(e) => {
                 let code = exit_code_of(&e);
-                emit_json(&serde_json::json!({"ok": false, "stage": "topic", "msg": e.message}));
+                emit_json(&serde_json::json!({"ok": false, "stage": "topic", "msg": e.message, "verify_type": e.verify_type, "verify_uuid": e.verify_uuid}));
                 return code;
             }
         }
