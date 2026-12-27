@@ -227,7 +227,7 @@ fn subprocess_safety_gate_dry_run_zero_network_for_yes_like_values() {
         vec!["like-comment", "123", "456", "--undo"],
     ];
     for args in cases {
-        let (code, stdout, stderr) = run_bin_isolated("dry", &args.iter().copied().collect::<Vec<_>>(), &counter);
+        let (code, stdout, stderr) = run_bin_isolated("dry", &args.to_vec(), &counter);
         assert_eq!(code, 0, "args={args:?} stdout={stdout} stderr={stderr}");
         let v: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("非 JSON stdout={stdout} err={e}"));
         assert_eq!(v["dry_run"], serde_json::Value::Bool(true), "args={args:?} stdout={stdout}");
