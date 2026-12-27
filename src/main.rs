@@ -156,12 +156,13 @@ async fn cmd_edit_args(env: Option<&str>, rest: &[String]) -> i32 {
     let Some(note) = p.positionals.first().filter(|s| !s.is_empty()) else {
         return cmd_edit_parse_error("缺少位置参数 <note_id/URL>：xhs-cli edit <note_id/URL> [修改项] [--yes]");
     };
-    let mut opts = EditOptions::default();
-    opts.title = p.value("title").map(str::to_string);
-    opts.text = p.value("text").map(str::to_string);
-    opts.topics = p.values_of("topic").to_vec();
-    opts.images = p.values_of("img").iter().map(std::path::PathBuf::from).collect();
-    opts.privacy = if p.flag("private") { Some(1) } else if p.flag("public") { Some(0) } else { None };
+    let opts = EditOptions {
+        title: p.value("title").map(str::to_string),
+        text: p.value("text").map(str::to_string),
+        topics: p.values_of("topic").to_vec(),
+        images: p.values_of("img").iter().map(std::path::PathBuf::from).collect(),
+        privacy: if p.flag("private") { Some(1) } else if p.flag("public") { Some(0) } else { None },
+    };
     xhs_cli::edit_api::cmd_edit(env, note, opts, p.flag("yes"), p.flag("json")).await
 }
 

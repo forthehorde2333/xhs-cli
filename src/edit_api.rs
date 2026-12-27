@@ -630,6 +630,12 @@ pub async fn cmd_edit(env: Option<&str>, note_arg: &str, opts: EditOptions, yes:
                 return edit_fail(action, &note_id, code, text);
             }
         };
+        for p in &opts.images {
+            let dim = std::fs::read(p).ok().and_then(|b| crate::creator::image_size(&b));
+            if dim.is_none() {
+                warnings.push(format!("图片 {} 无法解析尺寸或格式，预览宽高为 null", p.display()));
+            }
+        }
 
         let mut changes: Vec<&str> = Vec::new();
         if opts.title.is_some() { changes.push("title"); }

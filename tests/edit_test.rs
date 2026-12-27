@@ -997,6 +997,25 @@ fn edit_dry_run_only_reads_original_and_never_writes_or_permits() {
 }
 
 #[test]
+fn edit_dry_run_unparseable_image_reports_null_dimensions_and_warning() {
+    let mock = spawn_cli_mock(CliMockCfg::default());
+    let tmp = std::env::temp_dir().join(format!("xhs-edit-badimg-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).ok();
+    let bad = tmp.join("bad.png");
+    std::fs::write(&bad, b"not an image").unwrap();
+    let (code, v, _so, se) = run_edit_cli(&["edit", "n123", "--title", "新标题", "--img", bad.to_str().unwrap(), "--json"], &mock, "dry-img-bad");
+    assert_eq!(code, 0, "stderr={se}");
+    assert_eq!(v["dry_run"], true, "v={v}");
+    let imgs = v["after_preview"]["image_info"]["images"].as_array().expect("images array");
+    assert_eq!(imgs[0]["width"], serde_json::Value::Null, "v={v}");
+    assert_eq!(imgs[0]["height"], serde_json::Value::Null, "v={v}");
+    let warns = v["warnings"].as_array().expect("warnings array");
+    assert!(warns.iter().any(|w| w.as_str().unwrap_or("").contains("无法解析尺寸")), "v={v}");
+    let _ = std::fs::remove_file(&bad);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn edit_dry_run_rejects_unauthorized_note_id_mismatch() {
     let mock = spawn_cli_mock(CliMockCfg { detail_id: "other-note".to_string(), ..Default::default() });
     let (code, v, so, _) = run_edit_cli(&["edit", "n123", "--title", "新标题"], &mock, "dry2");

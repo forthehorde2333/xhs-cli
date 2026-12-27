@@ -88,17 +88,15 @@ pub fn image_size(bytes: &[u8]) -> Option<(u32, u32, &'static str)> {
                     }
                 }
             }
-            b"VP8L" => {
-                if chunk_size >= 5 && bytes.len() >= 25 && bytes[20] == 0x2f {
-                    let b0 = bytes[21] as u32;
-                    let b1 = bytes[22] as u32;
-                    let b2 = bytes[23] as u32;
-                    let b3 = bytes[24] as u32;
-                    let w = 1 + (((b1 & 0x3f) << 8) | b0);
-                    let h = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 >> 6) & 0x03));
-                    if w > 0 && h > 0 {
-                        return Some((w, h, "image/webp"));
-                    }
+            b"VP8L" if chunk_size >= 5 && bytes.len() >= 25 && bytes[20] == 0x2f => {
+                let b0 = bytes[21] as u32;
+                let b1 = bytes[22] as u32;
+                let b2 = bytes[23] as u32;
+                let b3 = bytes[24] as u32;
+                let w = 1 + (((b1 & 0x3f) << 8) | b0);
+                let h = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 >> 6) & 0x03));
+                if w > 0 && h > 0 {
+                    return Some((w, h, "image/webp"));
                 }
             }
             _ => {}
@@ -199,10 +197,10 @@ pub fn topic_entity_json(t: &TopicInfo) -> Value {
     obj.insert("id".to_string(), json!(t.id));
     obj.insert("name".to_string(), json!(t.name));
     obj.insert("type".to_string(), json!("topic"));
-    if let Some(link) = &t.link {
-        if !link.trim().is_empty() {
-            obj.insert("link".to_string(), json!(link));
-        }
+    if let Some(link) = &t.link
+        && !link.trim().is_empty()
+    {
+        obj.insert("link".to_string(), json!(link));
     }
     Value::Object(obj)
 }

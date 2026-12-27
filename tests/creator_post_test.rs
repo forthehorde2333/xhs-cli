@@ -336,6 +336,7 @@ fn make_upload_session(port: u16, tag: &str) -> Session {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn upload_one_image_error_includes_first_300_chars_of_response_body() {
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
