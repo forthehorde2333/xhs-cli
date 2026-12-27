@@ -13,7 +13,7 @@
 
 1. **`edit` 的 PUT 顶层固定为 `common` / `image_info` / `video_info` 三键**：`common` 只按白名单从原稿 `common`（或扁平原稿的同名键）组装，再强制写入目标字段（`note_id` / `title` / `desc` / `type` / `privacy_info` / `business_binds` / `hash_tag`）；`image_info` 为 `{images:[...]}` 对象；`video_info` 原样透传。`post_loc` 只有非空对象时才保留，空对象或缺失一律整键移除。
 2. **`business_binds` 透传平台对象，绝不写入话题**：原稿 `business_bind` 接口返回的对象原样序列化为 JSON 字符串放入 `common.business_binds`；`null` 或空数组回退到平台默认空绑定对象；非空非对象（数组、标量、坏 JSON）直接报错拒绝，绝不静默丢弃绑定。话题只属于 `common.hash_tag` 与正文标签。
-3. **话题只进 `common.hash_tag`（`edit`）或 `common.hash_tag` + 正文 `#话题[话题]#`（`post`）**：话题先按平台话题查询接口解析出真实 ID；解析到 ID 才写入 `hash_tag` 并在正文追加 `#话题[话题]#`；解析不到的话题不伪造平台绑定（`post` 未命中记入 `warnings` 不附加、查询失败则中止发布，`edit` 降级为纯文本 `#话题#` 并记入 `warnings`、查询失败不降级），保证服务端收到的话题一定是平台可识别的真实话题。
+3. **话题只进 `common.hash_tag`（`edit`）或 `common.hash_tag` + 正文 `#话题[话题]#`（`post`）**：话题先按平台话题查询接口解析出真实 ID；解析到 ID 才写入 `hash_tag` 并在正文追加 `#话题[话题]#`；解析不到的话题不伪造平台绑定（`post` 未命中记入 `warnings` 不附加、查询失败则中止发布；`edit` 未命中降级为纯文本 `#话题#` 并记入 `warnings`，查询失败时 3/5 以对应退出码中止，其余错误同样降级并记入 `warnings`），保证服务端收到的话题一定是平台可识别的真实话题。
 4. **回读核对按字段给出 `verified` / `mismatches`，不一致不算失败**：PUT 成功后延时只读回读，逐项比对标题、正文（先归一换行折叠）、隐私类型、图片数量与话题 ID；全部一致为 `verified:true`，任一不一致为 `verified:false` 并在 `mismatches` 列出字段名，退出码仍为 `0`，提示不要重复提交。
 5. **Cookie 响应合并只改内存，不自动落盘 `cookies.json`**：`Set-Cookie` 的更新与删除只作用于当前进程的会话内存，避免访客 `web_session` 覆盖已登录态、以及多进程并发写覆盖用户主动登录的 cookie；落盘只由显式 `login` 子命令完成。
 6. **`_dsl` 使用磁盘缓存加失败退避**：`_dsl` 是与账号无关的公开锚点，跨进程缓存到 `$XHS_HOME/bin/ds_cache.json`（5 分钟 TTL，仅接受 10–16 位纯数字，损坏或过期自动回源），同一 Session 已持有旧 `_dsl` 时，过期回源失败后 30 秒内退避并复用内存旧值（过期磁盘缓存直接丢弃回源，首次无缓存回源失败返回错误）；`dsllt` 仍按 15 分钟滚动，不随缓存复用而回退。
@@ -32,7 +32,7 @@
 
 ## 后果
 
-- 写命令的 `--yes` 判定不再受参数值内容影响；参数值以 `--` 开头时必须使用 `--flag=值` 或 `--` 分隔符，否则按缺值以退出码 2 拒绝。
+- 写命令的 `--yes` 判定不再受参数值内容影响；参数值以 `--` 开头时只能使用 `--flag=值`，否则按缺值以退出码 2 拒绝；`--` 分隔符只让后续 token 成为位置参数，不能为值 flag 取值。
 - `edit` 的话题解析失败不再中断更新，而是降级为纯文本标签并在 `warnings` 说明；需要平台话题绑定的调用方必须检查 `warnings` 与回读 `mismatches`。
 - 写操作 `--yes` 的 `user/me` 预检与 MCP 首次预检仍各发一次只读请求，这是安全边界的一部分，不视为冗余请求。
 - 平台若调整 `note/update` 顶层键或 `business_bind` 返回形态，`edit` 会显式报错而不是静默降级；届时需复核本决策并新建 ADR。
