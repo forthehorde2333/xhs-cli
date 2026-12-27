@@ -58,9 +58,13 @@ fn spawn_mock(status_line: &str, extra_headers: &str, body: &str) -> MockServer 
                     let path = text.lines().next().unwrap_or("").to_string();
                     let b = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
                     let is_me = path.contains("/user/me");
-                    if !is_me { rec.lock().unwrap().push((path.clone(), b.clone())); }
+                    let target = path.split_whitespace().nth(1).unwrap_or("");
+                    let is_ds = target == "/" || target.starts_with("/?") || path.contains("/ds");
+                    if !is_me && !is_ds { rec.lock().unwrap().push((path.clone(), b.clone())); }
                     let (sl2, eh2, bd2) = if is_me {
                         ("200 OK".to_string(), "".to_string(), r#"{"code":0,"success":true,"data":{"user_id":"u-test-123"}}"#.to_string())
+                    } else if is_ds {
+                        ("200 OK".to_string(), "".to_string(), "function getdss() { return '1700000000000'; };".to_string())
                     } else {
                         (sl.clone(), eh.clone(), bd.clone())
                     };
@@ -90,10 +94,12 @@ fn run_bin(args: &[&str], mock_port: u16) -> (i32, String, String) {
         bin_dir.join("cookies.json"),
         r###"{"cookies":[{"name":"a1","value":"1a2b3c4d5e6f78901234567890abcdef12345678-1780000000-012345678901234567890123"},{"name":"gid","value":"d0000000000testgid000000000000000000000000"},{"name":"web_session","value":"mock_ws_123"},{"name":"webBuild","value":"6.47.2"}]}"###
     ).ok();;
+    let base = format!("http://127.0.0.1:{}", mock_port);
     let out = Command::new(env!("CARGO_BIN_EXE_xhs-cli"))
         .args(args)
         .env("XHS_HOME", &tmp)
-        .env("XHS_EDITH_BASE_URL_OVERRIDE", format!("http://127.0.0.1:{}", mock_port))
+        .env("XHS_EDITH_BASE_URL_OVERRIDE", &base)
+        .env("XHS_DS_BASE_URL_OVERRIDE", &base)
         .output()
         .unwrap();
     (
