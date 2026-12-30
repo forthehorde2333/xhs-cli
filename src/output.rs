@@ -136,3 +136,9 @@ fn parse_int_prefix(s: &str) -> Option<i64> {
     let n = digits.parse::<i64>().ok()?;
     Some(if neg { -n } else { n })
 }
+
+/// 统一 stdout 出口（§75.1）：`--json` 模式下 stdout 只有结构化输出这一行，
+/// 所有提示信息一律走 `eprintln!` 写 stderr。
+pub fn emit_stdout(line: &str) {
+    println!("{line}");
+}

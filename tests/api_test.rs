@@ -1,6 +1,6 @@
 use xhs_cli::api::{
-    int_to_base36, map_comments, map_note, map_search_items, num, parse_note_url, urlencode,
-    uuid_v4,
+    int_to_base36, map_comments, map_note, map_search_items, num, num_str, parse_note_url,
+    urlencode, uuid_v4,
 };
 
 #[test]
@@ -459,4 +459,14 @@ fn uuid_v4_shape() {
     assert_eq!(b[23], b'-');
     assert_eq!(b[14], b'4');
     assert!(matches!(b[19], b'8' | b'9' | b'a' | b'b'));
+}
+
+#[test]
+fn num_str_matches_num_semantics_for_string_inputs() {
+    assert_eq!(num_str("5千"), 5000);
+    assert_eq!(num_str("1.2万"), 12000);
+    assert_eq!(num_str("2,345"), 2345);
+    assert_eq!(num_str("abc"), 0);
+    assert_eq!(num_str(""), 0);
+    assert_eq!(num_str("99999999999999999999"), i64::MAX);
 }

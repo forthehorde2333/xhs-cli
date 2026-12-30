@@ -1,6 +1,8 @@
 use chrono::{Local, TimeZone};
 use xhs_cli::api::{Comment, Note, SearchRow, SubComment};
-use xhs_cli::output::{note_to_markdown, now_stamp, parse_picks, row_line, safe_name, url_of};
+use xhs_cli::output::{
+    emit_stdout, note_to_markdown, now_stamp, parse_picks, row_line, safe_name, url_of,
+};
 
 fn sample_row() -> SearchRow {
     SearchRow {
@@ -166,4 +168,12 @@ fn parse_picks_filters_and_preserves_order() {
     assert_eq!(parse_picks("1,1", 5), vec![1, 1]);
     assert_eq!(parse_picks("5", 5), vec![5]);
     assert_eq!(parse_picks("abc,2", 5), vec![2]);
+}
+
+#[test]
+fn emit_stdout_is_callable_and_does_not_panic() {
+    // 该函数只做 println! 包装，此处仅验证存在性与签名（参数 &str、返回 ()）。
+    emit_stdout("emit_stdout 自检行");
+    let f: fn(&str) = emit_stdout;
+    f("emit_stdout 第二行");
 }

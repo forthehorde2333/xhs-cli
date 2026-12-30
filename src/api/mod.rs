@@ -81,6 +81,17 @@ pub(crate) fn num_of(v: Option<&Value>) -> i64 {
     v.map(num).unwrap_or(0)
 }
 
+/// 供 `skip_serializing_if` 共用：值为 0 时跳过序列化（`TopicInfo` / `Note.publish_time` /
+/// `Comment.create_time_ms` 等可选数值字段）。
+pub fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+/// 字符串入参（`--min-likes` 等命令行值）走与 JSON 字符串完全一致的 [`num`] 解析语义。
+pub fn num_str(s: &str) -> i64 {
+    num(&Value::String(s.to_string()))
+}
+
 /// 把 JSON 标量转成文本（None/null → 空串）。
 pub(crate) fn text_of(v: Option<&Value>) -> String {
     match v {
