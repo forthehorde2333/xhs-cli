@@ -222,7 +222,9 @@ pub fn to_clean_abs_path(p: &Path) -> std::path::PathBuf {
 pub struct ImageManifestEntry {
     /// 该图在原笔记 `note.images` 数组中的 1 起始序号。
     pub index: usize,
-    /// 原请求 URL（含 token 类 query 参数时按 `redact_url` 脱敏）。
+    /// 本轮**实际请求**的 URL（§35.2 L3166；含 token 类 query 参数时按 `redact_url` 脱敏）。
+    /// `resolution == "hd"` 时为高清地址，否则为默认地址；
+    /// 本轮未发起请求（`"cached"` / 无可用 URL）时为默认地址占位，不表示请求过它。
     pub url: String,
     pub saved: bool,
     /// `saved=true` 时为不含 `\\?\` 前缀的绝对路径，否则 `None`。
@@ -302,6 +304,10 @@ struct PosOutcome {
     error: Option<String>,
     resolution: String,
     warnings: Vec<String>,
+    /// 本轮**实际发起请求**的 URL（已按 `redact_url` 脱敏）；`None` = 本轮未发起任何图片请求
+    /// （缓存命中 / 该位次无可用 URL）。清单 `url` 字段据此填写，
+    /// 保证 `resolution == "hd"` 时 `url` 指向真正下载的那个高清地址（§35.2 L3166「url 为原请求 URL」）。
+    requested_url: Option<String>,
 }
 
 impl PosOutcome {
@@ -316,6 +322,7 @@ impl PosOutcome {
             error: Some(error),
             resolution: resolution.to_string(),
             warnings: Vec::new(),
+            requested_url: None,
         }
     }
 
@@ -336,6 +343,8 @@ impl PosOutcome {
             error: None,
             resolution: "cached".to_string(),
             warnings: Vec::new(),
+            // 缓存命中：本轮 0 网络请求，没有「实际请求的 URL」可记。
+            requested_url: None,
         }
     }
 }
@@ -393,6 +402,8 @@ fn validate_and_write(
         error: None,
         resolution: resolution.to_string(),
         warnings,
+        // 由调用方 `download_one` 填入本轮实际请求的 URL（脱敏后）。
+        requested_url: None,
     }
 }
 
@@ -424,6 +435,8 @@ fn probe_cached(img_dir: &Path, safe_id: &str, pos: usize) -> Option<PosOutcome>
 }
 
 /// 单次下载并校验落盘（网络错误 / 非 200 / 校验失败都转成带原因的未保存结果）。
+/// 无论成败都记下本轮**实际请求**的 `url`（经 `redact_url` 脱敏，token 不落盘），
+/// 供清单 `url` 字段使用——`resolution == "hd"` 时必须指向高清地址而非默认地址。
 async fn download_one(
     client: &wreq::Client,
     url: &str,
@@ -433,10 +446,12 @@ async fn download_one(
     user_agent: &str,
     resolution: &str,
 ) -> PosOutcome {
-    match fetch_image(client, url, user_agent).await {
+    let mut out = match fetch_image(client, url, user_agent).await {
         Ok(bytes) => validate_and_write(&bytes, img_dir, safe_id, pos, resolution),
         Err(e) => PosOutcome::failed(e, resolution),
-    }
+    };
+    out.requested_url = Some(crate::http::redact_url(url));
+    out
 }
 
 /// 执行一个批内位次：空位次（无 URL / 已命中缓存）返回 `None`。
@@ -562,12 +577,22 @@ pub async fn download_images_with_report(
         let pos = i + 1;
         let out = match outcomes[i].take() {
             Some(o) => o,
+            // 该位次 `images[i]` 为空串：**没有发起任何请求**（不是「请求了默认 URL」）。
+            // 记 `redact_url(src)` 只是占位（空串），清单读者应以 `error` 文本识别此分支。
             None => PosOutcome::failed("缺少可用的图片 URL".to_string(), "default"),
         };
         warnings.extend(out.warnings.iter().cloned());
+        // `url` 必须是本轮**实际请求**的地址（§35.2 L3166）：高清命中记高清地址，
+        // 否则记默认地址；两者都经 `redact_url` 脱敏，token 类 query 值不落盘。
+        // 本轮未发起请求的位次（缓存命中 / 无可用 URL）没有实际请求地址，退化记默认地址，
+        // 由 `resolution == "cached"` 或 `error` 文本表明并未请求过它。
+        let url = out
+            .requested_url
+            .clone()
+            .unwrap_or_else(|| crate::http::redact_url(src));
         entries.push(ImageManifestEntry {
             index: pos,
-            url: crate::http::redact_url(src),
+            url,
             saved: out.saved,
             path: out.path,
             bytes: out.bytes,
@@ -817,8 +842,14 @@ pub async fn cmd_fetch_with_opts(env: Option<&str>, dir: &str, picks: &str, imag
         return 1;
     }
     println!("[md] {}", md_path.display());
-    // manifest 在 笔记-*.md 成功写出之后写；批量目录模式多篇共用一个输出目录，
-    // 故按 note_id 分文件（`images_manifest-<note_id>.json`），写失败只 [warn]。
+    // manifest 在 笔记-*.md 成功写出之后写；写失败只 [warn]，不改本篇成功状态与退出码。
+    //
+    // 【偏离 Spec §23.2 字面，经主线程裁决保留】
+    // Spec §23.2 只写了单一文件名 `images_manifest.json`，但批量目录模式下多篇笔记共用
+    // 一个输出目录，共用单文件会互相覆盖、无法逐篇审计，故目录模式按 note_id 分文件：
+    // `images_manifest-<note_id>.json`（note_id 经 `safe_note_id_for_file` 净化，无路径穿越）。
+    // 单篇 `fetch --note` 仍写 `images_manifest.json`（见 `cmd_fetch_note`）。
+    // 未传 `--images` 时 `image_report` 为 `None`，本循环不产出任何清单文件（§23.3 L2473）。
     for r in ok.iter() {
         if let Some(report) = &r.image_report {
             let file_name = format!("images_manifest-{}.json", safe_note_id_for_file(&r.note_id));

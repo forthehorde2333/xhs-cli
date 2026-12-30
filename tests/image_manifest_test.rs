@@ -592,6 +592,15 @@ async fn hd_failure_falls_back_to_default_url_once() {
     assert_eq!(report.resolutions, vec![(1, "default".to_string())]);
     assert_eq!(mock.count("/hd/1"), 1, "高清只请求 1 次");
     assert_eq!(mock.count("/img/1"), 1, "默认兜底只请求 1 次");
+    // 回退成功后落盘文件来自默认 URL，清单 url 必须记实际请求的那个默认地址（§35.2 L3166）。
+    assert_eq!(
+        report.manifest_entries[0].url, images[0],
+        "回退成功时 manifest url 应记默认 URL（最终实际请求的地址）"
+    );
+    assert_ne!(
+        report.manifest_entries[0].url, hd[0],
+        "回退成功时不得记从未落盘的高清地址"
+    );
     assert!(
         report.warnings.iter().any(|w| w.contains("高清")),
         "应提示回退: {:?}",
@@ -616,9 +625,15 @@ async fn hd_success_records_hd_resolution_without_default_request() {
         .unwrap();
     assert_eq!(report.resolutions, vec![(1, "hd".to_string())]);
     assert_eq!(mock.count("/img/1"), 0, "高清成功不得再请求默认 URL");
+    // §35.2 L3166「url 为原请求 URL」：高清成功时实际请求的是 hd 地址，清单必须记它，
+    // 否则拿清单复现下载会拿到另一个文件（无法审计高清来源）。
     assert_eq!(
+        report.manifest_entries[0].url, hd[0],
+        "resolution=hd 时 manifest url 必须是实际请求的高清 URL"
+    );
+    assert_ne!(
         report.manifest_entries[0].url, images[0],
-        "manifest url 记原请求 URL"
+        "resolution=hd 时 manifest url 不得记从未请求过的默认 URL"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1182,5 +1197,343 @@ fn manifest_write_failure_only_warns_and_keeps_exit_code_zero() {
     );
     assert!(out_dir.join("笔记.md").is_file(), "正文仍应落盘: {stderr}");
     assert!(stderr.contains("[warn]"), "应打 [warn]: {stderr}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+// ---------- D. 目录模式（`fetch <目录> --picks`）manifest 分文件 ----------
+//
+// 目录模式多篇笔记共用一个输出目录，清单按 note_id 分文件
+// `images_manifest-<note_id>.json`（偏离 Spec §23.2 字面，经主线程裁决保留）。
+
+/// 记录完整请求（method / path / body）的 mock：目录模式的 feed 请求是 POST，
+/// 必须靠 body 里的 `source_note_id` 区分笔记。
+struct DirMock {
+    base_url: String,
+    requests: Arc<Mutex<Vec<(String, String, String)>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DirMock {
+    fn count_path(&self, needle: &str) -> usize {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p, _)| p.contains(needle))
+            .count()
+    }
+}
+
+impl Drop for DirMock {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// 处理器签名：(method, path, body, base_url) -> (status, body)。
+type DirHandler = Arc<dyn Fn(&str, &str, &str, &str) -> (u16, Vec<u8>) + Send + Sync>;
+
+fn spawn_dir_mock(handler: DirHandler) -> DirMock {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let requests = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let r2 = requests.clone();
+    let s2 = stop.clone();
+    let b2 = base.clone();
+    let handle = std::thread::spawn(move || {
+        while !s2.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let r3 = r2.clone();
+                    let h3 = handler.clone();
+                    let b3 = b2.clone();
+                    std::thread::spawn(move || {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        let mut raw: Vec<u8> = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            match stream.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    raw.extend_from_slice(&buf[..n]);
+                                    let text = String::from_utf8_lossy(&raw).to_string();
+                                    let Some(pos) = text.find("\r\n\r\n") else {
+                                        continue;
+                                    };
+                                    let mut cl = 0usize;
+                                    for line in text[..pos].lines() {
+                                        if let Some((k, v)) = line.split_once(':') {
+                                            if k.eq_ignore_ascii_case("content-length") {
+                                                cl = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                    if raw.len() >= pos + 4 + cl {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&raw).to_string();
+                        let first = text.lines().next().unwrap_or("");
+                        let method = first.split_whitespace().next().unwrap_or("").to_string();
+                        let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                        let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                        r3.lock()
+                            .unwrap()
+                            .push((method.clone(), path.clone(), body.clone()));
+                        let (status, resp) = h3(&method, &path, &body, &b3);
+                        let status_line = match status {
+                            200 => "200 OK".to_string(),
+                            404 => "404 Not Found".to_string(),
+                            other => format!("{other} Error"),
+                        };
+                        let ctype = if path.starts_with("/img/") {
+                            "image/webp"
+                        } else {
+                            "application/json"
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            resp.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&resp);
+                        let _ = stream.flush();
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    DirMock {
+        base_url: base,
+        requests,
+        stop,
+        handle: Some(handle),
+    }
+}
+
+fn dir_search_row(id: &str, share: &str, title: &str) -> xhs_cli::api::SearchRow {
+    xhs_cli::api::SearchRow {
+        id: id.to_string(),
+        share: share.to_string(),
+        title: title.to_string(),
+        user: "作者".to_string(),
+        r#type: "normal".to_string(),
+        liked: 0,
+        collected: 0,
+        comments: 0,
+        images: 0,
+    }
+}
+
+fn run_fetch_dir(
+    home: &Path,
+    dir: &Path,
+    picks: &str,
+    mock_url: &str,
+    images: bool,
+) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xhs-cli"));
+    cmd.arg("fetch").arg(dir).arg("--picks").arg(picks);
+    if images {
+        cmd.arg("--images");
+    }
+    cmd.env("XHS_HOME", home);
+    cmd.env("USERPROFILE", home);
+    cmd.env("HOME", home);
+    cmd.env("XHS_EDITH_BASE_URL_OVERRIDE", mock_url);
+    cmd.env(
+        "XHS_DS_BASE_URL_OVERRIDE",
+        format!("{mock_url}/api/sec/v1/ds?appId=xhs-pc-web"),
+    );
+    cmd.env("XHS_FETCH_NOTE_GAP_MS", "0");
+    cmd.env("XHS_COMMENT_DELAY_MS", "0");
+    cmd.env("XHS_PAGE_DELAY_MS", "0");
+    cmd.output().expect("run xhs-cli fetch dir")
+}
+
+/// 目录模式 `--images`：每篇笔记各写一份 `images_manifest-<note_id>.json`，互不覆盖。
+#[test]
+fn dir_mode_with_images_writes_per_note_manifest_files() {
+    let home = e2e_home("dir-manifest");
+    let dir = home.join("feeds-dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rows = vec![
+        dir_search_row("noteA", "tokA", "甲篇"),
+        dir_search_row("noteB", "tokB", "乙篇"),
+    ];
+    std::fs::write(
+        dir.join("feeds.json"),
+        serde_json::to_string(&rows).unwrap(),
+    )
+    .unwrap();
+    let mock = spawn_dir_mock(Arc::new(
+        move |_m: &str, path: &str, body: &str, base: &str| {
+            if path.starts_with("/api/sec/v1/ds") {
+                (200, b"function getdss(){return '1700000000000';}".to_vec())
+            } else if path.starts_with("/api/sns/web/v2/user/me") {
+                (
+                    200,
+                    br#"{"success":true,"data":{"user_id":"mock-user-1"}}"#.to_vec(),
+                )
+            } else if path.starts_with("/api/sns/web/v1/feed") {
+                let id = serde_json::from_str::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("source_note_id")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default();
+                let imgs = if id == "noteA" {
+                    serde_json::json!([
+                        {"url_default": format!("{base}/img/a1")},
+                        {"url_default": format!("{base}/img/a2")}
+                    ])
+                } else {
+                    serde_json::json!([{"url_default": format!("{base}/img/b1")}])
+                };
+                (200, feed_json(&id, imgs.as_array().unwrap()).into_bytes())
+            } else if path.starts_with("/api/sns/web/v2/comment/page") {
+                (
+                    200,
+                    br#"{"success":true,"data":{"has_more":false,"comments":[]}}"#.to_vec(),
+                )
+            } else if path.starts_with("/img/") {
+                // Ruling-11：30720 字节 1242×1660 的 VP8 帧（沿用既有构造，不引入新图片）。
+                (200, webp_vp8_bytes(30720, None))
+            } else {
+                (200, br#"{"success":true,"data":{}}"#.to_vec())
+            }
+        },
+    ));
+    let out = run_fetch_dir(&home, &dir, "1,2", &mock.base_url, true);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout} stderr={stderr}"
+    );
+
+    // ① 文件名按 note_id 分文件。
+    let a = dir.join("images_manifest-noteA.json");
+    let b = dir.join("images_manifest-noteB.json");
+    assert!(a.is_file(), "应写 images_manifest-noteA.json: {stderr}");
+    assert!(b.is_file(), "应写 images_manifest-noteB.json: {stderr}");
+    assert!(
+        !dir.join("images_manifest.json").exists(),
+        "目录模式不得写无 note_id 后缀的单文件（多篇会互相覆盖）"
+    );
+
+    // ② 多篇笔记各自清单互不覆盖：note_id / source_total 各自独立。
+    let va: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&a).unwrap()).unwrap();
+    let vb: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&b).unwrap()).unwrap();
+    assert_eq!(va["note_id"], "noteA", "{va}");
+    assert_eq!(vb["note_id"], "noteB", "{vb}");
+    assert_eq!(va["source_total"], 2, "甲篇 2 张图: {va}");
+    assert_eq!(vb["source_total"], 1, "乙篇 1 张图: {vb}");
+    assert_eq!(va["saved_count"], 2, "{va}");
+    assert_eq!(vb["saved_count"], 1, "{vb}");
+    for (v, tag) in [(&va, "noteA"), (&vb, "noteB")] {
+        for (i, item) in v["images"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(item["index"], i + 1);
+            assert_eq!(item["saved"], true, "{tag}: {item}");
+            assert_eq!(item["bytes"], 30720, "{tag}: {item}");
+            assert_eq!(item["resolution"], "default", "{tag}: {item}");
+            let p = item["path"].as_str().expect("path 必须是字符串");
+            assert!(Path::new(p).is_absolute(), "path 必须绝对: {p}");
+            assert!(!p.contains("\\?\\"), "path 严禁 verbatim 前缀: {p}");
+            assert!(Path::new(p).is_file(), "path 应指向真实文件: {p}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// 目录模式不传 `--images`：不产生任何清单文件、不建 `图/` 目录、0 图片请求（§23.3 L2473）。
+#[test]
+fn dir_mode_without_images_writes_no_manifest_and_makes_zero_image_requests() {
+    let home = e2e_home("dir-noimg");
+    let dir = home.join("feeds-noimg");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rows = vec![dir_search_row("noteA", "tokA", "甲篇")];
+    std::fs::write(
+        dir.join("feeds.json"),
+        serde_json::to_string(&rows).unwrap(),
+    )
+    .unwrap();
+    let mock = spawn_dir_mock(Arc::new(
+        move |_m: &str, path: &str, body: &str, base: &str| {
+            if path.starts_with("/api/sec/v1/ds") {
+                (200, b"function getdss(){return '1700000000000';}".to_vec())
+            } else if path.starts_with("/api/sns/web/v2/user/me") {
+                (
+                    200,
+                    br#"{"success":true,"data":{"user_id":"mock-user-1"}}"#.to_vec(),
+                )
+            } else if path.starts_with("/api/sns/web/v1/feed") {
+                let id = serde_json::from_str::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("source_note_id")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default();
+                let imgs = serde_json::json!([{"url_default": format!("{base}/img/a1")}]);
+                (200, feed_json(&id, imgs.as_array().unwrap()).into_bytes())
+            } else if path.starts_with("/api/sns/web/v2/comment/page") {
+                (
+                    200,
+                    br#"{"success":true,"data":{"has_more":false,"comments":[]}}"#.to_vec(),
+                )
+            } else if path.starts_with("/img/") {
+                (200, webp_vp8_bytes(30720, None))
+            } else {
+                (200, br#"{"success":true,"data":{}}"#.to_vec())
+            }
+        },
+    ));
+    let out = run_fetch_dir(&home, &dir, "1", &mock.base_url, false);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout} stderr={stderr}"
+    );
+    let manifests: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("images_manifest"))
+        .collect();
+    assert!(
+        manifests.is_empty(),
+        "未传 --images 不得产生任何清单文件: {manifests:?}"
+    );
+    assert!(!dir.join("图").exists(), "未传 --images 不得创建图片目录");
+    assert_eq!(
+        mock.count_path("/img/"),
+        0,
+        "未传 --images 不得发起任何图片请求"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }
