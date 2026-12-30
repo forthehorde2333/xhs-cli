@@ -18,6 +18,7 @@ pub mod output;
 pub mod profile;
 pub mod risk_verify;
 pub mod sanitize;
+pub mod search_extra;
 pub mod semantic_args;
 pub mod session;
 pub mod sign;
