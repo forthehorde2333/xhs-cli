@@ -160,3 +160,24 @@ fn search_rejects_unknown_format_value() {
     // 不传 `--format` 时默认 text，不触发白名单报错。
     assert!(validate_semantic_args("search", &args(&["咖啡"])).is_ok());
 }
+
+#[test]
+fn search_compact_conflicts_with_any_explicit_format() {
+    // §21.5 L2377：`--compact` 与任何显式出现的 `--format`（无论值是不是 text）同传：
+    // 一律报错退出码 2。与 §20.1 测试用例 `--compact --format csv` 退 2 完全一致。
+    for v in ["text", "csv", "jsonl", "TEXT"] {
+        let e = err_of("search", &["咖啡", "--compact", "--format", v]);
+        assert!(
+            e.contains("--compact 与 --format"),
+            "argv=--compact --format {v} err={e}"
+        );
+    }
+    // 显式空值 `--format=` 同样算显式出现，报互斥文案（互斥判定在白名单之前）。
+    let e_empty = err_of("search", &["咖啡", "--compact", "--format="]);
+    assert!(e_empty.contains("--compact 与 --format"), "err={e_empty}");
+    // `--compact` 单独 / 与 `--json` 同传均合法（`--compact` 隐含 `--json`，不与 `--json` 互斥）。
+    assert!(validate_semantic_args("search", &args(&["咖啡", "--compact"])).is_ok());
+    assert!(validate_semantic_args("search", &args(&["咖啡", "--compact", "--json"])).is_ok());
+    // 单独显式 `--format text`（无 `--compact`）合法，不触发互斥。
+    assert!(validate_semantic_args("search", &args(&["咖啡", "--format", "text"])).is_ok());
+}

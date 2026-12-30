@@ -29,6 +29,15 @@ fn reject_unwired(p: &ParsedArgs, names: &[&str]) -> Result<(), String> {
 
 fn validate_search(p: &ParsedArgs) -> Result<(), String> {
     reject_unwired(p, SEARCH_UNWIRED)?;
+    // §21.5 L2377：`--compact` 与**任何显式出现的 `--format`**（无论值是不是 `text`）同传：
+    // 一律报错退出码 2。显式性用 `value("format").is_some()` 判定（不能用归一后的值），
+    // 因此 `--compact --format text` 与 `--compact --format=`（空值）同样报互斥；
+    // 本判定必须排在合法值白名单之前，使 `--compact --format=` 报互斥文案而非非法值文案。
+    if p.flag("compact") && p.value("format").is_some() {
+        return Err(
+            "--compact 与 --format 不能同时使用（--compact 已隐含 --json 输出）".to_string(),
+        );
+    }
     // §21.5 L2374：`search --format` 值不区分大小写（统一 to_ascii_lowercase），
     // 合法值为 text / csv / jsonl，其它值在本层报错（由分发层退 2）。
     let format = p.value("format").unwrap_or("text").to_ascii_lowercase();
