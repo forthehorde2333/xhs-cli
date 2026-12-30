@@ -1,5 +1,6 @@
 //! 搜索关键词不可见字符清洗与 URL 误输识别（Spec §70.2 / §70.3）。
-//! 三个函数均为纯函数：0 IO、0 网络、0 进程调用、0 随机，跨平台结果一致。
+//! 前半部分（关键词清洗 / URL 误输识别 / 筛选参数映射）均为纯函数：0 IO、0 网络、0 进程调用、0 随机，跨平台结果一致。
+//! 文件末尾的 [`search_page_gap_ms`] / [`search_keyword_gap_ms`] 是**例外**：读环境变量 + 随机抖动（节流用途）。
 //! 本模块只负责「输入规范化 + 本地合法性校验」，不发任何请求；
 //! 调用方（CLI `search` / `suggests` / `pois` / `topics` 与 MCP `search_notes`）
 //! 拿到 `Err` 时按参数错误处理（CLI 退出码 2、0 网络）。
@@ -378,4 +379,84 @@ pub fn parse_search_filters(p: &ParsedArgs) -> Result<SearchFilterOpts, String> 
     }
 
     Ok(opts)
+}
+
+// ---------- Task 5：本地二次过滤与翻页节流 ----------
+
+/// 本地二次过滤参数（**不含 `max_per_author`**——作者配额属 §68/P2，见 Ruling-6）。
+#[derive(Debug, Clone, Default)]
+pub struct LocalFilterOpts {
+    /// 只保留 `liked >= N` 的行。
+    pub min_likes: Option<i64>,
+    /// 标题或 `desc` 命中任一子串（不区分大小写）即剔除。
+    pub exclude: Vec<String>,
+}
+
+/// 判断 `data.items` 元素是否为「笔记卡片」。
+///
+/// 只剔除两类（其余一律放行，避免把平台新增的包装结构误杀成零结果）：
+/// 1. `model_type` **明确存在、非空且不等于 `"note"`**（如 `hot_query` / `ad`）→ false；
+///    `model_type` 缺失、`null` 或空串一律不剔除；
+/// 2. `id` 缺失或为空串 → false（数字 id 视为非空）。
+///
+/// `note_card` 缺失**不**额外剔除（漂移检测与上层「空 `id` 行剔除」各自兜底）。
+pub fn is_valid_note_search_item(v: &serde_json::Value) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    let model_type_ok = match obj.get("model_type") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty() || s == "note",
+        Some(_) => false,
+    };
+    if !model_type_ok {
+        return false;
+    }
+    match obj.get("id") {
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Number(_)) => true,
+        _ => false,
+    }
+}
+
+/// 作者分组键（§68/P2 备用纯函数，**本批不接线**）。
+///
+/// `user_id` 非空 → `"u:{user_id}"`；`user_id` 空但昵称非空 → `"n:{user}"`；皆空 → `"anon:{index}"`
+/// （两条不同序号的无作者行不得得到相同键）。
+pub fn author_group_key(row: &crate::api::search::SearchRow, index_in_batch: usize) -> String {
+    if let Some(uid) = crate::api::search::row_user_id(row) {
+        return format!("u:{uid}");
+    }
+    let nick = row.user.trim();
+    if !nick.is_empty() {
+        return format!("n:{nick}");
+    }
+    format!("anon:{index_in_batch}")
+}
+
+/// 读环境变量里的非负整数毫秒；解析失败（含空串 / 负数 / 非数字）一律 `0`。
+fn env_gap_ms(key: &str) -> Option<u64> {
+    std::env::var(key)
+        .ok()
+        .map(|raw| raw.trim().parse::<u64>().unwrap_or(0))
+}
+
+/// 翻页页间延迟（**只用于翻页**，不得复用于关键词之间）。
+///
+/// `XHS_SEARCH_PAGE_GAP_MS` 已设置 → 解析出的非负整数（解析失败或 `"0"` → 0，即不 sleep）；
+/// 未设置 → `rand::random_range(1200..=2500)`。
+pub(crate) fn search_page_gap_ms() -> u64 {
+    env_gap_ms("XHS_SEARCH_PAGE_GAP_MS").unwrap_or_else(|| rand::random_range(1200..=2500))
+}
+
+/// 关键词之间的延迟（**只用于关键词之间**，不得复用于翻页）。
+///
+/// `XHS_SEARCH_KEYWORD_GAP_MS` 已设置 → 解析出的非负整数（解析失败或 `"0"` → 0）；
+/// 未设置 → `rand::random_range(1500..=2500)`（docs/research「多关键词 ≥1.5s」）。
+///
+/// 消费者是 Task 6 的多关键词循环（`cmd_search_with_opts`），本批暂无调用点；
+/// 签名按规格先行落地，故显式允许 dead_code，接线后删除该属性。
+#[allow(dead_code)]
+pub(crate) fn search_keyword_gap_ms() -> u64 {
+    env_gap_ms("XHS_SEARCH_KEYWORD_GAP_MS").unwrap_or_else(|| rand::random_range(1500..=2500))
 }

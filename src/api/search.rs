@@ -1,14 +1,25 @@
 //! 搜索接口与结果行映射。
 
+use std::collections::HashSet;
+use std::time::Duration;
+
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::drift::detect_search_drift;
 use super::{image_formats_value, int_to_base36, num_of, text_of, uuid_v4};
+use crate::error::{ErrorKind, exit_code_of};
+use crate::search_extra::{LocalFilterOpts, is_valid_note_search_item, search_page_gap_ms};
 use crate::session::Session;
 use crate::state::now_ms;
 
 const SEARCH_API: &str = "/api/sns/web/v2/search/notes";
+
+/// 单次搜索最多翻多少页（Spec §5.2）。
+pub const MAX_SEARCH_PAGES: u32 = 10;
+/// 一次命令跨所有关键词累计的业务请求上限（由上层多关键词循环累计，Task 6 接线）。
+pub const MAX_TOTAL_SEARCH_REQUESTS: u32 = 30;
 
 /// 搜索结果行（键序与 xhs-bridge.py 一致）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,46 +145,263 @@ pub fn search_body(
     serde_json::to_string(&m).expect("search body serialize")
 }
 
+/// 读 `data.items` 的**过滤前**长度（Ruling-3：`search_notes_page_typed` 只返回过滤后的卡片，
+/// 上层要判「原始页是否为空」必须另有入口）。缺键 / 非数组一律 `0`。
+pub fn parse_search_raw_count(v: &serde_json::Value) -> usize {
+    v.get("data")
+        .and_then(|d| d.get("items"))
+        .and_then(|i| i.as_array())
+        .map_or(0, |a| a.len())
+}
+
+/// 解析 `data.has_more`。
+///
+/// 1. 布尔直接返回；整数 `0` → false、正整数 → true（旧实现的 `as_bool()` 会把整数 1 误判成 false）；
+///    字符串 `"true"` / `"1"` → true、`"false"` / `"0"` → false；
+/// 2. 缺失或类型不可识别（null / 负数 / 浮点 / 未知字符串 / 数组）→ 按 `raw_items_len` 保守兜底：
+///    满页（`>= 20`）才继续翻，由 [`MAX_SEARCH_PAGES`] 兜底防失控。
+pub fn parse_search_has_more(v: &serde_json::Value, raw_items_len: usize) -> bool {
+    if let Some(raw) = v.get("data").and_then(|d| d.get("has_more")) {
+        match raw {
+            Value::Bool(b) => return *b,
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    if i > 0 {
+                        return true;
+                    }
+                    if i == 0 {
+                        return false;
+                    }
+                } else if n.as_u64().is_some_and(|u| u > 0) {
+                    return true;
+                }
+            }
+            Value::String(s) => match s.trim() {
+                "true" | "1" => return true,
+                "false" | "0" => return false,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    raw_items_len >= 20
+}
+
+/// 多页搜索的汇总结果（Task 6 消费）。
+#[derive(Debug, Clone, Default)]
+pub struct SearchPagesOutcome {
+    /// 累计去重 + 本地过滤后的结果行。
+    pub rows: Vec<SearchRow>,
+    /// 是否因风控 / 登录失效 / 后续页错误而中途收尾（已抓 rows 仍有效）。
+    pub partial: bool,
+    /// 成功解析的页数。
+    pub pages_fetched: u32,
+    /// 实际发出的业务请求数（含失败的那一次）。
+    pub business_requests: u32,
+    pub warnings: Vec<String>,
+    /// 中断时的退出码（风控 5、登录失效 3、业务错误 1）；未中断为 `None`。
+    pub abort_exit_code: Option<i32>,
+    /// 最后一页 `data.items` 显式为空数组（真零结果信号）。
+    pub last_page_explicit_empty: bool,
+    /// 出现过「原始页非空但过滤后为空」（非笔记卡片）的页。
+    pub saw_non_note_or_empty_items: bool,
+}
+
+/// 读 `SearchRow` 的 `user_id`。
+///
+/// 当前 `SearchRow` 还没有 `user_id` 字段（Task 6 才加），这里统一走序列化反射，
+/// 让 [`crate::search_extra::author_group_key`] 的 `u:` 分支在 Task 6 落地后自动生效；
+/// 届时只需把本函数体换成直接读 `row.user_id`，不必动 `author_group_key` 与任何测试。
+pub(crate) fn row_user_id(row: &SearchRow) -> Option<String> {
+    serde_json::to_value(row)
+        .ok()
+        .and_then(|v| v.get("user_id").and_then(|x| x.as_str()).map(str::to_string))
+        .filter(|s| !s.is_empty())
+}
+
+/// 取 `data.items` 里通过 [`is_valid_note_search_item`] 的原始卡片（不做 `SearchRow` 映射）。
+fn filtered_items(v: &Value) -> Vec<Value> {
+    v.get("data")
+        .and_then(|d| d.get("items"))
+        .and_then(|i| i.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|it| is_valid_note_search_item(it))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 单页抓取：`search_body` → **恰好 1 次** `post_api_typed`（不重试、不换域名）→ 漂移优先。
+///
+/// 返回 `(响应体, has_more)`。`search_id` / `session_id` 由调用方原样传入，本函数**不生成**。
+async fn fetch_search_page(
+    s: &mut Session,
+    keyword: &str,
+    page: u32,
+    search_id: &str,
+    session_id: &str,
+    opts: &SearchFilterOpts,
+) -> Result<(Value, bool), crate::error::ApiError> {
+    let page = page.max(1);
+    let body = search_body(keyword, page, search_id, session_id, opts);
+    let v = crate::http::post_api_typed(s, SEARCH_API, &body).await?;
+    // 漂移优先于过滤：结构异常一律 Business（退 1），绝不按零结果处理、绝不发 suggests。
+    let drift = detect_search_drift(&v);
+    if !drift.is_empty() {
+        return Err(crate::error::ApiError {
+            kind: ErrorKind::Business,
+            code: v.get("code").and_then(Value::as_i64),
+            message: format!(
+                "search: 响应结构异常（疑似平台搜索字段变更，未按零结果处理）：{}",
+                drift.join("；")
+            ),
+            verify_type: None,
+            verify_uuid: None,
+        });
+    }
+    let raw_len = parse_search_raw_count(&v);
+    let has_more = parse_search_has_more(&v, raw_len);
+    Ok((v, has_more))
+}
+
+/// 单页搜索原语（Spec §64.2 L3689）：恰好 1 次 POST，不生成 id。
+///
+/// 第一个返回值是**已用 [`is_valid_note_search_item`] 过滤后**的有效原始卡片数组（不做 `SearchRow` 映射），
+/// 第二个返回值是 [`parse_search_has_more`] 的结果。
+pub async fn search_notes_page_typed(
+    s: &mut crate::session::Session,
+    keyword: &str,
+    page: u32,
+    search_id: &str,
+    session_id: &str,
+    opts: &SearchFilterOpts,
+) -> Result<(Vec<serde_json::Value>, bool), crate::error::ApiError> {
+    let (v, has_more) = fetch_search_page(s, keyword, page, search_id, session_id, opts).await?;
+    Ok((filtered_items(&v), has_more))
+}
+
+/// 多页搜索 + 累计去重 + 本地二次过滤。
+///
+/// - `search_id` / `session_id` 在循环**外各生成一次**，所有页共用同一组值（翻页状态一致性）；
+/// - 第 2 页起、**发请求前** sleep [`search_page_gap_ms`]；
+/// - 第 1 页失败直接 `Err`；第 2 页起失败保留已抓 rows 并返回 `Ok(outcome)`（`partial` + `abort_exit_code`）。
+pub async fn search_notes_with_opts(
+    s: &mut crate::session::Session,
+    keyword: &str,
+    count: usize,
+    opts: &SearchFilterOpts,
+    local: &LocalFilterOpts,
+) -> Result<SearchPagesOutcome, crate::error::ApiError> {
+    let mut out = SearchPagesOutcome::default();
+    if count == 0 {
+        return Ok(out);
+    }
+    let search_id =
+        int_to_base36(((now_ms() as u128) << 64) + (rand::random_range(0..0x7ffffffe_u64) as u128));
+    let session_id = uuid_v4();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut page: u32 = 1;
+    let mut has_more = true;
+    let mut prev_raw_non_empty = true;
+    while out.rows.len() < count
+        && page <= MAX_SEARCH_PAGES
+        && out.business_requests < MAX_TOTAL_SEARCH_REQUESTS
+        && has_more
+        && prev_raw_non_empty
+    {
+        if page > 1 {
+            let gap = search_page_gap_ms();
+            if gap > 0 {
+                tokio::time::sleep(Duration::from_millis(gap)).await;
+            }
+        }
+        out.business_requests += 1;
+        let (v, more) =
+            match fetch_search_page(s, keyword, page, &search_id, &session_id, opts).await {
+                Ok(x) => x,
+                Err(e) => {
+                    if out.pages_fetched == 0 {
+                        return Err(e);
+                    }
+                    out.abort_exit_code = Some(exit_code_of(&e));
+                    out.partial = true;
+                    out.warnings.push(format!(
+                        "第 {page} 页搜索中断，已保留前 {} 页结果：{}",
+                        out.pages_fetched,
+                        crate::sanitize::sanitize_single_line(&e.message)
+                    ));
+                    return Ok(out);
+                }
+            };
+        out.pages_fetched += 1;
+        has_more = more;
+        let raw_len = parse_search_raw_count(&v);
+        let raw_items = filtered_items(&v);
+        prev_raw_non_empty = raw_len > 0;
+        if raw_len == 0 {
+            out.last_page_explicit_empty = true;
+        } else if raw_items.is_empty() {
+            out.saw_non_note_or_empty_items = true;
+        }
+        let page_rows = map_search_items(&serde_json::json!({"data": {"items": raw_items.clone()}}));
+        for (idx, row) in page_rows.into_iter().enumerate() {
+            if row.id.is_empty() {
+                continue;
+            }
+            if !seen.insert(row.id.clone()) {
+                continue;
+            }
+            if let Some(min) = local.min_likes
+                && row.liked < min
+            {
+                continue;
+            }
+            if !local.exclude.is_empty() {
+                // 下标对齐由 `is_valid_note_search_item` 保证：它已剔除所有非对象元素，
+                // `map_search_items` 因此不会跳过任何一项。
+                let desc = raw_items
+                    .get(idx)
+                    .and_then(|it| it.get("note_card"))
+                    .and_then(|c| c.get("desc"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if local.exclude.iter().any(|needle| {
+                    !needle.is_empty()
+                        && (row.title.to_lowercase().contains(&needle.to_lowercase())
+                            || desc.to_lowercase().contains(&needle.to_lowercase()))
+                }) {
+                    continue;
+                }
+            }
+            out.rows.push(row);
+        }
+        if out.rows.len() >= count {
+            out.rows.truncate(count);
+            break;
+        }
+        page += 1;
+    }
+    out.rows.truncate(count);
+    Ok(out)
+}
+
 /// 搜索笔记（typed 版）：保留风控/登录失效 ApiError 类型，供 MCP 等需要熔断判定的只读调用使用。
+///
+/// 签名不变，内部委托给 [`search_notes_with_opts`] 的默认参数（§28.3 L2806）。
 pub async fn search_notes_typed(
     s: &mut Session,
     keyword: &str,
     count: usize,
 ) -> Result<Vec<SearchRow>, crate::error::ApiError> {
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let search_id =
-        int_to_base36(((now_ms() as u128) << 64) + (rand::random_range(0..0x7ffffffe_u64) as u128));
-    let mut out: Vec<SearchRow> = Vec::new();
-    let mut page: u32 = 1;
-    while out.len() < count {
-        let body = search_body(
-            keyword,
-            page,
-            &search_id,
-            &uuid_v4(),
-            &SearchFilterOpts::default(),
-        );
-        let v = crate::http::post_api_typed(s, SEARCH_API, &body).await?;
-        let data = v.get("data");
-        let items = data.and_then(|d| d.get("items")).and_then(|i| i.as_array());
-        let Some(items) = items else {
-            break;
-        };
-        if items.is_empty() {
-            break;
-        }
-        out.extend(map_search_items(&v));
-        let has_more = data
-            .and_then(|d| d.get("has_more"))
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
-        if !has_more {
-            break;
-        }
-        page += 1;
-    }
-    out.truncate(count);
-    Ok(out)
+    search_notes_with_opts(
+        s,
+        keyword,
+        count,
+        &SearchFilterOpts::default(),
+        &LocalFilterOpts::default(),
+    )
+    .await
+    .map(|o| o.rows)
 }

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use xhs_cli::api::feed::extract_image_hd_url;
+use xhs_cli::api::search::parse_search_has_more;
 use xhs_cli::api::{
     Comment, SubComment, get_comments_typed, int_to_base36, map_comments, map_note,
     map_search_items, num, num_str, parse_note_url, urlencode, uuid_v4,
@@ -1194,4 +1195,56 @@ fn map_note_empty_image_list_serialization_unchanged_with_hd_field() {
         r#"{"title":"详情标题","desc":"描述","user":"作者甲","ip":"广东","type":"normal","liked":100,"collected":20,"comments":3,"images":[]}"#,
         "加字段后空图笔记序列化必须逐字节不变"
     );
+}
+
+// ---------- Task 5：parse_search_has_more（纯函数，0 网络） ----------
+
+#[test]
+fn parse_search_has_more_reads_bool() {
+    let t = serde_json::json!({"data": {"has_more": true}});
+    let f = serde_json::json!({"data": {"has_more": false}});
+    assert!(parse_search_has_more(&t, 20));
+    assert!(parse_search_has_more(&t, 0), "显式 true 不受长度影响");
+    // 布尔值优先于长度兜底：即使 raw_items_len 满页也以显式 false 为准。
+    assert!(!parse_search_has_more(&f, 20));
+    assert!(!parse_search_has_more(&f, 0));
+}
+
+#[test]
+fn parse_search_has_more_reads_integers_and_strings() {
+    let one = serde_json::json!({"data": {"has_more": 1}});
+    let zero = serde_json::json!({"data": {"has_more": 0}});
+    assert!(parse_search_has_more(&one, 0), "整数 1 必须判 true（旧 as_bool 会漏判）");
+    assert!(!parse_search_has_more(&zero, 20), "整数 0 必须判 false");
+
+    for raw in ["true", "1"] {
+        let v = serde_json::json!({"data": {"has_more": raw}});
+        assert!(parse_search_has_more(&v, 0), "字符串 {raw:?} → true");
+    }
+    for raw in ["false", "0"] {
+        let v = serde_json::json!({"data": {"has_more": raw}});
+        assert!(!parse_search_has_more(&v, 20), "字符串 {raw:?} → false");
+    }
+}
+
+#[test]
+fn parse_search_has_more_falls_back_to_raw_items_len() {
+    // 缺字段 / 类型不可识别 → 由 raw_items_len 保守兜底（满页才继续翻）。
+    let missing = serde_json::json!({"data": {"items": []}});
+    assert!(!parse_search_has_more(&missing, 0), "缺字段且 0 条 → false");
+    assert!(!parse_search_has_more(&missing, 5), "缺字段且 5 条 → false");
+    assert!(parse_search_has_more(&missing, 20), "缺字段且满页 20 条 → true（保守，由页数上限兜底）");
+
+    for v in [
+        serde_json::json!({"data": {}}),
+        serde_json::json!({}),
+        serde_json::json!({"data": {"has_more": null}}),
+        serde_json::json!({"data": {"has_more": -1}}),
+        serde_json::json!({"data": {"has_more": 1.5}}),
+        serde_json::json!({"data": {"has_more": "yes"}}),
+        serde_json::json!({"data": {"has_more": []}}),
+    ] {
+        assert!(!parse_search_has_more(&v, 19), "{v} 且 19 条 → false");
+        assert!(parse_search_has_more(&v, 20), "{v} 且 20 条 → true");
+    }
 }
