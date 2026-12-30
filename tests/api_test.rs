@@ -1,13 +1,14 @@
-use xhs_cli::api::{
-    Comment, SubComment, get_comments_typed, int_to_base36, map_comments, map_note,
-    map_search_items, num, num_str, parse_note_url, urlencode, uuid_v4,
-};
-use xhs_cli::session::{Session, build_session};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use xhs_cli::api::feed::extract_image_hd_url;
+use xhs_cli::api::{
+    Comment, SubComment, get_comments_typed, int_to_base36, map_comments, map_note,
+    map_search_items, num, num_str, parse_note_url, urlencode, uuid_v4,
+};
+use xhs_cli::session::{Session, build_session};
 
 #[test]
 fn num_extracts_digits_like_bridge() {
@@ -200,6 +201,11 @@ fn map_note_image_url_fallbacks_and_empty() {
     });
     let note = map_note(&v).expect("note");
     assert_eq!(note.images, vec!["u1", "u2", "u3", "u5"]);
+    // 加 image_hd_urls 后 note.images 提取逻辑一字未改（§29.1 硬红线）。
+    assert!(
+        note.image_hd_urls.is_empty(),
+        "无 info_list 时不得产出高清候选"
+    );
     // 空 card / 无 items → None
     assert!(map_note(&serde_json::json!({"data": {"items": []}})).is_none());
     assert!(map_note(&serde_json::json!({"data": {"items": [{}]}})).is_none());
@@ -285,7 +291,11 @@ fn map_note_tags_combination_property() {
             2 => serde_json::json!([{"name": ""}, {}]),
             3 => {
                 let n = (next() % 3 + 1) as usize;
-                serde_json::Value::Array((0..n).map(|i| serde_json::json!({"name": format!("t{i}")})).collect())
+                serde_json::Value::Array(
+                    (0..n)
+                        .map(|i| serde_json::json!({"name": format!("t{i}")}))
+                        .collect(),
+                )
             }
             _ => {
                 let n = (next() % 3 + 1) as usize;
@@ -325,8 +335,15 @@ fn map_note_tags_combination_property() {
         };
         let from_tl = names(&tag_list);
         let from_ht = names(&hash_tag);
-        let expected = if !from_tl.is_empty() { from_tl } else { from_ht };
-        assert_eq!(note.tags, expected, "iter={iter} tag_list={tag_list} hash_tag={hash_tag}");
+        let expected = if !from_tl.is_empty() {
+            from_tl
+        } else {
+            from_ht
+        };
+        assert_eq!(
+            note.tags, expected,
+            "iter={iter} tag_list={tag_list} hash_tag={hash_tag}"
+        );
     }
 }
 
@@ -536,7 +553,10 @@ fn comment_create_time_ms_normalizes_seconds_millis_and_invalid() {
         assert_eq!(c.create_time_ms, want, "create_time={raw} 归一化");
     }
     let fallback = one_comment(serde_json::json!({"time": 1_718_000_000}));
-    assert_eq!(fallback.create_time_ms, 1_718_000_000_000, "缺 create_time 时回退 time");
+    assert_eq!(
+        fallback.create_time_ms, 1_718_000_000_000,
+        "缺 create_time 时回退 time"
+    );
     let none = one_comment(serde_json::json!({}));
     assert_eq!(none.create_time_ms, 0, "两个字段都缺时为 0");
 }
@@ -592,12 +612,27 @@ fn sub_comment_maps_id_user_id_and_reply_targets() {
     assert_eq!(subs.len(), 4);
     assert_eq!(subs[0].id, "s1");
     assert_eq!(subs[0].user_id, "ua");
-    assert_eq!(subs[0].reply_to_id, "c0", "reply_to_id 取 target_comment_id");
-    assert_eq!(subs[0].reply_to_user, "被回复者甲", "reply_to_user 取 reply_to_user_info.nickname");
-    assert_eq!(subs[1].reply_to_id, "c9", "缺 target_comment_id 时回退 reply_id");
-    assert_eq!(subs[1].reply_to_user, "被回复者乙", "回退 reply_user_info.nickname");
+    assert_eq!(
+        subs[0].reply_to_id, "c0",
+        "reply_to_id 取 target_comment_id"
+    );
+    assert_eq!(
+        subs[0].reply_to_user, "被回复者甲",
+        "reply_to_user 取 reply_to_user_info.nickname"
+    );
+    assert_eq!(
+        subs[1].reply_to_id, "c9",
+        "缺 target_comment_id 时回退 reply_id"
+    );
+    assert_eq!(
+        subs[1].reply_to_user, "被回复者乙",
+        "回退 reply_user_info.nickname"
+    );
     assert_eq!(subs[2].reply_to_id, "c8", "回退 target_comment.id");
-    assert_eq!(subs[2].reply_to_user, "被回复者丙", "回退 target_comment.user.nickname");
+    assert_eq!(
+        subs[2].reply_to_user, "被回复者丙",
+        "回退 target_comment.user.nickname"
+    );
     assert_eq!(subs[3].id, "", "无 id 时为空串");
     assert_eq!(subs[3].user_id, "");
     assert_eq!(subs[3].reply_to_id, "");
@@ -619,7 +654,11 @@ fn sub_comments_keep_time_order_and_are_not_sorted_by_likes() {
     }]}});
     let comments = map_comments(&v);
     let got: Vec<&str> = comments[0].sub.iter().map(|s| s.content.as_str()).collect();
-    assert_eq!(got, vec!["最早", "中间", "最新"], "楼中楼必须保持盖楼时间顺序");
+    assert_eq!(
+        got,
+        vec!["最早", "中间", "最新"],
+        "楼中楼必须保持盖楼时间顺序"
+    );
 }
 
 #[test]
@@ -692,7 +731,9 @@ where
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     stream.set_nonblocking(false).unwrap();
-                    stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                        .unwrap();
                     let mut raw: Vec<u8> = Vec::new();
                     let mut buf = [0u8; 4096];
                     loop {
@@ -991,4 +1032,166 @@ async fn all_root_comments_without_id_still_ok() {
         "全部缺 id 时不发任何楼中楼请求"
     );
     let _ = std::fs::remove_dir_all(&home);
+}
+
+// ===================== Task 10：高清图优选（§29.2） =====================
+
+/// info_list 里 image_scene 精确等于 "WB_PRV" 的第一项非空 url 被取；http:// 归一为 https://。
+#[test]
+fn extract_image_hd_url_prefers_wb_prv_and_upgrades_scheme() {
+    let img = serde_json::json!({
+        "url_default": "http://cdn/default.webp",
+        "trace_id": "trace-1",
+        "info_list": [
+            {"image_scene": "WB_DFT", "url": "http://cdn/dft.webp"},
+            {"image_scene": "WB_PRV", "url": "http://cdn/prv.webp!nc_n_webp_prv_1"},
+            {"image_scene": "WB_PRV", "url": "http://cdn/second.webp"}
+        ]
+    });
+    assert_eq!(
+        extract_image_hd_url(&img),
+        "https://cdn/prv.webp!nc_n_webp_prv_1",
+        "取第一个 WB_PRV，且绝不截断 ! 后缀"
+    );
+    let camel = serde_json::json!({"infoList": [{"imageScene": "WB_PRV", "url": "https://cdn/camel.webp"}]});
+    assert_eq!(extract_image_hd_url(&camel), "https://cdn/camel.webp");
+    let skip_empty = serde_json::json!({"info_list": [
+        {"image_scene": "WB_PRV", "url": ""},
+        {"image_scene": "WB_PRV", "url": "https://cdn/next.webp"}
+    ]});
+    assert_eq!(extract_image_hd_url(&skip_empty), "https://cdn/next.webp");
+}
+
+/// 无 WB_PRV 时：仅当 info_list 第一项缺 image_scene 且 url 非空才作候选。
+#[test]
+fn extract_image_hd_url_falls_back_to_first_item_only_when_scene_missing() {
+    let no_scene = serde_json::json!({"url_default": "https://cdn/d.webp", "info_list": [
+        {"url": "https://cdn/first.webp"}
+    ]});
+    assert_eq!(extract_image_hd_url(&no_scene), "https://cdn/first.webp");
+    let labeled = serde_json::json!({"url_default": "https://cdn/d.webp", "info_list": [
+        {"image_scene": "WB_DFT", "url": "https://cdn/first.webp"}
+    ]});
+    assert_eq!(extract_image_hd_url(&labeled), "");
+    let empty_url = serde_json::json!({"info_list": [{"url": ""}]});
+    assert_eq!(extract_image_hd_url(&empty_url), "");
+    let later_prv = serde_json::json!({"info_list": [
+        {"url": "https://cdn/first.webp"},
+        {"image_scene": "WB_PRV", "url": "https://cdn/prv.webp"}
+    ]});
+    assert_eq!(extract_image_hd_url(&later_prv), "https://cdn/prv.webp");
+}
+
+/// 结果与默认 URL 完全相同时返回 ""；绝不臆造 URL。
+#[test]
+fn extract_image_hd_url_returns_empty_when_same_as_default_or_absent() {
+    let same = serde_json::json!({
+        "url_default": "https://cdn/same.webp",
+        "info_list": [{"image_scene": "WB_PRV", "url": "https://cdn/same.webp"}]
+    });
+    assert_eq!(extract_image_hd_url(&same), "", "与默认 URL 相同不重复存");
+    let same_default_camel = serde_json::json!({
+        "urlDefault": "https://cdn/same.webp",
+        "info_list": [{"image_scene": "WB_PRV", "url": "https://cdn/same.webp"}]
+    });
+    assert_eq!(extract_image_hd_url(&same_default_camel), "");
+    let same_plain_url = serde_json::json!({
+        "url": "https://cdn/same.webp",
+        "info_list": [{"image_scene": "WB_PRV", "url": "https://cdn/same.webp"}]
+    });
+    assert_eq!(extract_image_hd_url(&same_plain_url), "");
+    assert_eq!(
+        extract_image_hd_url(&serde_json::json!({"url_default": "u"})),
+        ""
+    );
+    assert_eq!(
+        extract_image_hd_url(&serde_json::json!({"info_list": []})),
+        ""
+    );
+    assert_eq!(
+        extract_image_hd_url(&serde_json::json!({"info_list": "x"})),
+        ""
+    );
+    assert_eq!(extract_image_hd_url(&serde_json::json!({})), "");
+    let trace_only = serde_json::json!({"url_default": "https://cdn/d.webp", "trace_id": "t1"});
+    assert_eq!(
+        extract_image_hd_url(&trace_only),
+        "",
+        "绝不用 trace_id 拼 CDN"
+    );
+    let trailing = serde_json::json!({"info_list": [{"image_scene": "WB_PRV", "url": "https://cdn/a.webp  "}]});
+    assert_eq!(extract_image_hd_url(&trailing), "https://cdn/a.webp");
+}
+
+/// Note.image_hd_urls 与 note.images 同过滤条件、同索引对齐。
+#[test]
+fn map_note_image_hd_urls_aligns_with_images_and_filters_placeholders() {
+    let v = serde_json::json!({
+        "success": true,
+        "data": {"items": [{"note_card": {
+            "title": "t",
+            "image_list": [
+                {"url_default": "d1", "info_list": [{"image_scene": "WB_PRV", "url": "http://cdn/h1"}]},
+                {"url_default": "d2"},
+                {"url_default": "", "urlDefault": "", "url": "", "info_list": [
+                    {"image_scene": "WB_PRV", "url": "https://cdn/never"}
+                ]},
+                {"url": "d4", "info_list": [{"image_scene": "WB_DFT", "url": "https://cdn/dft"}]},
+                {"url_default": "d5", "info_list": [{"image_scene": "WB_PRV", "url": "https://cdn/h5"}]}
+            ]
+        }}]}
+    });
+    let note = map_note(&v).expect("note");
+    assert_eq!(
+        note.images,
+        vec!["d1", "d2", "d4", "d5"],
+        "images 提取逻辑不变"
+    );
+    assert_eq!(
+        note.image_hd_urls,
+        vec!["https://cdn/h1", "", "", "https://cdn/h5"],
+        "与 images 同长同索引，无高清位次用空串占位"
+    );
+    let none = serde_json::json!({
+        "success": true,
+        "data": {"items": [{"note_card": {"title": "t", "image_list": [
+            {"url_default": "d1"},
+            {"url_default": "d2", "info_list": [{"image_scene": "WB_DFT", "url": "https://cdn/x"}]}
+        ]}}]}
+    });
+    let note2 = map_note(&none).expect("note");
+    assert!(note2.image_hd_urls.is_empty(), "全部无高清候选应清空");
+    let s = serde_json::to_string(&note2).unwrap();
+    assert!(
+        !s.contains("image_hd_urls"),
+        "全空时序列化不得出现该键: {s}"
+    );
+    let s1 = serde_json::to_string(&note).unwrap();
+    assert!(s1.contains("image_hd_urls"), "有高清候选时必须序列化: {s1}");
+}
+
+/// image_list 为空时序列化逐字节不变（§29.1 第 2 条硬红线）。
+#[test]
+fn map_note_empty_image_list_serialization_unchanged_with_hd_field() {
+    let raw = r#"{
+        "success": true,
+        "data": {"items": [{"id": "note1", "note_card": {
+            "title": " 详情标题 ",
+            "desc": " 描述 ",
+            "type": "normal",
+            "user": {"nickname": "作者甲"},
+            "ip_location": "广东",
+            "interact_info": {"liked_count": "100", "collected_count": "20", "comment_count": "3"},
+            "image_list": []
+        }}]}
+    }"#;
+    let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+    let note = map_note(&v).expect("note");
+    assert!(note.images.is_empty());
+    assert!(note.image_hd_urls.is_empty());
+    assert_eq!(
+        serde_json::to_string(&note).unwrap(),
+        r#"{"title":"详情标题","desc":"描述","user":"作者甲","ip":"广东","type":"normal","liked":100,"collected":20,"comments":3,"images":[]}"#,
+        "加字段后空图笔记序列化必须逐字节不变"
+    );
 }

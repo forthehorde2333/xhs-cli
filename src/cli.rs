@@ -17,14 +17,16 @@ use crate::state::now_ms;
 
 const IMAGE_REFERER: &str = "https://www.xiaohongshu.com/";
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(25);
-const IMAGE_MIN_BYTES: usize = 60000;
+/// 图片落盘体积下限（§35.2 L3159：原 60_000 改为 1_024，删除 60KB 体积偏见）。
+pub const IMAGE_MIN_BYTES: usize = 1024;
 
 /// 与 JS `JSON.stringify(rows, null, 1)` 一致：1 空格缩进。
 fn to_pretty_one_space<T: Serialize>(v: &T) -> Result<String, String> {
     let mut buf = Vec::new();
     let formatter = serde_json::ser::PrettyFormatter::with_indent(b" ");
     let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
-    v.serialize(&mut ser).map_err(|e| format!("序列化失败: {e}"))?;
+    v.serialize(&mut ser)
+        .map_err(|e| format!("序列化失败: {e}"))?;
     String::from_utf8(buf).map_err(|e| format!("序列化输出非 UTF-8: {e}"))
 }
 
@@ -50,13 +52,17 @@ pub async fn cmd_search(env: Option<&str>, keyword: &str, count: usize) -> i32 {
         }
     };
     if rows.is_empty() {
-        println!("[零结果 {}ms] 「{keyword}」没搜到 —— 换个词再试。", now_ms() - t0);
+        println!(
+            "[零结果 {}ms] 「{keyword}」没搜到 —— 换个词再试。",
+            now_ms() - t0
+        );
         return 4;
     }
-    let dir = session
-        .home
-        .root
-        .join(format!("{}-{}", safe_name(keyword), now_stamp(Local::now())));
+    let dir = session.home.root.join(format!(
+        "{}-{}",
+        safe_name(keyword),
+        now_stamp(Local::now())
+    ));
     if let Err(e) = std::fs::create_dir_all(&dir) {
         eprintln!("创建目录失败 {}: {e}", dir.display());
         return 1;
@@ -105,19 +111,20 @@ fn build_image_client() -> Result<wreq::Client, String> {
         .map_err(|e| format!("图片 client 构造失败: {e}"))
 }
 
-async fn fetch_image(client: &wreq::Client, url: &str, user_agent: &str) -> Result<Vec<u8>, String> {
+async fn fetch_image(
+    client: &wreq::Client,
+    url: &str,
+    user_agent: &str,
+) -> Result<Vec<u8>, String> {
     let safe_url = crate::http::redact_url(url);
-    let ua = wreq::header::HeaderValue::from_str(user_agent)
-        .map_err(|e| format!("非法图片 UA: {e}"))?;
+    let ua =
+        wreq::header::HeaderValue::from_str(user_agent).map_err(|e| format!("非法图片 UA: {e}"))?;
     let mut hmap = wreq::header::HeaderMap::new();
     hmap.insert(
         wreq::header::HeaderName::from_static("referer"),
         wreq::header::HeaderValue::from_static(IMAGE_REFERER),
     );
-    hmap.insert(
-        wreq::header::HeaderName::from_static("user-agent"),
-        ua,
-    );
+    hmap.insert(wreq::header::HeaderName::from_static("user-agent"), ua);
     let resp = client
         .get(url)
         .default_headers(false)
@@ -127,7 +134,10 @@ async fn fetch_image(client: &wreq::Client, url: &str, user_agent: &str) -> Resu
         .await
         .map_err(|e| format!("下载图片失败 {safe_url}: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("HTTP {} 下载图片失败 {safe_url}", resp.status().as_u16()));
+        return Err(format!(
+            "HTTP {} 下载图片失败 {safe_url}",
+            resp.status().as_u16()
+        ));
     }
     let bytes = resp
         .bytes()
@@ -156,7 +166,432 @@ fn safe_note_id_for_file(id: &str) -> String {
     }
 }
 
+/// 魔数优先的真实格式判定（§35.2 L3157）：
+/// `"jpg"`（`FF D8 FF`）/ `"png"`（`89 50 4E 47 0D 0A 1A 0A`）/
+/// `"webp"`（长度 ≥12、`RIFF` 开头且 `[8..12] == b"WEBP"`）；GIF 及其它格式一律 `None`。
+///
+/// 注：Spec §35.2 把本函数放在 `src/creator.rs`，该文件不在本任务写作用域内，
+/// 故暂放 `src/cli.rs`（主线程已批准，记为 Spec 偏差待修）。
+pub fn image_format(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("jpg");
+    }
+    if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("png");
+    }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    None
+}
+
+/// 生成不含 `\\?\` 前缀的绝对路径（§23.2 L2464 / §13.3 禁令）：
+/// 已绝对路径只做 `.`/`..` 组件的词法规范化，相对路径用 `current_dir().join(...)`
+/// 纯字符串拼接；**绝不调用 `canonicalize`**（Windows 下会加 `\\?\` 前缀，且会解析符号链接）。
+pub fn to_clean_abs_path(p: &Path) -> std::path::PathBuf {
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(p)
+    };
+    let mut s = joined.to_string_lossy().into_owned();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        s = format!(r"\\{rest}");
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    }
+    let mut out = std::path::PathBuf::new();
+    for comp in std::path::Path::new(&s).components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// `images_manifest.json` 的单项记录（§35.2 L3164-3176，固定 10 个字段，全部序列化）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ImageManifestEntry {
+    /// 该图在原笔记 `note.images` 数组中的 1 起始序号。
+    pub index: usize,
+    /// 原请求 URL（含 token 类 query 参数时按 `redact_url` 脱敏）。
+    pub url: String,
+    pub saved: bool,
+    /// `saved=true` 时为不含 `\\?\` 前缀的绝对路径，否则 `None`。
+    pub path: Option<String>,
+    /// `saved=true` 时为文件实际字节数；`false` 时为已收到字节数（未收到则 0）。
+    pub bytes: u64,
+    /// 从文件字节 `image_size` 解析，未知或失败为 `None`（序列化为 null）。
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// `saved=true` 时为 `Some("jpg"/"png"/"webp")`，否则 `None`。
+    pub format: Option<String>,
+    /// `saved=false` 时为 `Some(非空原因)`，`saved=true` 时为 `None`。
+    pub error: Option<String>,
+    /// `"hd"` / `"default"` / `"cached"`。
+    pub resolution: String,
+}
+
+/// 图片下载报告（§35.2 L3162-3182 / Ruling-13）。
+/// `ok` / `failures` / `resolutions` **全部由 `manifest_entries` 派生**，不各自独立统计。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DownloadImagesReport {
+    /// `saved == true` 项按序 `(path, bytes)`；直接等于传给 `note_to_markdown` 的 `big`。
+    pub ok: Vec<(String, u64)>,
+    /// `saved == false` 项按序 `(index, url, error)`。
+    pub failures: Vec<(usize, String, String)>,
+    /// `saved == true` 项按序 `(index, resolution)`。
+    pub resolutions: Vec<(usize, String)>,
+    /// 按 `index = 1..=source_total` 升序，元素数恒等于 `images.len()`。
+    pub manifest_entries: Vec<ImageManifestEntry>,
+    /// 尺寸未知、高清回退等非致命提示。
+    pub warnings: Vec<String>,
+}
+
+impl DownloadImagesReport {
+    /// 由 `manifest_entries` 唯一派生 `ok` / `failures` / `resolutions`（四者同源天然自洽）。
+    fn from_entries(entries: Vec<ImageManifestEntry>, warnings: Vec<String>) -> Self {
+        let ok = entries
+            .iter()
+            .filter(|e| e.saved)
+            .map(|e| (e.path.clone().unwrap_or_default(), e.bytes))
+            .collect();
+        let failures = entries
+            .iter()
+            .filter(|e| !e.saved)
+            .map(|e| {
+                (
+                    e.index,
+                    e.url.clone(),
+                    e.error.clone().unwrap_or_else(|| "未知原因".to_string()),
+                )
+            })
+            .collect();
+        let resolutions = entries
+            .iter()
+            .filter(|e| e.saved)
+            .map(|e| (e.index, e.resolution.clone()))
+            .collect();
+        Self {
+            ok,
+            failures,
+            resolutions,
+            manifest_entries: entries,
+            warnings,
+        }
+    }
+}
+
+/// 一位次的下载结果（未落盘时带 `error`）。
+#[derive(Debug)]
+struct PosOutcome {
+    saved: bool,
+    path: Option<String>,
+    bytes: u64,
+    width: Option<u32>,
+    height: Option<u32>,
+    format: Option<String>,
+    error: Option<String>,
+    resolution: String,
+    warnings: Vec<String>,
+}
+
+impl PosOutcome {
+    fn failed(error: String, resolution: &str) -> Self {
+        Self {
+            saved: false,
+            path: None,
+            bytes: 0,
+            width: None,
+            height: None,
+            format: None,
+            error: Some(error),
+            resolution: resolution.to_string(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn cached(
+        path: String,
+        bytes: u64,
+        width: Option<u32>,
+        height: Option<u32>,
+        format: String,
+    ) -> Self {
+        Self {
+            saved: true,
+            path: Some(path),
+            bytes,
+            width,
+            height,
+            format: Some(format),
+            error: None,
+            resolution: "cached".to_string(),
+            warnings: Vec::new(),
+        }
+    }
+}
+
+/// 校验字节并落盘为 `<safe_id>-<pos:02>.<ext>`（扩展名来自魔数，绝不硬编码）。
+fn validate_and_write(
+    bytes: &[u8],
+    img_dir: &Path,
+    safe_id: &str,
+    pos: usize,
+    resolution: &str,
+) -> PosOutcome {
+    if bytes.len() < IMAGE_MIN_BYTES {
+        return PosOutcome {
+            bytes: bytes.len() as u64,
+            ..PosOutcome::failed(
+                format!("体积过小仅 {} 字节 (<{}B)", bytes.len(), IMAGE_MIN_BYTES),
+                resolution,
+            )
+        };
+    }
+    let Some(ext) = image_format(bytes) else {
+        return PosOutcome {
+            bytes: bytes.len() as u64,
+            ..PosOutcome::failed(
+                "非支持的静态图片格式（仅保存 jpg/png/webp）".to_string(),
+                resolution,
+            )
+        };
+    };
+    let dest = img_dir.join(format!("{safe_id}-{pos:02}.{ext}"));
+    if let Err(e) = std::fs::write(&dest, bytes) {
+        return PosOutcome {
+            bytes: bytes.len() as u64,
+            ..PosOutcome::failed(format!("写文件失败: {e}"), resolution)
+        };
+    }
+    let (width, height) = match crate::creator::image_size(bytes) {
+        Some((w, h, _)) => (Some(w), Some(h)),
+        None => (None, None),
+    };
+    let mut warnings = Vec::new();
+    if width.is_none() {
+        warnings.push(format!(
+            "第 {pos} 张图片尺寸未知（无法解析宽高），已照常落盘"
+        ));
+    }
+    PosOutcome {
+        saved: true,
+        path: Some(to_clean_abs_path(&dest).display().to_string()),
+        bytes: bytes.len() as u64,
+        width,
+        height,
+        format: Some(ext.to_string()),
+        error: None,
+        resolution: resolution.to_string(),
+        warnings,
+    }
+}
+
+/// Step A：缓存复用优先（0 网络请求）。
+/// 依次探测 `<safe_id>-<pos:02>.{webp,jpg,png}`，命中且 `len >= IMAGE_MIN_BYTES` 且魔数合法即复用。
+fn probe_cached(img_dir: &Path, safe_id: &str, pos: usize) -> Option<PosOutcome> {
+    for ext in ["webp", "jpg", "png"] {
+        let cand = img_dir.join(format!("{safe_id}-{pos:02}.{ext}"));
+        let Ok(bytes) = std::fs::read(&cand) else {
+            continue;
+        };
+        if bytes.len() < IMAGE_MIN_BYTES || image_format(&bytes).is_none() {
+            continue;
+        }
+        let (width, height) = match crate::creator::image_size(&bytes) {
+            Some((w, h, _)) => (Some(w), Some(h)),
+            None => (None, None),
+        };
+        let format = image_format(&bytes).unwrap_or(ext).to_string();
+        return Some(PosOutcome::cached(
+            to_clean_abs_path(&cand).display().to_string(),
+            bytes.len() as u64,
+            width,
+            height,
+            format,
+        ));
+    }
+    None
+}
+
+/// 单次下载并校验落盘（网络错误 / 非 200 / 校验失败都转成带原因的未保存结果）。
+async fn download_one(
+    client: &wreq::Client,
+    url: &str,
+    img_dir: &Path,
+    safe_id: &str,
+    pos: usize,
+    user_agent: &str,
+    resolution: &str,
+) -> PosOutcome {
+    match fetch_image(client, url, user_agent).await {
+        Ok(bytes) => validate_and_write(&bytes, img_dir, safe_id, pos, resolution),
+        Err(e) => PosOutcome::failed(e, resolution),
+    }
+}
+
+/// 执行一个批内位次：空位次（无 URL / 已命中缓存）返回 `None`。
+async fn run_slot(
+    client: &wreq::Client,
+    plan: Option<(usize, String, &'static str)>,
+    img_dir: &Path,
+    safe_id: &str,
+    user_agent: &str,
+) -> Option<(usize, &'static str, PosOutcome)> {
+    let (i, url, resolution) = plan?;
+    let out = download_one(
+        client,
+        &url,
+        img_dir,
+        safe_id,
+        i + 1,
+        user_agent,
+        resolution,
+    )
+    .await;
+    Some((i, resolution, out))
+}
+
+/// 下载一张笔记的全部图片并给出完整报告（§35.2 / Ruling-13）。///
+/// - `hd_candidates` 为 `None`、长度与 `images` 不匹配或对应项为空串时，该图直接走 `images[i]`；
+/// - 位次处理严格按：缓存复用（0 请求）→ 网络下载（`chunks(3)` 三路并发）→
+///   高清失败时**仅对该位次**串行回退 1 次默认 URL（同一张图最多 2 次图片请求）；
+/// - `manifest_entries` 固定按 `index = 1..=source_total` 升序、元素数恒等于 `images.len()`。
+pub async fn download_images_with_report(
+    client: &wreq::Client,
+    images: &[String],
+    hd_candidates: Option<&[String]>,
+    img_dir: &Path,
+    note_id: &str,
+    user_agent: &str,
+) -> Result<DownloadImagesReport, String> {
+    let safe_id = safe_note_id_for_file(note_id);
+    let hd_for = |i: usize| -> Option<&str> {
+        hd_candidates
+            .filter(|h| h.len() == images.len())
+            .and_then(|h| h.get(i))
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    let mut outcomes: Vec<Option<PosOutcome>> = (0..images.len()).map(|_| None).collect();
+    let mut warnings: Vec<String> = Vec::new();
+
+    // Step A：缓存复用优先，0 网络请求。
+    for (i, src) in images.iter().enumerate() {
+        if src.is_empty() {
+            continue;
+        }
+        if let Some(hit) = probe_cached(img_dir, &safe_id, i + 1) {
+            outcomes[i] = Some(hit);
+        }
+    }
+
+    // Step B：未命中缓存的位次按 chunks(3) 三路并发（保持 max_in_flight <= 3）。
+    // 本批每位次的 URL：有非空高清候选先下高清，否则直接下默认 URL。
+    for (batch_idx, chunk) in images.chunks(3).enumerate() {
+        let base = batch_idx * 3;
+        let plan: Vec<Option<(usize, String, &'static str)>> = chunk
+            .iter()
+            .enumerate()
+            .map(|(j, src)| {
+                let i = base + j;
+                if src.is_empty() || outcomes[i].is_some() {
+                    return None;
+                }
+                match hd_for(i) {
+                    Some(hd) => Some((i, hd.to_string(), "hd")),
+                    None => Some((i, src.clone(), "default")),
+                }
+            })
+            .collect();
+        let slot =
+            |k: usize| -> Option<(usize, String, &'static str)> { plan.get(k).cloned().flatten() };
+        let (ra, rb, rc) = tokio::join!(
+            run_slot(client, slot(0), img_dir, &safe_id, user_agent),
+            run_slot(client, slot(1), img_dir, &safe_id, user_agent),
+            run_slot(client, slot(2), img_dir, &safe_id, user_agent),
+        );
+        let mut hd_failures: Vec<(usize, String)> = Vec::new();
+        for (i, resolution, out) in [ra, rb, rc].into_iter().flatten() {
+            if resolution == "hd" && !out.saved {
+                hd_failures.push((i, out.error.unwrap_or_else(|| "未知原因".to_string())));
+            } else {
+                outcomes[i] = Some(out);
+            }
+        }
+        // 高清失败的位次：本批返回后**仅对该位次**串行发 1 次默认 URL 兜底
+        // （同一张图最多 2 次图片请求，绝不重试超过 1 次回退）。
+        for (i, hd_err) in hd_failures {
+            let pos = i + 1;
+            let mut out = download_one(
+                client,
+                images[i].as_str(),
+                img_dir,
+                &safe_id,
+                pos,
+                user_agent,
+                "default",
+            )
+            .await;
+            if out.saved {
+                warnings.push(format!(
+                    "第 {pos} 张高清图源不可用（{hd_err}），已回退默认清晰度成功下载"
+                ));
+            } else {
+                let default_err = out.error.unwrap_or_else(|| "未知原因".to_string());
+                out.error = Some(format!(
+                    "高清与默认 URL 均失败（高清: {hd_err}；默认: {default_err}）"
+                ));
+            }
+            outcomes[i] = Some(out);
+        }
+    }
+
+    // 汇总：按 pos 升序，元素数恒等于 images.len()。
+    let mut entries: Vec<ImageManifestEntry> = Vec::with_capacity(images.len());
+    for (i, src) in images.iter().enumerate() {
+        let pos = i + 1;
+        let out = match outcomes[i].take() {
+            Some(o) => o,
+            None => PosOutcome::failed("缺少可用的图片 URL".to_string(), "default"),
+        };
+        warnings.extend(out.warnings.iter().cloned());
+        entries.push(ImageManifestEntry {
+            index: pos,
+            url: crate::http::redact_url(src),
+            saved: out.saved,
+            path: out.path,
+            bytes: out.bytes,
+            width: out.width,
+            height: out.height,
+            format: out.format,
+            error: out.error,
+            resolution: out.resolution,
+        });
+    }
+    for (pos, _url, reason) in entries
+        .iter()
+        .filter(|e| !e.saved)
+        .map(|e| (e.index, e.url.clone(), e.error.clone().unwrap_or_default()))
+    {
+        warnings.push(format!("第 {pos} 张图片未保存（{reason}）"));
+    }
+    Ok(DownloadImagesReport::from_entries(entries, warnings))
+}
+
 /// 下载一张笔记的全部图片（并发上限 3，保持原图顺序）；返回写入成功的 (path, bytes)。
+///
+/// 5 参数与返回类型永久不变（保住 `tests/fetch_note_test.rs` 直接调用与 `.len()` 断言）；
+/// 内部委托 [`download_images_with_report`]（`hd_candidates = None`），缓存复用同样计入 `ok`。
 pub async fn download_images(
     client: &wreq::Client,
     images: &[String],
@@ -164,52 +599,20 @@ pub async fn download_images(
     note_id: &str,
     user_agent: &str,
 ) -> Vec<(String, u64)> {
-    let mut big: Vec<(String, u64)> = Vec::new();
-    let safe_id = safe_note_id_for_file(note_id);
-    for (batch_idx, chunk) in images.chunks(3).enumerate() {
-        let base = batch_idx * 3;
-        let (ra, rb, rc) = tokio::join!(
-            async {
-                match chunk.first() {
-                    Some(u) if !u.is_empty() => fetch_image(client, u.as_str(), user_agent).await.ok(),
-                    _ => None,
-                }
-            },
-            async {
-                match chunk.get(1) {
-                    Some(u) if !u.is_empty() => fetch_image(client, u.as_str(), user_agent).await.ok(),
-                    _ => None,
-                }
-            },
-            async {
-                match chunk.get(2) {
-                    Some(u) if !u.is_empty() => fetch_image(client, u.as_str(), user_agent).await.ok(),
-                    _ => None,
-                }
-            }
-        );
-        let results = [ra, rb, rc];
-        for (j, maybe_bytes) in results.into_iter().enumerate() {
-            let Some(bytes) = maybe_bytes else {
-                continue;
-            };
-            if bytes.len() < IMAGE_MIN_BYTES {
-                continue;
-            }
-            let i = base + j;
-            let dest = img_dir.join(format!("{safe_id}-{:02}.webp", i + 1));
-            if std::fs::write(&dest, &bytes).is_ok() {
-                big.push((dest.display().to_string(), bytes.len() as u64));
-            }
-        }
-    }
-    big
+    download_images_with_report(client, images, None, img_dir, note_id, user_agent)
+        .await
+        .map(|r| r.ok)
+        .unwrap_or_default()
 }
 
 struct FetchedNote {
+    note_id: String,
     note: Note,
     comments: Vec<Comment>,
     big: Vec<(String, u64)>,
+    /// 图片下载报告；仅在本次真的下图（`img_client` 为 `Some`）时为 `Some`。
+    /// `big` 恒等于 `report.ok`，二者同源（Ruling-13）。
+    image_report: Option<DownloadImagesReport>,
 }
 
 /// 单篇的评论获取策略：不取 / 首屏容忍失败（warn 后置空）/ 全量严格（失败即报错）。
@@ -245,33 +648,70 @@ async fn fetch_one_note(
             }
         },
     };
+    let mut image_report: Option<DownloadImagesReport> = None;
     let big = match img_client {
-        Some(client) if !note.images.is_empty() => {
-            std::fs::create_dir_all(img_dir).map_err(|e| crate::error::ApiError {
+        Some(client) => {
+            if !note.images.is_empty() {
+                std::fs::create_dir_all(img_dir).map_err(|e| crate::error::ApiError {
+                    kind: crate::error::ErrorKind::Business,
+                    code: None,
+                    message: format!("创建图片目录失败 {}: {e}", img_dir.display()),
+                    verify_type: None,
+                    verify_uuid: None,
+                })?;
+            }
+            let report = download_images_with_report(
+                client,
+                &note.images,
+                Some(&note.image_hd_urls),
+                img_dir,
+                note_id,
+                user_agent,
+            )
+            .await
+            .map_err(|e| crate::error::ApiError {
                 kind: crate::error::ErrorKind::Business,
                 code: None,
-                message: format!("创建图片目录失败 {}: {e}", img_dir.display()),
+                message: format!("图片下载失败（{note_id}）: {e}"),
                 verify_type: None,
                 verify_uuid: None,
             })?;
-            download_images(client, &note.images, img_dir, note_id, user_agent).await
+            for w in &report.warnings {
+                eprintln!("[warn] {w}");
+            }
+            let ok = report.ok.clone();
+            image_report = Some(report);
+            ok
         }
-        _ => Vec::new(),
+        None => Vec::new(),
     };
     Ok(FetchedNote {
+        note_id: note_id.to_string(),
         note,
         comments,
         big,
+        image_report,
     })
 }
 
 /// 逐条取详情 + 评论 + 下图，汇总 Markdown。
+///
+/// 旧签名与旧行为保持不变（无条件下图），供既有调用方与
+/// `tests/fetch_note_test.rs:644` / `:697` 两个风控用例继续使用。
 pub async fn cmd_fetch(env: Option<&str>, dir: &str, picks: &str) -> i32 {
+    cmd_fetch_with_opts(env, dir, picks, true).await
+}
+
+/// 目录挑选模式：仅当 `images`（`--images`）为真时才建 image client 并下图（§23.3 L2473）。
+pub async fn cmd_fetch_with_opts(env: Option<&str>, dir: &str, picks: &str, images: bool) -> i32 {
     let dir_path = Path::new(dir);
     let feeds_text = match std::fs::read_to_string(dir_path.join("feeds.json")) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("读 feeds.json 失败 {}: {e}", dir_path.join("feeds.json").display());
+            eprintln!(
+                "读 feeds.json 失败 {}: {e}",
+                dir_path.join("feeds.json").display()
+            );
             return 1;
         }
     };
@@ -288,7 +728,13 @@ pub async fn cmd_fetch(env: Option<&str>, dir: &str, picks: &str) -> i32 {
         return 2;
     }
     let img_dir = dir_path.join("图");
-    if let Err(e) = std::fs::create_dir_all(&img_dir) {
+    // 仅 --images 时才建图片目录（§23.3 L2473）。
+    let mkdir = if images {
+        std::fs::create_dir_all(&img_dir)
+    } else {
+        Ok(())
+    };
+    if let Err(e) = mkdir {
         eprintln!("创建图片目录失败 {}: {e}", img_dir.display());
         return 1;
     }
@@ -303,12 +749,16 @@ pub async fn cmd_fetch(env: Option<&str>, dir: &str, picks: &str) -> i32 {
         eprintln!("{}", format_api_error_brief(&e));
         return crate::error::exit_code_of(&e);
     }
-    let img_client = match build_image_client() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("{e}");
-            return 1;
+    let img_client = if images {
+        match build_image_client() {
+            Ok(c) => Some(c),
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
         }
+    } else {
+        None
     };
     let t0 = now_ms();
     let mut ok: Vec<FetchedNote> = Vec::new();
@@ -320,7 +770,7 @@ pub async fn cmd_fetch(env: Option<&str>, dir: &str, picks: &str) -> i32 {
         let ua = session.user_agent.clone();
         let fetched = match fetch_one_note(
             &mut session,
-            Some(&img_client),
+            img_client.as_ref(),
             &url,
             &row.id,
             &img_dir,
@@ -367,6 +817,17 @@ pub async fn cmd_fetch(env: Option<&str>, dir: &str, picks: &str) -> i32 {
         return 1;
     }
     println!("[md] {}", md_path.display());
+    // manifest 在 笔记-*.md 成功写出之后写；批量目录模式多篇共用一个输出目录，
+    // 故按 note_id 分文件（`images_manifest-<note_id>.json`），写失败只 [warn]。
+    for r in ok.iter() {
+        if let Some(report) = &r.image_report {
+            let file_name = format!("images_manifest-{}.json", safe_note_id_for_file(&r.note_id));
+            match write_images_manifest(dir_path, &file_name, &r.note_id, report) {
+                Ok(p) => println!("[images] {}", p.display()),
+                Err(e) => eprintln!("[warn] {e}（不影响本篇正文）"),
+            }
+        }
+    }
     if let Some((code, msg)) = stop_err {
         // 风控/登录失效：已成功篇目先落盘，再报错并以对应退出码终止后续篇目。
         eprintln!("{msg}");
@@ -384,7 +845,6 @@ pub async fn cmd_fetch(env: Option<&str>, dir: &str, picks: &str) -> i32 {
     }
     if bad.len() == picks.len() { 1 } else { 0 }
 }
-
 
 /// 合法的纯 note_id：长度 1..=32 且全部为 ASCII 字母数字。
 fn is_valid_bare_note_id(s: &str) -> bool {
@@ -423,7 +883,9 @@ pub fn resolve_note_target(
                 return Ok((parsed.note_id, t.to_string()));
             }
         }
-        return Err(format!("缺少 xsec_token：URL 未携带 token，本地也无缓存（{trimmed}）"));
+        return Err(format!(
+            "缺少 xsec_token：URL 未携带 token，本地也无缓存（{trimmed}）"
+        ));
     }
     if !is_valid_bare_note_id(trimmed) {
         return Err(format!(
@@ -480,7 +942,8 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
             Err(msg) => {
                 eprintln!("{msg}");
                 // 非法格式属本地参数错误（2）；合法 note_id/URL 但缺 token 属运行前置失败（1），且零网络。
-                return if msg.starts_with("非法") || msg.starts_with("笔记 URL 中的 note_id 非法") {
+                return if msg.starts_with("非法") || msg.starts_with("笔记 URL 中的 note_id 非法")
+                {
                     2
                 } else {
                     1
@@ -586,6 +1049,8 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
             note,
             comments,
             big,
+            image_report,
+            ..
         } = fetched;
         let write_result: Result<(), String> = (|| {
             let note_json = to_pretty_one_space(&serde_json::json!({
@@ -603,10 +1068,23 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
         })();
         match write_result {
             Ok(()) => {
-                if let Err(e) = crate::token_index::save_single_token(&session.home.root, note_id, token) {
+                // manifest 在 note.json 与 笔记.md 成功写出之后写；失败只 [warn]，不改本篇成功状态。
+                if let Some(report) = &image_report {
+                    match write_images_manifest(&dir, "images_manifest.json", note_id, report) {
+                        Ok(p) => println!("[images] {}", p.display()),
+                        Err(e) => eprintln!("[warn] {e}（不影响本篇正文）"),
+                    }
+                }
+                if let Err(e) =
+                    crate::token_index::save_single_token(&session.home.root, note_id, token)
+                {
                     eprintln!("[warn] 更新 xsec_token 索引失败: {e}");
                 }
-                let title = if note.title.is_empty() { "(无标题)" } else { &note.title };
+                let title = if note.title.is_empty() {
+                    "(无标题)"
+                } else {
+                    &note.title
+                };
                 println!(
                     "  [{}/{}] {} | 赞 {} | 评论 {} 条（落盘 {} 条） | 大图 {} 张",
                     ok_count + 1,
@@ -629,6 +1107,27 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
     }
     println!("[fetch --note 完成] 成功 {ok_count}/{total}，失败 {fail_count}");
     if fail_count == total { 1 } else { 0 }
+}
+
+/// 写 `images_manifest.json`（§23.2 L2452-2466）：顶层固定 4 键
+/// `note_id` / `source_total` / `saved_count` / `images`（`images` 直接序列化 `manifest_entries`）。
+/// 写失败只返回 `Err`，由调用方打 `[warn]`，绝不影响本篇正文成功状态。
+fn write_images_manifest(
+    dir: &Path,
+    file_name: &str,
+    note_id: &str,
+    report: &DownloadImagesReport,
+) -> Result<std::path::PathBuf, String> {
+    let payload = serde_json::json!({
+        "note_id": note_id,
+        "source_total": report.manifest_entries.len(),
+        "saved_count": report.ok.len(),
+        "images": &report.manifest_entries,
+    });
+    let text = to_pretty_one_space(&payload)?;
+    let path = dir.join(file_name);
+    std::fs::write(&path, text).map_err(|e| format!("写 {} 失败: {e}", path.display()))?;
+    Ok(path)
 }
 
 fn format_api_error_brief(e: &crate::error::ApiError) -> String {
@@ -661,12 +1160,19 @@ fn missing_deps(paths: &crate::config::Paths) -> Vec<String> {
     } else {
         match read_cookies(&paths.cookie) {
             Ok(cookies) => {
-                let has = |name: &str| cookies.iter().any(|c| c.name == name && !c.value.is_empty());
+                let has = |name: &str| {
+                    cookies
+                        .iter()
+                        .any(|c| c.name == name && !c.value.is_empty())
+                };
                 if !has("a1") {
                     missing.push(format!("cookies: {}（缺 a1）", paths.cookie.display()));
                 }
                 if !has("web_session") {
-                    missing.push(format!("cookies: {}（缺 web_session）", paths.cookie.display()));
+                    missing.push(format!(
+                        "cookies: {}（缺 web_session）",
+                        paths.cookie.display()
+                    ));
                 }
                 if !has("gid") {
                     missing.push(format!("cookies: {}（缺 gid）", paths.cookie.display()));
@@ -723,6 +1229,7 @@ pub fn selftest() -> i32 {
         comments: 2,
         images: Vec::new(),
         tags: Vec::new(),
+        image_hd_urls: Vec::new(),
     };
     let comments = vec![Comment {
         content: "高".to_string(),
@@ -737,12 +1244,7 @@ pub fn selftest() -> i32 {
         }],
         ..Default::default()
     }];
-    let md = note_to_markdown(
-        &note,
-        &comments,
-        1,
-        &[("x.webp".to_string(), 190000)],
-    );
+    let md = note_to_markdown(&note, &comments, 1, &[("x.webp".to_string(), 190000)]);
     assert!(md.contains("## 1. T"), "md 要有标题行");
     assert!(md.contains("↳ b：楼"), "md 要带楼中楼");
     assert!(md.contains("x.webp"), "md 要列出已下载的大图");
@@ -767,11 +1269,8 @@ mod tests {
     use std::path::PathBuf;
 
     fn tmp_home(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "xhs-cli-cli-check-{}-{}",
-            tag,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xhs-cli-cli-check-{}-{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("spider").join("apis")).unwrap();
         std::fs::create_dir_all(dir.join("bin")).unwrap();

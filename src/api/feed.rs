@@ -23,6 +23,10 @@ pub struct Note {
     pub images: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// 与 `images` 同长同索引的高清候选（`info_list` 的 `WB_PRV` 项）；
+    /// 空串代表「该位次直接用默认 URL」，全空时整体清空为 `Vec::new()`（序列化无该键）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_hd_urls: Vec<String>,
 }
 
 /// 从笔记 URL 解析出的请求参数。
@@ -98,6 +102,65 @@ pub fn parse_note_url(url: &str) -> NoteRef {
     }
 }
 
+/// 提取单张图的高清候选 URL（§29.2 L2834-2839）：
+/// 1. 读 `info_list`（或驼峰 `infoList`）数组；
+/// 2. 先找 `image_scene`/`imageScene` 精确等于 `"WB_PRV"` 的第一项非空 `url`；
+/// 3. 未找到时，仅当首项缺 scene 标签且 `url` 非空才作候选，否则回退空串；
+/// 4. `http://` 前缀换成 `https://` 并去掉末尾空白；
+/// 5. 结果与该图 `url_default`/`urlDefault`/`url` 完全相同时返回 `""`；
+/// 6. 其它情况一律 `""`——绝不截断 `!` 后缀，绝不用 `trace_id` 拼 CDN。
+pub fn extract_image_hd_url(img: &Value) -> String {
+    let Some(list) = img
+        .get("info_list")
+        .or_else(|| img.get("infoList"))
+        .and_then(Value::as_array)
+    else {
+        return String::new();
+    };
+    // 用局部 fn 而非闭包：闭包返回 Option<&str> 时借用生命周期无法从参数推导。
+    fn scene_of(item: &Value) -> Option<&str> {
+        item.get("image_scene")
+            .or_else(|| item.get("imageScene"))
+            .and_then(Value::as_str)
+    }
+    fn url_of(item: &Value) -> Option<&str> {
+        item.get("url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    }
+    // 「第一项非空 url」= scene 精确等于 WB_PRV 且 url 非空的第一项。
+    let mut candidate: Option<&str> = list
+        .iter()
+        .filter(|item| scene_of(item) == Some("WB_PRV"))
+        .find_map(url_of);
+    if candidate.is_none() {
+        candidate = list
+            .first()
+            .filter(|f| scene_of(f).is_none())
+            .and_then(url_of);
+    }
+    let Some(raw) = candidate else {
+        return String::new();
+    };
+    let trimmed = raw.trim_end();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let upgraded = match trimmed.strip_prefix("http://") {
+        Some(rest) => format!("https://{rest}"),
+        None => trimmed.to_string(),
+    };
+    let same_as_default = ["url_default", "urlDefault", "url"].iter().any(|k| {
+        img.get(*k)
+            .and_then(Value::as_str)
+            .is_some_and(|d| d == trimmed || d == upgraded)
+    });
+    if same_as_default {
+        return String::new();
+    }
+    upgraded
+}
+
 /// 把详情响应映射成 Note；无有效 card 时返回 None。
 pub fn map_note(v: &Value) -> Option<Note> {
     let items = v
@@ -134,6 +197,30 @@ pub fn map_note(v: &Value) -> Option<Note> {
                 .collect::<Vec<String>>()
         })
         .unwrap_or_default();
+    // 与 images 完全同过滤条件、同索引对齐的高清候选（上面 images 提取逻辑一字未改）。
+    let mut image_hd_urls: Vec<String> = card
+        .get("image_list")
+        .and_then(|l| l.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|item| {
+                    let obj = item.as_object()?;
+                    let has_default = ["url_default", "urlDefault", "url"].iter().any(|k| {
+                        obj.get(*k)
+                            .and_then(|u| u.as_str())
+                            .is_some_and(|s| !s.is_empty())
+                    });
+                    if !has_default {
+                        return None;
+                    }
+                    Some(extract_image_hd_url(item))
+                })
+                .collect::<Vec<String>>()
+        })
+        .unwrap_or_default();
+    if image_hd_urls.iter().all(|s| s.is_empty()) {
+        image_hd_urls = Vec::new();
+    }
     // 先取 tag_list 的非空 name 列表；为空（含数组为空或全被过滤）再回退 hash_tag；均空则 []。
     let tag_names = |key: &str| -> Vec<String> {
         card.get(key)
@@ -168,6 +255,7 @@ pub fn map_note(v: &Value) -> Option<Note> {
         comments: num_of(info.and_then(|i| i.get("comment_count"))),
         images,
         tags,
+        image_hd_urls,
     })
 }
 
@@ -176,7 +264,10 @@ fn feed_body(note_id: &str, xsec_source: &str, xsec_token: &str) -> String {
     m.insert("source_note_id", Value::String(note_id.to_string()));
     m.insert("image_formats", image_formats_value());
     let mut extra = serde_json::Map::new();
-    extra.insert("need_body_topic".to_string(), Value::String("1".to_string()));
+    extra.insert(
+        "need_body_topic".to_string(),
+        Value::String("1".to_string()),
+    );
     m.insert("extra", Value::Object(extra));
     m.insert("xsec_source", Value::String(xsec_source.to_string()));
     m.insert("xsec_token", Value::String(xsec_token.to_string()));
@@ -211,4 +302,3 @@ pub async fn get_note_typed(s: &mut Session, url: &str) -> Result<Note, crate::e
         verify_uuid: None,
     })
 }
-
