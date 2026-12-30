@@ -6,6 +6,10 @@
 
 use std::collections::HashSet;
 
+use serde_json::Value;
+
+use crate::api::search::SearchFilterOpts;
+use crate::cli_args::ParsedArgs;
 use crate::sanitize::sanitize_single_line;
 
 /// 单个关键词的最大 Unicode 字符数（§70.3，按 `char` 计而非字节）。
@@ -171,4 +175,207 @@ fn is_deleted_format_char(c: char) -> bool {
             | '\u{202a}'..='\u{202e}'
             | '\u{2066}'..='\u{2069}'
     )
+}
+
+// ---------- Task 4: 搜索筛选解析（Spec §5.2 L182-195 / §28.2 / §73.2） ----------
+
+/// `--location city/nearby` 缺经纬度时的固定报错文案（Spec §73.2 L4338，逐字保留）。
+const LOCATION_GEO_REQUIRED_ERR: &str = "错误：--location city/nearby（同城/附近筛选）需要地理位置经纬度上下文（geo），否则会返回未按距离过滤的结果。请添加 --lat <纬度> --lng <经度>（例如 --lat 31.23 --lng 121.47），或去掉 --location 参数";
+
+/// `--lat`/`--lng` 未配合 `--location city/nearby` 时的固定报错文案（Spec §73.2 L4334）。
+const GEO_WITHOUT_LOCATION_ERR: &str = "错误：--lat/--lng 经纬度定位参数需配合 --location city（同城）或 --location nearby（附近）一起使用";
+
+/// `--lat` 与 `--lng` 必须成对提供的固定报错文案（Spec §73.2 L4335）。
+const GEO_PAIR_ERR: &str = "错误：--lat 与 --lng 必须同时成对提供";
+
+/// 解析 `--sort`（Spec §5.2 L186）：英文 / 中文 / 数字简写三态，非法值 `Err`（绝不静默回落默认）。
+pub fn parse_search_sort(raw: &str) -> Result<String, String> {
+    let v = match raw {
+        "general" | "综合" | "0" => "general",
+        "latest" | "最新" | "1" => "time_descending",
+        "liked" | "popular" | "最多点赞" | "2" => "popularity_descending",
+        "comments" | "最多评论" | "3" => "comment_descending",
+        "collected" | "最多收藏" | "4" => "collect_descending",
+        other => {
+            return Err(format!(
+                "--sort 非法值 {other:?}：合法值为 general/综合/0、latest/最新/1、liked(popular)/最多点赞/2、comments/最多评论/3、collected/最多收藏/4"
+            ));
+        }
+    };
+    Ok(v.to_string())
+}
+
+/// 解析 `--type` → `note_type`（Spec §5.2 L187）。
+///
+/// **映射铁律（永不修改）**：本项目定稿口径为 **`0`=不限、`1`=视频、`2`=图文**
+/// （`--type video` 发 `note_type:1`，`--type image` 发 `note_type:2`），与本地基线
+/// `src/api/search.rs` 和主流量产客户端一致。
+///
+/// **外部常见笔误警告**：上游高星 Python 仓库 `ReaJason/xhs` 的 `xhs/core.py` 中
+/// `SearchNoteType` 枚举代码明明写着 `VIDEO = 1`、`IMAGE = 2`，但该文件第 261 行与
+/// 698 行的**英文 docstring 注释却误写成 `"1 is images, 2 is video"`**（注释与自身代码
+/// 自相矛盾）；第三方文档 `XHS_RS_TOOLS/doc/search_pagination.md` 又把该笔误抄成
+/// `1=图文, 2=视频`。而 PyPI `xiaohongshu-cli`（`jackwener`）包源码
+/// `commands/reading.py` 的真实转换表常量 `TYPE_MAP = {"all": 0, "video": 1, "image": 2}`
+/// 明确证实 **`1=视频, 2=图文`** 才是正确值。后人查到 ReaJason 注释时**不要改本映射**。
+pub fn parse_search_note_type(raw: &str) -> Result<i64, String> {
+    let v = match raw {
+        "all" | "不限" | "0" => 0,
+        "video" | "视频" | "1" => 1,
+        "image" | "图文" | "2" => 2,
+        other => {
+            return Err(format!(
+                "--type 非法值 {other:?}：合法值为 all/不限/0、video/视频/1、image/图文/2"
+            ));
+        }
+    };
+    Ok(v)
+}
+
+/// 解析 `--time`（Spec §5.2 L193）：`Ok(None)` 表示默认不限（不产生 `filters` 项）。
+pub fn parse_search_time(raw: &str) -> Result<Option<&'static str>, String> {
+    let v = match raw {
+        "all" | "不限" | "0" => None,
+        "day" | "一天内" | "1" => Some("一天内"),
+        "week" | "一周内" | "2" => Some("一周内"),
+        "halfyear" | "month" | "半年内" | "3" => Some("半年内"),
+        other => {
+            return Err(format!(
+                "--time 非法值 {other:?}：合法值为 all/不限/0、day/一天内/1、week/一周内/2、halfyear(month)/半年内/3"
+            ));
+        }
+    };
+    Ok(v)
+}
+
+/// 解析 `--scope`（Spec §5.2 L194）：`Ok(None)` 表示默认不限。
+pub fn parse_search_scope(raw: &str) -> Result<Option<&'static str>, String> {
+    let v = match raw {
+        "all" | "不限" | "0" => None,
+        "unseen" | "未看过" | "1" => Some("未看过"),
+        "seen" | "已看过" | "2" => Some("已看过"),
+        "followed" | "已关注" | "3" => Some("已关注"),
+        other => {
+            return Err(format!(
+                "--scope 非法值 {other:?}：合法值为 all/不限/0、unseen/未看过/1、seen/已看过/2、followed/已关注/3"
+            ));
+        }
+    };
+    Ok(v)
+}
+
+/// 解析 `--location`（Spec §5.2 L195）：`Ok(None)` 表示默认不限。
+pub fn parse_search_location(raw: &str) -> Result<Option<&'static str>, String> {
+    let v = match raw {
+        "all" | "不限" | "0" => None,
+        "city" | "同城" | "1" => Some("同城"),
+        "nearby" | "附近" | "2" => Some("附近"),
+        other => {
+            return Err(format!(
+                "--location 非法值 {other:?}：合法值为 all/不限/0、city/同城/1、nearby/附近/2"
+            ));
+        }
+    };
+    Ok(v)
+}
+
+/// 判断 `--location` 原始值是否属于「必须带经纬度」的 city/nearby 家族（含中文与数字简写）。
+fn location_requires_geo(raw: Option<&str>) -> bool {
+    matches!(raw, Some("city" | "同城" | "1" | "nearby" | "附近" | "2"))
+}
+
+/// 把 `(type, tag)` 组装成 `filters` 项 `{"type":"...","tags":["..."]}`。
+fn filter_item(kind: &str, tag: &str) -> Value {
+    serde_json::json!({"type": kind, "tags": [tag]})
+}
+
+/// 解析 `--lat` / `--lng` 为规范化紧凑 geo JSON 字符串（Spec §73.2 L4332-4336）。
+///
+/// 规则：
+/// - 两者均未传 → `Ok(None)`；
+/// - 只传一个 → `Err(GEO_PAIR_ERR)`；
+/// - 两者都传但 `--location` 不是 city/nearby → `Err(GEO_WITHOUT_LOCATION_ERR)`；
+/// - 两者都传 → `parse::<f64>()` + `is_finite()` + 纬度 `(-90..=90)` + 经度 `(-180..=180)`，
+///   通过则返回 `serde_json::json!({"latitude": lat, "longitude": lng}).to_string()`。
+///
+/// 任一 `Err` 由调用方在 `build_session` 前打印并退 **2**（0 网络）。
+pub fn parse_search_geo(p: &ParsedArgs) -> Result<Option<String>, String> {
+    let (lat_raw, lng_raw) = match (p.value("lat"), p.value("lng")) {
+        (None, None) => return Ok(None),
+        (Some(_), None) | (None, Some(_)) => return Err(GEO_PAIR_ERR.to_string()),
+        (Some(a), Some(b)) => (a, b),
+    };
+    if !location_requires_geo(p.value("location")) {
+        return Err(GEO_WITHOUT_LOCATION_ERR.to_string());
+    }
+    let lat: f64 = lat_raw
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("--lat 非法值 {lat_raw:?}：必须是数字纬度"))?;
+    let lng: f64 = lng_raw
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("--lng 非法值 {lng_raw:?}：必须是数字经度"))?;
+    if !lat.is_finite() || !lng.is_finite() {
+        return Err(format!(
+            "--lat/--lng 必须是有限数值（收到 lat={lat_raw:?} lng={lng_raw:?}）"
+        ));
+    }
+    if !(-90.0..=90.0).contains(&lat) {
+        return Err(format!("--lat 纬度 {lat} 超出范围 [-90, 90]"));
+    }
+    if !(-180.0..=180.0).contains(&lng) {
+        return Err(format!("--lng 经度 {lng} 超出范围 [-180, 180]"));
+    }
+    Ok(Some(
+        serde_json::json!({"latitude": lat, "longitude": lng}).to_string(),
+    ))
+}
+
+/// 把 `ParsedArgs` 映射成 `SearchFilterOpts`（Spec §5.2 L182-195 / §28.2 L2773）。
+///
+/// 纯函数、0 网络、0 IO：CLI 在 `build_session` 前调用，`Err` → 退出码 **2**；
+/// MCP `validate_tool_args` 复用同一个函数保证 CLI 与 MCP 筛选值映射 100% 一致。
+///
+/// `filters` 顺序固定为 **time → scope → location**，且只含非默认项。
+pub fn parse_search_filters(p: &ParsedArgs) -> Result<SearchFilterOpts, String> {
+    let mut opts = SearchFilterOpts::default();
+
+    if let Some(raw) = p.value("sort") {
+        opts.sort = parse_search_sort(raw)?;
+    }
+    if let Some(raw) = p.value("type") {
+        opts.note_type = parse_search_note_type(raw)?;
+    }
+
+    let time = match p.value("time") {
+        Some(raw) => parse_search_time(raw)?,
+        None => None,
+    };
+    let scope = match p.value("scope") {
+        Some(raw) => parse_search_scope(raw)?,
+        None => None,
+    };
+    let location = match p.value("location") {
+        Some(raw) => parse_search_location(raw)?,
+        None => None,
+    };
+
+    if let Some(tag) = time {
+        opts.filters.push(filter_item("filter_note_time", tag));
+    }
+    if let Some(tag) = scope {
+        opts.filters.push(filter_item("filter_note_range", tag));
+    }
+    if let Some(tag) = location {
+        opts.filters.push(filter_item("filter_pos_distance", tag));
+    }
+
+    // §73.2 强制距离筛选经纬度预检：city/nearby 缺 geo 一律拒绝发起网络请求。
+    opts.geo = parse_search_geo(p)?;
+    if location_requires_geo(p.value("location")) && opts.geo.is_none() {
+        return Err(LOCATION_GEO_REQUIRED_ERR.to_string());
+    }
+
+    Ok(opts)
 }
