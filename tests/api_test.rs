@@ -1,7 +1,13 @@
 use xhs_cli::api::{
-    int_to_base36, map_comments, map_note, map_search_items, num, num_str, parse_note_url,
-    urlencode, uuid_v4,
+    Comment, SubComment, get_comments_typed, int_to_base36, map_comments, map_note,
+    map_search_items, num, num_str, parse_note_url, urlencode, uuid_v4,
 };
+use xhs_cli::session::{Session, build_session};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[test]
 fn num_extracts_digits_like_bridge() {
@@ -386,7 +392,7 @@ fn map_comments_sorted_desc_stable_with_subs() {
     assert_eq!(comments[2].sub[1].user, "用户A2");
     assert_eq!(
         serde_json::to_string(&comments[0]).unwrap(),
-        r#"{"content":"高赞评论","likes":12000,"ip":"上海","user":"用户B","sub":[]}"#
+        r#"{"content":"高赞评论","likes":12000,"ip":"上海","user":"用户B","sub":[],"id":"c2"}"#
     );
     assert_eq!(
         serde_json::to_string(&comments[2].sub[0]).unwrap(),
@@ -469,4 +475,520 @@ fn num_str_matches_num_semantics_for_string_inputs() {
     assert_eq!(num_str("abc"), 0);
     assert_eq!(num_str(""), 0);
     assert_eq!(num_str("99999999999999999999"), i64::MAX);
+}
+
+#[test]
+fn comment_maps_id_user_id_create_time_and_is_top() {
+    let v = serde_json::json!({
+        "data": {"comments": [{
+            "id": "c1",
+            "content": "正文",
+            "like_count": 3,
+            "ip_location": "北京",
+            "user_info": {"nickname": "用户A", "user_id": "u1"},
+            "create_time": 1_718_000_000,
+            "top": true,
+            "sub_comments": []
+        }]}
+    });
+    let comments = map_comments(&v);
+    assert_eq!(comments.len(), 1);
+    let c = &comments[0];
+    assert_eq!(c.id, "c1", "id 取一级评论 id");
+    assert_eq!(c.user_id, "u1", "user_id 取 user_info.user_id");
+    assert_eq!(c.create_time_ms, 1_718_000_000_000, "秒应归一为毫秒");
+    assert!(c.is_top, "top=true 应判为置顶");
+    assert_eq!(
+        serde_json::to_string(c).unwrap(),
+        r#"{"content":"正文","likes":3,"ip":"北京","user":"用户A","sub":[],"id":"c1","user_id":"u1","create_time_ms":1718000000000,"is_top":true}"#,
+        "新字段追加在尾部且键序固定"
+    );
+}
+
+fn one_comment(extra: serde_json::Value) -> Comment {
+    let mut row = serde_json::json!({"id": "c1", "content": "正文", "like_count": 1});
+    if let Some(obj) = row.as_object_mut() {
+        if let Some(extra_obj) = extra.as_object() {
+            for (k, v) in extra_obj {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let v = serde_json::json!({"data": {"comments": [row]}});
+    map_comments(&v).remove(0)
+}
+
+#[test]
+fn comment_create_time_ms_normalizes_seconds_millis_and_invalid() {
+    let cases: [(serde_json::Value, i64); 9] = [
+        (serde_json::json!(1_718_000_000_i64), 1_718_000_000_000),
+        (serde_json::json!(1_718_000_000_123_i64), 1_718_000_000_123),
+        (serde_json::json!(100_000_000_000_i64), 100_000_000_000),
+        (serde_json::json!(99_999_999_999_i64), 99_999_999_999_000),
+        (serde_json::json!(1_000_000_000_i64), 1_000_000_000_000),
+        (serde_json::json!(999_999_999_i64), 0),
+        (serde_json::json!(0), 0),
+        (serde_json::json!(-5), 0),
+        (serde_json::json!("1718000000"), 1_718_000_000_000),
+    ];
+    for (raw, want) in cases {
+        let c = one_comment(serde_json::json!({"create_time": raw.clone()}));
+        assert_eq!(c.create_time_ms, want, "create_time={raw} 归一化");
+    }
+    let fallback = one_comment(serde_json::json!({"time": 1_718_000_000}));
+    assert_eq!(fallback.create_time_ms, 1_718_000_000_000, "缺 create_time 时回退 time");
+    let none = one_comment(serde_json::json!({}));
+    assert_eq!(none.create_time_ms, 0, "两个字段都缺时为 0");
+}
+
+#[test]
+fn comment_is_top_only_accepts_high_confidence_signals() {
+    let truthy = [
+        serde_json::json!({"top": true}),
+        serde_json::json!({"is_top": true}),
+        serde_json::json!({"pinned": true}),
+        serde_json::json!({"tags": [{"text": "置顶"}]}),
+        serde_json::json!({"show_tags": [{"text": " 置顶 "}]}),
+    ];
+    for extra in truthy {
+        assert!(one_comment(extra.clone()).is_top, "{extra} 应判为置顶");
+    }
+    let falsy = [
+        serde_json::json!({"status": 1}),
+        serde_json::json!({"top": "true"}),
+        serde_json::json!({"top": 1}),
+        serde_json::json!({"top": false}),
+        serde_json::json!({"tags": [{"text": "作者置顶"}]}),
+        serde_json::json!({"tags": [{"name": "置顶"}]}),
+        serde_json::json!({}),
+    ];
+    for extra in falsy {
+        assert!(!one_comment(extra.clone()).is_top, "{extra} 不应判为置顶");
+    }
+}
+
+#[test]
+fn sub_comment_maps_id_user_id_and_reply_targets() {
+    let v = serde_json::json!({"data": {"comments": [{
+        "id": "c1",
+        "content": "根",
+        "like_count": 1,
+        "user_info": {"nickname": "根用户"},
+        "sub_comments": [
+            {"id": "s1", "content": "甲", "like_count": 1,
+             "user_info": {"nickname": "A", "user_id": "ua"},
+             "target_comment_id": "c0", "reply_to_user_info": {"nickname": "被回复者甲"}},
+            {"id": "s2", "content": "乙", "like_count": 1,
+             "user_info": {"nickname": "B", "user_id": "ub"},
+             "reply_id": "c9", "reply_user_info": {"nickname": "被回复者乙"}},
+            {"id": "s3", "content": "丙", "like_count": 1,
+             "user_info": {"nickname": "C", "user_id": "uc"},
+             "target_comment": {"id": "c8", "user": {"nickname": "被回复者丙"}}},
+            {"content": "丁", "like_count": 1, "user_info": {"nickname": "D"}}
+        ]
+    }]}});
+    let comments = map_comments(&v);
+    let subs = &comments[0].sub;
+    assert_eq!(subs.len(), 4);
+    assert_eq!(subs[0].id, "s1");
+    assert_eq!(subs[0].user_id, "ua");
+    assert_eq!(subs[0].reply_to_id, "c0", "reply_to_id 取 target_comment_id");
+    assert_eq!(subs[0].reply_to_user, "被回复者甲", "reply_to_user 取 reply_to_user_info.nickname");
+    assert_eq!(subs[1].reply_to_id, "c9", "缺 target_comment_id 时回退 reply_id");
+    assert_eq!(subs[1].reply_to_user, "被回复者乙", "回退 reply_user_info.nickname");
+    assert_eq!(subs[2].reply_to_id, "c8", "回退 target_comment.id");
+    assert_eq!(subs[2].reply_to_user, "被回复者丙", "回退 target_comment.user.nickname");
+    assert_eq!(subs[3].id, "", "无 id 时为空串");
+    assert_eq!(subs[3].user_id, "");
+    assert_eq!(subs[3].reply_to_id, "");
+    assert_eq!(subs[3].reply_to_user, "");
+}
+
+#[test]
+fn sub_comments_keep_time_order_and_are_not_sorted_by_likes() {
+    let v = serde_json::json!({"data": {"comments": [{
+        "id": "c1",
+        "content": "根",
+        "like_count": 1,
+        "user_info": {"nickname": "根用户"},
+        "sub_comments": [
+            {"id": "s1", "content": "最早", "like_count": 5, "create_time": 100, "user_info": {"nickname": "A"}},
+            {"id": "s2", "content": "中间", "like_count": 50, "create_time": 200, "user_info": {"nickname": "B"}},
+            {"id": "s3", "content": "最新", "like_count": 1, "create_time": 300, "user_info": {"nickname": "C"}}
+        ]
+    }]}});
+    let comments = map_comments(&v);
+    let got: Vec<&str> = comments[0].sub.iter().map(|s| s.content.as_str()).collect();
+    assert_eq!(got, vec!["最早", "中间", "最新"], "楼中楼必须保持盖楼时间顺序");
+}
+
+#[test]
+fn comment_serialization_omits_default_new_fields() {
+    let c = Comment {
+        content: "c".to_string(),
+        likes: 1,
+        ip: "ip".to_string(),
+        user: "u".to_string(),
+        sub: vec![SubComment {
+            content: "s".to_string(),
+            likes: 2,
+            user: "v".to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        serde_json::to_string(&c).unwrap(),
+        r#"{"content":"c","likes":1,"ip":"ip","user":"u","sub":[{"content":"s","likes":2,"user":"v"}]}"#,
+        "默认值必须被 skip_serializing_if 省略，输出与旧版逐字节相同"
+    );
+}
+
+// ---------- 离线 mock：分页上限与根评论缺 id 容错 ----------
+
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct EnvGuard;
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        unsafe {
+            std::env::remove_var("XHS_EDITH_BASE_URL_OVERRIDE");
+            std::env::remove_var("XHS_DS_BASE_URL_OVERRIDE");
+        }
+    }
+}
+
+struct RoutedMock {
+    base_url: String,
+    paths: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for RoutedMock {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// 按请求路径（去掉 query）与该路径的第几次请求返回响应体。
+fn spawn_routed_mock<F>(responder: F) -> RoutedMock
+where
+    F: Fn(&str, usize) -> String + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let p2 = paths.clone();
+    let s2 = stop.clone();
+    let handle = std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        while !s2.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                    let mut raw: Vec<u8> = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                raw.extend_from_slice(&buf[..n]);
+                                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    let target = text
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    let path = target.split('?').next().unwrap_or("").to_string();
+                    let seq = {
+                        let mut guard = p2.lock().unwrap();
+                        let n = guard.iter().filter(|p| **p == path).count();
+                        guard.push(path.clone());
+                        n
+                    };
+                    let body = responder(&path, seq);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if started.elapsed() > std::time::Duration::from_secs(120) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    RoutedMock {
+        base_url: format!("http://{addr}"),
+        paths,
+        stop,
+        handle: Some(handle),
+    }
+}
+
+fn ds_script(_path: &str, _seq: usize) -> String {
+    "function getdss() { return '1735689600000' }".to_string()
+}
+
+fn mock_session(tag: &str) -> (Session, PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "xhs-comment-test-{}-{tag}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::write(
+        dir.join("bin").join("cookies.json"),
+        r#"{"cookies":[{"name":"a1","value":"test-a1"},{"name":"gid","value":"test-gid"}]}"#,
+    )
+    .unwrap();
+    let s = build_session(Some(dir.to_str().unwrap())).expect("build_session");
+    (s, dir)
+}
+
+const NOTE_URL: &str = "https://www.xiaohongshu.com/explore/abc123?xsec_token=tk";
+
+fn count_paths(mock: &RoutedMock, prefix: &str) -> usize {
+    mock.paths
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.starts_with(prefix))
+        .count()
+}
+
+#[tokio::test]
+async fn comment_page_limit_stops_at_30_pages() {
+    let _lock = ENV_LOCK.lock().await;
+    let mock = spawn_routed_mock(|path, seq| {
+        if path.contains("/api/sec/v1/ds") {
+            return ds_script(path, seq);
+        }
+        if path.starts_with("/api/sns/web/v2/comment/page") {
+            return serde_json::json!({"success": true, "data": {
+                "has_more": true,
+                "cursor": format!("cursor-{seq}"),
+                "comments": [{
+                    "id": format!("c{seq}"),
+                    "content": "x",
+                    "like_count": 1,
+                    "user_info": {"nickname": "u"},
+                    "sub_comment_has_more": false
+                }]
+            }})
+            .to_string();
+        }
+        serde_json::json!({"success": true, "data": {}}).to_string()
+    });
+    unsafe {
+        std::env::set_var("XHS_EDITH_BASE_URL_OVERRIDE", &mock.base_url);
+        std::env::set_var(
+            "XHS_DS_BASE_URL_OVERRIDE",
+            format!("{}/api/sec/v1/ds?appId=xhs-pc-web", mock.base_url),
+        );
+    }
+    let _guard = EnvGuard;
+    let (mut s, home) = mock_session("page-limit");
+    let comments = get_comments_typed(&mut s, NOTE_URL).await.expect("应 Ok");
+    assert_eq!(
+        count_paths(&mock, "/api/sns/web/v2/comment/page"),
+        30,
+        "一级评论分页上限应为 30 页"
+    );
+    assert_eq!(comments.len(), 30, "每页一条，共 30 条");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn sub_comment_page_limit_stops_at_10_pages() {
+    let _lock = ENV_LOCK.lock().await;
+    let mock = spawn_routed_mock(|path, seq| {
+        if path.contains("/api/sec/v1/ds") {
+            return ds_script(path, seq);
+        }
+        if path.starts_with("/api/sns/web/v2/comment/page") {
+            return serde_json::json!({"success": true, "data": {
+                "has_more": false,
+                "comments": [{
+                    "id": "c1",
+                    "content": "根",
+                    "like_count": 1,
+                    "user_info": {"nickname": "u"},
+                    "sub_comment_has_more": true,
+                    "sub_comment_cursor": "sub-0",
+                    "sub_comments": []
+                }]
+            }})
+            .to_string();
+        }
+        if path.starts_with("/api/sns/web/v2/comment/sub/page") {
+            return serde_json::json!({"success": true, "data": {
+                "has_more": true,
+                "cursor": format!("sub-{}", seq + 1),
+                "comments": [{
+                    "id": format!("s{seq}"),
+                    "content": format!("楼{seq}"),
+                    "like_count": 1,
+                    "user_info": {"nickname": "v"}
+                }]
+            }})
+            .to_string();
+        }
+        serde_json::json!({"success": true, "data": {}}).to_string()
+    });
+    unsafe {
+        std::env::set_var("XHS_EDITH_BASE_URL_OVERRIDE", &mock.base_url);
+        std::env::set_var(
+            "XHS_DS_BASE_URL_OVERRIDE",
+            format!("{}/api/sec/v1/ds?appId=xhs-pc-web", mock.base_url),
+        );
+    }
+    let _guard = EnvGuard;
+    let (mut s, home) = mock_session("sub-limit");
+    let comments = get_comments_typed(&mut s, NOTE_URL).await.expect("应 Ok");
+    assert_eq!(
+        count_paths(&mock, "/api/sns/web/v2/comment/sub/page"),
+        10,
+        "楼中楼分页上限应为 10 页"
+    );
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].sub.len(), 10, "每页一条子评论，共 10 条");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn root_comment_without_id_skips_sub_expansion_without_error() {
+    let _lock = ENV_LOCK.lock().await;
+    let mock = spawn_routed_mock(|path, seq| {
+        if path.contains("/api/sec/v1/ds") {
+            return ds_script(path, seq);
+        }
+        if path.starts_with("/api/sns/web/v2/comment/page") {
+            return serde_json::json!({"success": true, "data": {
+                "has_more": false,
+                "comments": [
+                    {"id": "c1", "content": "有 id 甲", "like_count": 3,
+                     "user_info": {"nickname": "甲"},
+                     "sub_comment_has_more": true, "sub_comment_cursor": "sub-a", "sub_comments": []},
+                    {"content": "缺 id", "like_count": 2,
+                     "user_info": {"nickname": "乙"},
+                     "sub_comment_has_more": true, "sub_comment_cursor": "sub-b", "sub_comments": []},
+                    {"id": "c3", "content": "有 id 丙", "like_count": 1,
+                     "user_info": {"nickname": "丙"},
+                     "sub_comment_has_more": true, "sub_comment_cursor": "sub-c", "sub_comments": []}
+                ]
+            }})
+            .to_string();
+        }
+        if path.starts_with("/api/sns/web/v2/comment/sub/page") {
+            return serde_json::json!({"success": true, "data": {
+                "has_more": false,
+                "comments": [{
+                    "id": "s1",
+                    "content": "楼中楼",
+                    "like_count": 1,
+                    "user_info": {"nickname": "v"}
+                }]
+            }})
+            .to_string();
+        }
+        serde_json::json!({"success": true, "data": {}}).to_string()
+    });
+    unsafe {
+        std::env::set_var("XHS_EDITH_BASE_URL_OVERRIDE", &mock.base_url);
+        std::env::set_var(
+            "XHS_DS_BASE_URL_OVERRIDE",
+            format!("{}/api/sec/v1/ds?appId=xhs-pc-web", mock.base_url),
+        );
+    }
+    let _guard = EnvGuard;
+    let (mut s, home) = mock_session("missing-id");
+    let comments = get_comments_typed(&mut s, NOTE_URL)
+        .await
+        .expect("根评论缺 id 不得报错");
+    assert_eq!(comments.len(), 3, "三条一级评论都要返回");
+    assert_eq!(
+        count_paths(&mock, "/api/sns/web/v2/comment/sub/page"),
+        2,
+        "缺 id 的那条跳过楼中楼，其余两条各展开一次"
+    );
+    let missing = comments
+        .iter()
+        .find(|c| c.content == "缺 id")
+        .expect("缺 id 的评论仍在列表里");
+    assert_eq!(missing.id, "", "缺 id 时 id 为空串");
+    assert!(missing.sub.is_empty(), "缺 id 的评论不产生楼中楼");
+    for c in comments.iter().filter(|c| c.content != "缺 id") {
+        assert_eq!(c.sub.len(), 1, "{} 的楼中楼照常展开", c.content);
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn all_root_comments_without_id_still_ok() {
+    let _lock = ENV_LOCK.lock().await;
+    let mock = spawn_routed_mock(|path, seq| {
+        if path.contains("/api/sec/v1/ds") {
+            return ds_script(path, seq);
+        }
+        if path.starts_with("/api/sns/web/v2/comment/page") {
+            return serde_json::json!({"success": true, "data": {
+                "has_more": false,
+                "comments": [
+                    {"content": "缺 id 甲", "like_count": 2, "user_info": {"nickname": "甲"},
+                     "sub_comment_has_more": true, "sub_comment_cursor": "sub-a"},
+                    {"content": "缺 id 乙", "like_count": 1, "user_info": {"nickname": "乙"},
+                     "sub_comment_has_more": true, "sub_comment_cursor": "sub-b"}
+                ]
+            }})
+            .to_string();
+        }
+        serde_json::json!({"success": true, "data": {}}).to_string()
+    });
+    unsafe {
+        std::env::set_var("XHS_EDITH_BASE_URL_OVERRIDE", &mock.base_url);
+        std::env::set_var(
+            "XHS_DS_BASE_URL_OVERRIDE",
+            format!("{}/api/sec/v1/ds?appId=xhs-pc-web", mock.base_url),
+        );
+    }
+    let _guard = EnvGuard;
+    let (mut s, home) = mock_session("all-missing-id");
+    let comments = get_comments_typed(&mut s, NOTE_URL)
+        .await
+        .expect("全列表缺 id 仍应 Ok");
+    assert_eq!(comments.len(), 2);
+    assert!(comments.iter().all(|c| c.id.is_empty()));
+    assert_eq!(
+        count_paths(&mock, "/api/sns/web/v2/comment/sub/page"),
+        0,
+        "全部缺 id 时不发任何楼中楼请求"
+    );
+    let _ = std::fs::remove_dir_all(&home);
 }

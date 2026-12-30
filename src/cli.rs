@@ -733,7 +733,9 @@ pub fn selftest() -> i32 {
             content: "楼".to_string(),
             likes: 2,
             user: "b".to_string(),
+            ..Default::default()
         }],
+        ..Default::default()
     }];
     let md = note_to_markdown(
         &note,

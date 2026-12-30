@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{num_of, text_of, urlencode};
+use super::is_zero_i64;
 use crate::error::ApiError;
 use crate::session::Session;
 
@@ -11,25 +12,85 @@ const COMMENT_PAGE_API: &str = "/api/sns/web/v2/comment/page";
 const COMMENT_SUB_API: &str = "/api/sns/web/v2/comment/sub/page";
 const IMAGE_FORMATS_JOINED: &str = "jpg,webp,avif";
 /// 分页上限：防止服务端 cursor 不前进或无限 has_more 时死循环。
-const MAX_COMMENT_PAGES: usize = 200;
-const MAX_SUB_COMMENT_PAGES: usize = 200;
+const MAX_COMMENT_PAGES: usize = 30;
+const MAX_SUB_COMMENT_PAGES: usize = 10;
 
 /// 楼中楼评论。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubComment {
     pub content: String,
     pub likes: i64,
     pub user: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reply_to_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reply_to_user: String,
 }
 
 /// 一级评论。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Comment {
     pub content: String,
     pub likes: i64,
     pub ip: String,
     pub user: String,
     pub sub: Vec<SubComment>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_id: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub create_time_ms: i64,
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    pub is_top: bool,
+}
+
+/// 供 `skip_serializing_if` 共用：值为 `false` 时跳过序列化。
+fn is_false_bool(v: &bool) -> bool {
+    !*v
+}
+
+/// 时间戳归一化为毫秒：`1e9 <= raw < 1e11` 视为秒级，乘 1000；
+/// `raw >= 1e11` 视为已是毫秒，原样保留；非正数或 `< 1e9` 视为无效 → 0。
+fn normalize_create_time_ms(raw: i64) -> i64 {
+    if raw <= 0 {
+        0
+    } else if (1_000_000_000..100_000_000_000).contains(&raw) {
+        raw.saturating_mul(1000)
+    } else if raw >= 100_000_000_000 {
+        raw
+    } else {
+        0
+    }
+}
+
+/// 只认高置信置顶信号：严格布尔 `top` / `is_top` / `pinned`，
+/// 或 `tags` / `show_tags` 里 `text` 恰为「置顶」。不猜 `status`，不认字符串与数字。
+fn is_top_flag(obj: &serde_json::Map<String, Value>) -> bool {
+    for key in ["top", "is_top", "pinned"] {
+        if obj.get(key).and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+    }
+    for key in ["tags", "show_tags"] {
+        let Some(arr) = obj.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for tag in arr {
+            if tag
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.trim() == "置顶")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn map_comment_row(c: &Value) -> Option<Comment> {
@@ -50,6 +111,41 @@ fn map_comment_row(c: &Value) -> Option<Comment> {
                             .and_then(|u| u.get("nickname"))
                             .map(|x| text_of(Some(x)))
                             .unwrap_or_default(),
+                        id: text_of(so.get("id")),
+                        user_id: su
+                            .and_then(|u| u.get("user_id"))
+                            .map(|x| text_of(Some(x)))
+                            .unwrap_or_default(),
+                        reply_to_id: ["target_comment_id", "reply_id"]
+                            .iter()
+                            .find_map(|k| {
+                                let v = text_of(so.get(*k));
+                                (!v.is_empty()).then_some(v)
+                            })
+                            .or_else(|| {
+                                so.get("target_comment")
+                                    .and_then(|t| t.get("id"))
+                                    .map(|x| text_of(Some(x)))
+                                    .filter(|v| !v.is_empty())
+                            })
+                            .unwrap_or_default(),
+                        reply_to_user: ["reply_to_user_info", "reply_user_info"]
+                            .iter()
+                            .find_map(|k| {
+                                let v = so
+                                    .get(*k)
+                                    .and_then(|u| u.get("nickname"))
+                                    .map(|x| text_of(Some(x)))?;
+                                (!v.is_empty()).then_some(v)
+                            })
+                            .or_else(|| {
+                                so.get("target_comment")
+                                    .and_then(|t| t.get("user"))
+                                    .and_then(|u| u.get("nickname"))
+                                    .map(|x| text_of(Some(x)))
+                                    .filter(|v| !v.is_empty())
+                            })
+                            .unwrap_or_default(),
                     })
                 })
                 .collect::<Vec<_>>()
@@ -64,6 +160,16 @@ fn map_comment_row(c: &Value) -> Option<Comment> {
             .map(|x| text_of(Some(x)))
             .unwrap_or_default(),
         sub: subs,
+        id: text_of(obj.get("id")),
+        user_id: user
+            .and_then(|u| u.get("user_id"))
+            .map(|x| text_of(Some(x)))
+            .unwrap_or_default(),
+        create_time_ms: normalize_create_time_ms(match obj.get("create_time") {
+            Some(Value::Null) | None => num_of(obj.get("time")),
+            Some(v) => num_of(Some(v)),
+        }),
+        is_top: is_top_flag(obj),
     })
 }
 
@@ -117,13 +223,8 @@ async fn expand_sub_comments(
     };
     let root_id = text_of(obj.get("id"));
     if root_id.is_empty() {
-        return Err(ApiError {
-            kind: crate::error::ErrorKind::Business,
-            code: None,
-            message: "comments: 一级评论缺 id".to_string(),
-            verify_type: None,
-            verify_uuid: None,
-        });
+        // 一级评论缺 id：跳过它的楼中楼展开，评论本身照常保留。
+        return Ok(());
     }
     let mut subs: Vec<Value> = obj
         .get("sub_comments")
@@ -266,7 +367,7 @@ mod tests {
 
     #[test]
     fn page_limits_are_bounded() {
-        assert_eq!(MAX_COMMENT_PAGES, 200);
-        assert_eq!(MAX_SUB_COMMENT_PAGES, 200);
+        assert_eq!(MAX_COMMENT_PAGES, 30);
+        assert_eq!(MAX_SUB_COMMENT_PAGES, 10);
     }
 }

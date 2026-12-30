@@ -59,7 +59,9 @@ fn sample_comments() -> Vec<Comment> {
             content: "楼".to_string(),
             likes: 2,
             user: "b".to_string(),
+            ..Default::default()
         }],
+        ..Default::default()
     }]
 }
 
@@ -123,6 +125,53 @@ fn note_to_markdown_handles_empty_parts() {
     assert_eq!(md, "## 2. (无标题)\n\n- 作者：? ·  · 收藏 0 · 赞 0 · 评论 0\n");
     assert!(!md.contains("undefined"));
     assert!(!md.contains("评论（"));
+}
+
+#[test]
+fn note_to_markdown_output_unchanged_with_new_comment_fields() {
+    let comments = vec![Comment {
+        content: "高".to_string(),
+        likes: 41,
+        ip: "北京".to_string(),
+        user: "a".to_string(),
+        sub: vec![SubComment {
+            content: "楼".to_string(),
+            likes: 2,
+            user: "b".to_string(),
+            id: "s1".to_string(),
+            user_id: "ub".to_string(),
+            reply_to_id: "c0".to_string(),
+            reply_to_user: "被回复者".to_string(),
+        }],
+        id: "c1".to_string(),
+        user_id: "ua".to_string(),
+        create_time_ms: 1_718_000_000_000,
+        is_top: true,
+    }];
+    let md = note_to_markdown(
+        &sample_note(),
+        &comments,
+        1,
+        &[("x.webp".to_string(), 190000)],
+    );
+    let expected = [
+        "## 1. T",
+        "",
+        "- 作者：u · 天津 · 收藏 1 · 赞 9 · 评论 2",
+        "",
+        "D",
+        "",
+        "### 评论（1 条，按点赞排序，含楼中楼）",
+        "",
+        "- **41** | a（北京）：高",
+        "  - ↳ b：楼",
+        "",
+        "图片（已下载，含信息的多为大图）：",
+        "- `x.webp` （186 KB）",
+        "",
+    ]
+    .join("\n");
+    assert_eq!(md, expected, "新字段不得影响 note_to_markdown 输出");
 }
 
 #[test]
