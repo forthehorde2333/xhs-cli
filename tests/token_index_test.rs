@@ -157,3 +157,306 @@ fn fresh_held_lock_times_out_after_about_3_5s() {
     assert!(load_index(&home).is_empty());
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// ---------- Task 7: last_search.json 快照、账号 tag 与兄弟函数 ----------
+
+use std::collections::BTreeMap;
+use xhs_cli::config::CookiePair;
+use xhs_cli::note_target::expand_note_target;
+use xhs_cli::token_index::{
+    LastSearchItem, TokenEntry, account_tag_of_cookies, build_note_feed_url, clear_last_search,
+    last_search_path, lookup_token_entry, lookup_token_fresh, read_last_search,
+    save_last_search_with_tokens, save_search_tokens_for_account, save_single_token_with_meta,
+    select_cached_token,
+};
+
+fn cookie(name: &str, value: &str) -> CookiePair {
+    CookiePair { name: name.to_string(), value: value.to_string() }
+}
+
+fn bin_file_names(home: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(home.join("bin"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn last_search_round_trip_has_expected_keys() {
+    let home = tmp_home("last-search-roundtrip");
+    save_last_search_with_tokens(
+        &home,
+        &[row("aaa1", "tok-a"), row("bbb2", "tok-b")],
+        "关键词",
+        "tag1",
+    )
+    .unwrap();
+    assert_eq!(last_search_path(&home), home.join("bin").join("last_search.json"));
+    let snap = read_last_search(&home).expect("应能读回快照");
+    assert_eq!(snap.query, "关键词");
+    assert_eq!(snap.account_tag, "tag1");
+    assert!(snap.updated_at_ms > 0, "updated_at_ms 应为正: {}", snap.updated_at_ms);
+    assert_eq!(snap.items.len(), 2);
+    assert_eq!(
+        snap.items[0],
+        LastSearchItem {
+            rank: 1,
+            note_id: "aaa1".to_string(),
+            title: String::new(),
+            xsec_token: "tok-a".to_string(),
+            xsec_source: "pc_search".to_string(),
+        }
+    );
+    assert_eq!(snap.items[1].rank, 2);
+    assert_eq!(snap.items[1].note_id, "bbb2");
+
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(last_search_path(&home)).unwrap()).unwrap();
+    let mut top: Vec<&str> = raw.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+    top.sort();
+    assert_eq!(top, vec!["account_tag", "items", "query", "updated_at_ms"], "顶层必须恰好 4 键");
+    let mut item_keys: Vec<&str> =
+        raw["items"][0].as_object().unwrap().keys().map(|k| k.as_str()).collect();
+    item_keys.sort();
+    assert_eq!(
+        item_keys,
+        vec!["note_id", "rank", "title", "xsec_source", "xsec_token"],
+        "条目必须恰好 5 键"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn last_search_truncates_to_50_but_index_keeps_all() {
+    let home = tmp_home("truncate50");
+    let rows: Vec<SearchRow> =
+        (0..60).map(|i| row(&format!("id{i:02}"), &format!("tok{i}"))).collect();
+    save_last_search_with_tokens(&home, &rows, "kw", "").unwrap();
+    let snap = read_last_search(&home).unwrap();
+    assert_eq!(snap.items.len(), 50, "last_search.json 只保留前 50 条");
+    assert_eq!(snap.items[0].rank, 1);
+    assert_eq!(snap.items[49].rank, 50);
+    assert_eq!(snap.items[49].note_id, "id49");
+    assert_eq!(load_index(&home).len(), 60, "xsec_index.json 不得被 50 条截断（MAX_ENTRIES=500）");
+    let hit = expand_note_target("50", &home).unwrap();
+    assert_eq!(hit.note_id, "id49", "第 50 条可展开");
+    assert_eq!(hit.source_token.as_deref(), Some("tok49"));
+    // Ruling-2：51 超出 1..=50，不再是序号，按普通 note_id 处理（绝不回退成快照第 51 条）。
+    let plain = expand_note_target("51", &home).unwrap();
+    assert_eq!(plain.note_id, "51");
+    assert_ne!(plain.note_id, "id50", "51 不得被当作序号展开");
+    assert_eq!(lookup_token(&home, "id50").as_deref(), Some("tok50"), "第 51 条 token 仍在索引里");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn last_search_filters_empty_ids_and_dedupes_keeping_first() {
+    let home = tmp_home("filter");
+    let rows = vec![
+        row("aaa1", "t1"),
+        row("", "t2"),
+        row("   ", "t3"),
+        row("aaa1", "t4"),
+        row("bbb2", "t5"),
+    ];
+    save_last_search_with_tokens(&home, &rows, "kw", "").unwrap();
+    let snap = read_last_search(&home).unwrap();
+    let ids: Vec<&str> = snap.items.iter().map(|i| i.note_id.as_str()).collect();
+    assert_eq!(ids, vec!["aaa1", "bbb2"], "过滤空 id 并按首次出现去重");
+    assert_eq!(snap.items[0].xsec_token, "t1", "去重保留首次出现的 token");
+    assert_eq!(snap.items[0].rank, 1);
+    assert_eq!(snap.items[1].rank, 2);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn clear_last_search_empties_items_but_keeps_index() {
+    let home = tmp_home("clear");
+    save_last_search_with_tokens(&home, &[row("aaa1", "tok")], "kw", "tagA").unwrap();
+    clear_last_search(&home).unwrap();
+    let snap = read_last_search(&home).expect("清空后文件仍应是合法空状态");
+    assert!(snap.items.is_empty(), "clear 后 items 必须为空");
+    assert!(expand_note_target("1", &home).is_err(), "空快照下序号必须 Err");
+    assert_eq!(lookup_token(&home, "aaa1").as_deref(), Some("tok"), "清快照不得清索引");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn atomic_writes_leave_no_tmp_or_lock_residue() {
+    let home = tmp_home("no-tmp");
+    save_last_search_with_tokens(&home, &[row("aaa1", "tok")], "kw", "").unwrap();
+    save_search_tokens(&home, &[row("bbb2", "tok2")]).unwrap();
+    save_single_token_with_meta(&home, "ccc3", "tok3", "pc_search", "tagA").unwrap();
+    clear_last_search(&home).unwrap();
+    let leftovers: Vec<String> =
+        bin_file_names(&home).into_iter().filter(|n| n.contains(".tmp")).collect();
+    assert!(leftovers.is_empty(), "bin/ 下不得残留临时文件: {leftovers:?}");
+    assert!(
+        !home.join("bin").join("xsec_index.lock").exists(),
+        "正常释放后不得残留锁文件"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn lookup_token_fresh_respects_max_age_and_old_lookup_ignores_it() {
+    let home = tmp_home("fresh");
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    let now = xhs_cli::state::now_ms() as i64;
+    let day: i64 = 24 * 3600 * 1000;
+    let payload = serde_json::json!({"notes": {
+        "fresh1": {"xsec_token": "tok-fresh", "source": "pc_search", "updated_at_ms": now - 3_600_000},
+        "stale1": {"xsec_token": "tok-stale", "source": "pc_search", "updated_at_ms": now - 25 * 3600 * 1000},
+    }});
+    std::fs::write(
+        home.join("bin").join("xsec_index.json"),
+        serde_json::to_string(&payload).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(lookup_token_fresh(&home, "fresh1", day).as_deref(), Some("tok-fresh"));
+    assert_eq!(lookup_token_fresh(&home, "stale1", day), None, "超 24h 必须 None");
+    assert_eq!(lookup_token_fresh(&home, "missing", day), None, "无条目必须 None");
+    assert_eq!(
+        lookup_token(&home, "stale1").as_deref(),
+        Some("tok-stale"),
+        "旧 lookup_token 不看新鲜度（签名与语义零回归）"
+    );
+    let entry = lookup_token_entry(&home, "fresh1").expect("应能取到条目");
+    assert_eq!(entry.xsec_token, "tok-fresh");
+    assert_eq!(entry.source, "pc_search");
+    assert_eq!(entry.account_tag, "", "旧文件缺 account_tag 时默认空串");
+    assert!(lookup_token_entry(&home, "missing").is_none());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn select_cached_token_follows_three_tag_rules() {
+    let mut map: BTreeMap<String, TokenEntry> = BTreeMap::new();
+    map.insert(
+        "same".to_string(),
+        TokenEntry {
+            xsec_token: "t1".to_string(),
+            source: "pc_feed".to_string(),
+            updated_at_ms: 1,
+            account_tag: "tagA".to_string(),
+        },
+    );
+    map.insert(
+        "legacy".to_string(),
+        TokenEntry {
+            xsec_token: "t2".to_string(),
+            source: String::new(),
+            updated_at_ms: 1,
+            account_tag: String::new(),
+        },
+    );
+    map.insert(
+        "other".to_string(),
+        TokenEntry {
+            xsec_token: "t3".to_string(),
+            source: "pc_search".to_string(),
+            updated_at_ms: 1,
+            account_tag: "tagB".to_string(),
+        },
+    );
+    map.insert(
+        "blank".to_string(),
+        TokenEntry {
+            xsec_token: "   ".to_string(),
+            source: "pc_search".to_string(),
+            updated_at_ms: 1,
+            account_tag: "tagA".to_string(),
+        },
+    );
+    assert_eq!(
+        select_cached_token(&map, "same", "tagA"),
+        Some(("t1".to_string(), "pc_feed".to_string())),
+        "tag 非空且等于 current → 采用"
+    );
+    assert_eq!(
+        select_cached_token(&map, "legacy", "tagA"),
+        Some(("t2".to_string(), "pc_search".to_string())),
+        "tag 为空（旧缓存）→ 兼容采用，source 空兜底 pc_search"
+    );
+    assert_eq!(select_cached_token(&map, "other", "tagA"), None, "tag 非空且不等 → 一律不选");
+    assert_eq!(select_cached_token(&map, "other", ""), None, "current 为空也不得跨账号采用");
+    assert_eq!(select_cached_token(&map, "blank", "tagA"), None, "空 token 不得采用");
+    assert_eq!(select_cached_token(&map, "missing", "tagA"), None);
+}
+
+#[test]
+fn build_note_feed_url_defaults_source_and_only_concatenates() {
+    assert_eq!(
+        build_note_feed_url("abc", "TOK", ""),
+        "https://www.xiaohongshu.com/explore/abc?xsec_token=TOK&xsec_source=pc_search"
+    );
+    assert_eq!(
+        build_note_feed_url("abc", "TOK", "pc_feed"),
+        "https://www.xiaohongshu.com/explore/abc?xsec_token=TOK&xsec_source=pc_feed"
+    );
+    // 本函数只拼接，非法 source 的校验在 CLI 入口（退 2）。
+    assert_eq!(
+        build_note_feed_url("abc", "TOK", "bad-source"),
+        "https://www.xiaohongshu.com/explore/abc?xsec_token=TOK&xsec_source=bad-source"
+    );
+}
+
+#[test]
+fn account_tag_of_cookies_is_8_lowercase_hex_and_stable() {
+    let both = vec![cookie("web_session", "abc"), cookie("a1", "zzz")];
+    let tag = account_tag_of_cookies(&both);
+    assert_eq!(tag.len(), 8, "tag 必须是 8 位: {tag}");
+    assert!(
+        tag.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+        "tag 必须是 8 位小写十六进制: {tag}"
+    );
+    assert_eq!(tag, account_tag_of_cookies(&both), "同输入必须稳定");
+    assert_ne!(tag, account_tag_of_cookies(&[cookie("web_session", "abd")]), "不同值必须不同");
+    let a1_only = vec![cookie("a1", "zzz")];
+    let a1_tag = account_tag_of_cookies(&a1_only);
+    assert_eq!(a1_tag.len(), 8);
+    assert_ne!(a1_tag, tag, "缺 web_session 时回退 a1");
+    assert_eq!(
+        account_tag_of_cookies(&[cookie("web_session", ""), cookie("a1", "zzz")]),
+        a1_tag,
+        "web_session 为空值时回退 a1"
+    );
+    assert_eq!(account_tag_of_cookies(&[]), "", "皆空为 \"\"");
+    assert_eq!(account_tag_of_cookies(&[cookie("web_session", "")]), "");
+    assert_eq!(account_tag_of_cookies(&[cookie("other", "v")]), "");
+}
+
+#[test]
+fn save_with_meta_records_account_tag_and_source() {
+    let home = tmp_home("meta");
+    save_search_tokens_for_account(&home, &[row("aaa1", "tok-a")], "tagA", "pc_feed").unwrap();
+    let e = lookup_token_entry(&home, "aaa1").unwrap();
+    assert_eq!(e.account_tag, "tagA");
+    assert_eq!(e.source, "pc_feed");
+    save_single_token_with_meta(&home, "bbb2", "tok-b", "pc_search", "tagA").unwrap();
+    assert_eq!(lookup_token_entry(&home, "bbb2").unwrap().account_tag, "tagA");
+    // 旧签名委托 ("", "pc_search") / ("pc_search", "")
+    save_search_tokens(&home, &[row("ccc3", "tok-c")]).unwrap();
+    let e3 = lookup_token_entry(&home, "ccc3").unwrap();
+    assert_eq!(e3.account_tag, "");
+    assert_eq!(e3.source, "pc_search");
+    xhs_cli::token_index::save_single_token(&home, "ddd4", "tok-d").unwrap();
+    let e4 = lookup_token_entry(&home, "ddd4").unwrap();
+    assert_eq!(e4.account_tag, "");
+    assert_eq!(e4.source, "pc_search");
+    // 空 id / 空 token 不写入
+    save_single_token_with_meta(&home, "", "tok", "pc_search", "tagA").unwrap();
+    save_single_token_with_meta(&home, "eee5", "   ", "pc_search", "tagA").unwrap();
+    assert_eq!(load_index(&home).len(), 4);
+    // 空 account_tag 不序列化
+    let raw: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(home.join("bin").join("xsec_index.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(raw["notes"]["aaa1"]["account_tag"], "tagA");
+    assert!(raw["notes"]["ccc3"].get("account_tag").is_none(), "空 tag 跳过序列化");
+    let _ = std::fs::remove_dir_all(&home);
+}

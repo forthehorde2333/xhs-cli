@@ -2,8 +2,14 @@
 //!
 //! 只缓存搜索或显式笔记 URL 带来的非空 xsec_token；文件缺失或损坏一律按空表处理，
 //! 绝不 panic 或阻断主流程；最多保留按更新时间最新的 500 条。写入采用跨进程锁文件互斥与原子替换。
+//!
+//! Task 7 追加：`last_search.json` 序号快照（最多 50 条）、账号 tag 隔离、
+//! 统一原子写（临时文件 + rename，任何失败分支都清理自己的临时文件）与旧签名的兄弟函数。
 
-use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -11,9 +17,13 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::api::SearchRow;
+use crate::config::CookiePair;
+use crate::session::Session;
 
 const MAX_ENTRIES: usize = 500;
 const INDEX_SOURCE: &str = "pc_search";
+/// `last_search.json` 最多保留的条目数（与短序号 `1..=50` 自洽）；不截断 `xsec_index.json`。
+const LAST_SEARCH_MAX_ITEMS: usize = 50;
 const STALE_LOCK_MS: u64 = 3_000;
 const LOCK_TIMEOUT_MS: u64 = 3_500;
 const LOCK_POLL_MS: u64 = 50;
@@ -24,6 +34,9 @@ pub struct TokenEntry {
     pub xsec_token: String,
     pub source: String,
     pub updated_at_ms: i64,
+    /// 写入时的账号 tag（`web_session` 哈希前 8 位小写十六进制）；旧文件缺省为空串。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account_tag: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -34,6 +47,85 @@ struct TokenIndexFile {
 
 fn index_path(home_root: &Path) -> PathBuf {
     home_root.join("bin").join("xsec_index.json")
+}
+
+/// `last_search.json` 快照里的一行（权威序号 = 数组下标 + 1，`rank` 仅作可读冗余）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastSearchItem {
+    #[serde(default)]
+    pub rank: i64,
+    #[serde(default)]
+    pub note_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub xsec_token: String,
+    #[serde(default)]
+    pub xsec_source: String,
+}
+
+/// `last_search.json` 顶层结构：最近一次搜索的最终展示列表快照。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastSearch {
+    #[serde(default)]
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub account_tag: String,
+    #[serde(default)]
+    pub items: Vec<LastSearchItem>,
+}
+
+pub fn last_search_path(home_root: &Path) -> PathBuf {
+    home_root.join("bin").join("last_search.json")
+}
+
+/// 读快照；文件缺失或损坏一律 `None`（绝不 panic）。
+pub fn read_last_search(home_root: &Path) -> Option<LastSearch> {
+    let text = std::fs::read_to_string(last_search_path(home_root)).ok()?;
+    serde_json::from_str::<LastSearch>(&text).ok()
+}
+
+/// 原子写：先写 `{文件名}.{pid}.{seq}.tmp` 再 `rename` 覆盖目标。
+/// 任何 `write`/`sync_all`/`rename` 失败分支都在返回前尽力删除**自己**创建的临时文件。
+fn atomic_write(path: &Path, payload: &str) -> Result<(), String> {
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "tmp".to_string());
+    let tmp = path.with_file_name(format!("{name}.{}.{seq}.tmp", std::process::id()));
+    let mut file = match std::fs::File::create(&tmp) {
+        Ok(f) => f,
+        Err(e) => {
+            // create 失败也可能留下 0 字节残留，尽力清理自己创建的临时文件。
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("写 {} 失败: {e}", tmp.display()));
+        }
+    };
+    if let Err(e) = file.write_all(payload.as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写 {} 失败: {e}", tmp.display()));
+    }
+    if let Err(e) = file.sync_all() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写 {} 失败: {e}", tmp.display()));
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("替换 {} 失败: {e}", path.display()));
+    }
+    Ok(())
+}
+
+fn write_last_search_file(home_root: &Path, snap: &LastSearch) -> Result<(), String> {
+    let payload = serde_json::to_string(snap)
+        .map_err(|e| format!("序列化 last_search.json 失败: {e}"))?;
+    atomic_write(&last_search_path(home_root), &payload)
 }
 
 struct IndexLockGuard {
@@ -124,42 +216,63 @@ fn write_index_locked(home_root: &Path, notes: &BTreeMap<String, TokenEntry>) ->
         .collect();
     let payload = serde_json::to_string(&TokenIndexFile { notes: out_map })
         .map_err(|e| format!("序列化 token 索引失败: {e}"))?;
-    let path = index_path(home_root);
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!("xsec_index.json.{}.{}.tmp", std::process::id(), seq);
-    let tmp = path.with_file_name(tmp_name);
-    std::fs::write(&tmp, payload).map_err(|e| format!("写 {} 失败: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("替换 {} 失败: {e}", path.display())
-    })
+    atomic_write(&index_path(home_root), &payload)
 }
 
-/// 合并搜索结果里的非空 xsec_token 到索引并原子写回。
-pub fn save_search_tokens(home_root: &Path, rows: &[SearchRow]) -> Result<(), String> {
-    let _guard = acquire_index_lock(home_root)?;
-    let now = crate::state::now_ms() as i64;
-    let mut map = load_index(home_root);
+/// 把一批搜索结果行的非空 token 合并进索引表（调用方必须已持锁）。
+fn merge_rows(
+    map: &mut BTreeMap<String, TokenEntry>,
+    rows: &[SearchRow],
+    account_tag: &str,
+    source: &str,
+    now: i64,
+) {
     for (offset, row) in rows.iter().enumerate() {
         let id = row.id.trim();
         let token = row.share.trim();
         if id.is_empty() || token.is_empty() {
             continue;
         }
+        let source = if source.trim().is_empty() { INDEX_SOURCE } else { source.trim() };
         map.insert(
             id.to_string(),
             TokenEntry {
                 xsec_token: token.to_string(),
-                source: INDEX_SOURCE.to_string(),
+                source: source.to_string(),
                 updated_at_ms: now + offset as i64,
+                account_tag: account_tag.to_string(),
             },
         );
     }
+}
+
+/// 合并搜索结果里的非空 xsec_token 到索引并原子写回（带账号 tag 与 source）。
+pub fn save_search_tokens_for_account(
+    home_root: &Path,
+    rows: &[SearchRow],
+    account_tag: &str,
+    source: &str,
+) -> Result<(), String> {
+    let _guard = acquire_index_lock(home_root)?;
+    let now = crate::state::now_ms() as i64;
+    let mut map = load_index(home_root);
+    merge_rows(&mut map, rows, account_tag, source, now);
     write_index_locked(home_root, &map)
 }
 
-/// 记录单条已确认可用的 token（如 fetch --note 成功后），失败不影响调用方。
-pub fn save_single_token(home_root: &Path, note_id: &str, token: &str) -> Result<(), String> {
+/// 合并搜索结果里的非空 xsec_token 到索引并原子写回（签名与语义零回归）。
+pub fn save_search_tokens(home_root: &Path, rows: &[SearchRow]) -> Result<(), String> {
+    save_search_tokens_for_account(home_root, rows, "", INDEX_SOURCE)
+}
+
+/// 记录单条已确认可用的 token（带 source 与账号 tag）。
+pub fn save_single_token_with_meta(
+    home_root: &Path,
+    note_id: &str,
+    token: &str,
+    source: &str,
+    account_tag: &str,
+) -> Result<(), String> {
     let id = note_id.trim();
     let token = token.trim();
     if id.is_empty() || token.is_empty() {
@@ -176,12 +289,175 @@ pub fn save_single_token(home_root: &Path, note_id: &str, token: &str) -> Result
         comments: 0,
         images: 0,
     };
-    save_search_tokens(home_root, std::slice::from_ref(&row))
+    save_search_tokens_for_account(home_root, std::slice::from_ref(&row), account_tag, source)
+}
+
+/// 记录单条已确认可用的 token（如 fetch --note 成功后），失败不影响调用方（签名与语义零回归）。
+pub fn save_single_token(home_root: &Path, note_id: &str, token: &str) -> Result<(), String> {
+    save_single_token_with_meta(home_root, note_id, token, INDEX_SOURCE, "")
+}
+
+/// 取索引条目；token 为空（去空白后）的条目视为不存在。
+pub fn lookup_token_entry(home_root: &Path, note_id: &str) -> Option<TokenEntry> {
+    let mut entry = load_index(home_root).get(note_id)?.clone();
+    let token = entry.xsec_token.trim().to_string();
+    if token.is_empty() {
+        return None;
+    }
+    entry.xsec_token = token;
+    Some(entry)
 }
 
 pub fn lookup_token(home_root: &Path, note_id: &str) -> Option<String> {
-    let token = load_index(home_root).get(note_id)?.xsec_token.trim().to_string();
-    if token.is_empty() { None } else { Some(token) }
+    lookup_token_entry(home_root, note_id).map(|e| e.xsec_token)
+}
+
+/// 只取 `max_age_ms` 之内的 token（调用点传 24h）；过期或缺失一律 `None`。
+pub fn lookup_token_fresh(home_root: &Path, note_id: &str, max_age_ms: i64) -> Option<String> {
+    let entry = lookup_token_entry(home_root, note_id)?;
+    let now = crate::state::now_ms() as i64;
+    if now.saturating_sub(entry.updated_at_ms) <= max_age_ms {
+        Some(entry.xsec_token)
+    } else {
+        None
+    }
+}
+
+/// 账号 tag：cookie `web_session`（缺或空值回退 `a1`）哈希前 8 位小写十六进制；皆空为 `""`。
+/// P0 不引 `sha1` crate：用 `DefaultHasher` 64 位输出取低 32 位（Ruling-14）。
+pub fn account_tag_of_cookies(cookies: &[CookiePair]) -> String {
+    let pick = |name: &str| -> &str {
+        cookies
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| c.value.trim())
+            .unwrap_or("")
+    };
+    let web_session = pick("web_session");
+    let value = if web_session.is_empty() { pick("a1") } else { web_session };
+    if value.is_empty() {
+        return String::new();
+    }
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    let low = (hasher.finish() & 0xffff_ffff) as u32;
+    format!("{low:08x}")
+}
+
+/// 当前会话的账号 tag（`session.cookies`）。
+pub fn current_account_tag(session: &Session) -> String {
+    account_tag_of_cookies(&session.cookies)
+}
+
+/// 选缓存 token，三条规则：tag 非空且等于 current → 采用；tag 为空（旧缓存）→ 兼容采用；
+/// tag 非空且不等 → 一律不选。`source` 为空兜底 `pc_search`。
+pub fn select_cached_token(
+    map: &BTreeMap<String, TokenEntry>,
+    note_id: &str,
+    current_tag: &str,
+) -> Option<(String, String)> {
+    let entry = map.get(note_id)?;
+    let token = entry.xsec_token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let tag = entry.account_tag.trim();
+    if !tag.is_empty() && tag != current_tag.trim() {
+        return None;
+    }
+    let source = if entry.source.trim().is_empty() {
+        INDEX_SOURCE
+    } else {
+        entry.source.trim()
+    };
+    Some((token.to_string(), source.to_string()))
+}
+
+/// 拼笔记详情 URL（`source` 空兜底 `pc_search`）。本函数只拼接，非法 `xsec_source` 的校验在 CLI 入口。
+pub fn build_note_feed_url(note_id: &str, token: &str, source: &str) -> String {
+    let source = if source.trim().is_empty() { INDEX_SOURCE } else { source };
+    format!("https://www.xiaohongshu.com/explore/{note_id}?xsec_token={token}&xsec_source={source}")
+}
+
+/// 由最终展示列表构造快照条目：过滤空 id、按首次出现去重、rank 从 1 连续编号、最多 50 条。
+fn build_last_search_items(rows: &[SearchRow]) -> Vec<LastSearchItem> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut items: Vec<LastSearchItem> = Vec::new();
+    for row in rows {
+        let id = row.id.trim();
+        if id.is_empty() || !seen.insert(id.to_string()) {
+            continue;
+        }
+        items.push(LastSearchItem {
+            rank: items.len() as i64 + 1,
+            note_id: id.to_string(),
+            title: row.title.clone(),
+            xsec_token: row.share.trim().to_string(),
+            xsec_source: INDEX_SOURCE.to_string(),
+        });
+        if items.len() >= LAST_SEARCH_MAX_ITEMS {
+            break;
+        }
+    }
+    items
+}
+
+/// 写序号快照并在**同一把 `xsec_index.lock` 临界区**内合并 token 到 `xsec_index.json`。
+/// 锁获取失败只打 warning 并退化为直接写空状态文件，绝不阻塞联网搜索。
+pub fn save_last_search_with_tokens(
+    home_root: &Path,
+    rows: &[crate::api::search::SearchRow],
+    query: &str,
+    account_tag: &str,
+) -> Result<(), String> {
+    let now = crate::state::now_ms() as i64;
+    let snap = LastSearch {
+        updated_at_ms: now,
+        query: query.to_string(),
+        account_tag: account_tag.to_string(),
+        items: build_last_search_items(rows),
+    };
+    let _guard = match acquire_index_lock(home_root) {
+        Ok(guard) => guard,
+        Err(e) => {
+            eprintln!("[warn] 获取索引锁失败（{e}），退化为只写空 last_search.json，不阻塞搜索");
+            let _ = std::fs::create_dir_all(home_root.join("bin"));
+            let empty = LastSearch {
+                updated_at_ms: now,
+                query: query.to_string(),
+                account_tag: account_tag.to_string(),
+                items: Vec::new(),
+            };
+            return write_last_search_file(home_root, &empty);
+        }
+    };
+    let mut map = load_index(home_root);
+    merge_rows(&mut map, rows, account_tag, INDEX_SOURCE, now);
+    write_index_locked(home_root, &map)?;
+    write_last_search_file(home_root, &snap)
+}
+
+/// 清空快照条目（保留 query / account_tag），仍走锁 + 原子写；锁失败退化为写空状态。
+pub fn clear_last_search(home_root: &Path) -> Result<(), String> {
+    let now = crate::state::now_ms() as i64;
+    let mut snap = read_last_search(home_root).unwrap_or_default();
+    snap.updated_at_ms = now;
+    snap.items.clear();
+    let _guard = match acquire_index_lock(home_root) {
+        Ok(guard) => guard,
+        Err(e) => {
+            eprintln!("[warn] 获取索引锁失败（{e}），退化为直接写空 last_search.json");
+            let _ = std::fs::create_dir_all(home_root.join("bin"));
+            let empty = LastSearch {
+                updated_at_ms: now,
+                query: String::new(),
+                account_tag: String::new(),
+                items: Vec::new(),
+            };
+            return write_last_search_file(home_root, &empty);
+        }
+    };
+    write_last_search_file(home_root, &snap)
 }
 
 #[cfg(test)]
