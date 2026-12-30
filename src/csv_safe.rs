@@ -30,7 +30,7 @@ fn needs_formula_guard(value: &str) -> bool {
     match value.chars().next() {
         Some('\t') | Some('\r') | Some('\n') => true,
         _ => {
-            let head = value.trim_start_matches(|c| c == ' ' || c == '\u{FEFF}');
+            let head = value.trim_start_matches([' ', '\u{FEFF}']);
             matches!(
                 head.chars().next(),
                 Some('=') | Some('+') | Some('-') | Some('@')

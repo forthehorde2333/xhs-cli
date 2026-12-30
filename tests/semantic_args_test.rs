@@ -113,3 +113,50 @@ fn legal_combinations_return_ok() {
     assert!(validate_semantic_args("fetch", &args(&["--note", "1", "--picks", "1,2"])).is_ok());
     assert!(validate_semantic_args("doctor", &args(&["--json"])).is_ok());
 }
+
+#[test]
+fn search_format_is_case_insensitive() {
+    // §21.5 L2374：`--format` 值不区分大小写（统一 to_ascii_lowercase）。
+    assert!(
+        validate_semantic_args("search", &args(&["咖啡", "--json", "--format", "TEXT"])).is_ok()
+    );
+    assert!(
+        validate_semantic_args("search", &args(&["咖啡", "--json", "--format", "Text"])).is_ok()
+    );
+    assert!(validate_semantic_args("search", &args(&["咖啡", "--format", "Csv"])).is_ok());
+    assert!(validate_semantic_args("search", &args(&["咖啡", "--format", "JSONL"])).is_ok());
+    // `--json` 与非 text 格式互斥：归一后仍须拒绝（不能因大写漏判）。
+    assert!(
+        validate_semantic_args("search", &args(&["咖啡", "--json", "--format", "CSV"])).is_err()
+    );
+    assert!(
+        validate_semantic_args("search", &args(&["咖啡", "--json", "--format", "Jsonl"])).is_err()
+    );
+    // `--quality` 与 csv/jsonl 互斥：归一后仍须拒绝（不能因大写漏判）。
+    // 注意：本批 `quality` 仍在 SEARCH_UNWIRED 内，`reject_unwired` 先命中，
+    // 因此此处断言的是 `is_err()`；互斥文案要等 Task 4/6 把 `quality` 从未接线名单移除后才生效。
+    assert!(
+        validate_semantic_args("search", &args(&["咖啡", "--quality", "--format", "Jsonl"]))
+            .is_err()
+    );
+    assert!(
+        validate_semantic_args("search", &args(&["咖啡", "--quality", "--format", "CSV"])).is_err()
+    );
+}
+
+#[test]
+fn search_rejects_unknown_format_value() {
+    // §21.5 L2374：合法值仅 text/csv/jsonl，其它值退出码 2（由分发层返回）。
+    let e = err_of("search", &["咖啡", "--format", "xml"]);
+    assert!(e.contains("--format 只支持 text/csv/jsonl"), "err={e}");
+    assert!(validate_semantic_args("search", &args(&["咖啡", "--format", "XML"])).is_err());
+    assert!(validate_semantic_args("search", &args(&["咖啡", "--format=tsv"])).is_err());
+    // `--format=` 空值同样不是合法值。
+    let e_empty = err_of("search", &["咖啡", "--format="]);
+    assert!(
+        e_empty.contains("--format 只支持 text/csv/jsonl"),
+        "err={e_empty}"
+    );
+    // 不传 `--format` 时默认 text，不触发白名单报错。
+    assert!(validate_semantic_args("search", &args(&["咖啡"])).is_ok());
+}

@@ -29,7 +29,12 @@ fn reject_unwired(p: &ParsedArgs, names: &[&str]) -> Result<(), String> {
 
 fn validate_search(p: &ParsedArgs) -> Result<(), String> {
     reject_unwired(p, SEARCH_UNWIRED)?;
-    let format = p.value("format").unwrap_or("text");
+    // §21.5 L2374：`search --format` 值不区分大小写（统一 to_ascii_lowercase），
+    // 合法值为 text / csv / jsonl，其它值在本层报错（由分发层退 2）。
+    let format = p.value("format").unwrap_or("text").to_ascii_lowercase();
+    if !matches!(format.as_str(), "text" | "csv" | "jsonl") {
+        return Err(format!("--format 只支持 text/csv/jsonl（收到 {format:?}）"));
+    }
     // §5.4 L227：`--json` 与非 `text` 的 `--format` 同传时参数错误退 2。
     if p.flag("json") && format != "text" {
         return Err(format!(
