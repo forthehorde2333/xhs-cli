@@ -111,7 +111,15 @@ fn expand_ordinal(raw: &str, ordinal: usize, home_root: &Path, current_tag: &str
             last_search_path(home_root).display()
         ));
     };
-    if snap.account_tag != current_tag {
+    // fail-closed：无主快照（写入侧已拒，但旧文件/手改文件仍可能存在）永不可展开。
+    // 与 `token_index::select_cached_token` 的旧格式兼容策略故意不同，理由见该函数文档。
+    if snap.account_tag.trim().is_empty() {
+        return Err(format!(
+            "序号 {raw} 无法展开：序号缓存缺少账号标识，请重新搜索（{}）",
+            last_search_path(home_root).display()
+        ));
+    }
+    if snap.account_tag.trim() != current_tag.trim() {
         return Err(format!(
             "序号 {raw} 无法展开：last_search.json 属于其他账号（快照 tag={:?}，当前 tag={:?}），请重新搜索",
             snap.account_tag, current_tag

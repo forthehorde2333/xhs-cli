@@ -2,7 +2,8 @@
 //!
 //! 覆盖：短序号（权威序号 = 数组下标 + 1，忽略 rank 字段）、note: 前缀、纯数字边界、
 //! 非法串、URL 与整段分享文案、xhslink/rednote 拒绝、跨账号保护、快照 token 回退。
-//! 每个用例都断言本地计数 mock 的连接数恒为 0。
+//! 每个用例都断言本地计数 mock 的连接数恒为 0（该断言恒真：mock 地址从未注入被测环境，
+//! 只表达意图）；0 网络的真正保证是 `note_target_source_has_no_network_apis` 的源码级断言。
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -155,9 +156,14 @@ fn ordinal_hits_snapshot_by_array_index_and_uses_item_token() {
 #[test]
 fn ordinal_ignores_rank_field_and_uses_index_plus_one() {
     let home = tmp_home("rank");
+    write_cookies(&home, &[("web_session", "session-a")]);
+    let tag = account_tag_of_cookies(&[CookiePair {
+        name: "web_session".to_string(),
+        value: "session-a".to_string(),
+    }]);
     write_snapshot_raw(
         &home,
-        "",
+        &tag,
         json!([
             {"rank": 99, "note_id": "aaa1", "title": "t1", "xsec_token": "tok1", "xsec_source": "pc_search"},
             {"rank": 42, "note_id": "bbb2", "title": "t2", "xsec_token": "tok2", "xsec_source": "pc_feed"},
@@ -180,18 +186,22 @@ fn ordinal_out_of_range_or_missing_snapshot_err_zero_network() {
     assert!(err.contains("序号"), "无快照错误文案应提到序号: {err}");
 
     let home = tmp_home("short-snapshot");
+    write_cookies(&home, &[("web_session", "session-a")]);
+    let tag = account_tag_of_cookies(&[CookiePair {
+        name: "web_session".to_string(),
+        value: "session-a".to_string(),
+    }]);
     save_last_search_with_tokens(
         &home,
         &[row("aaa1", "tok-a", "A"), row("bbb2", "tok-b", "B"), row("ccc3", "tok-c", "C")],
         "kw",
-        "",
+        &tag,
     )
     .unwrap();
     for bad in ["4", "5", "50"] {
         let err = expand_note_target(bad, &home).unwrap_err();
         assert!(err.contains("序号"), "越界错误文案应提到序号: {err}");
     }
-    std::thread::sleep(Duration::from_millis(100));
     assert_eq!(mock.conns.load(Ordering::SeqCst), 0, "所有 Err 情形必须 0 网络");
     let _ = std::fs::remove_dir_all(&empty_home);
     let _ = std::fs::remove_dir_all(&home);
@@ -210,7 +220,7 @@ fn corrupt_snapshot_err_zero_network() {
 #[test]
 fn note_prefix_forces_bare_id_even_for_ordinal_like_value() {
     let home = tmp_home("note-prefix");
-    save_last_search_with_tokens(&home, &[row("aaa1", "tok-a", "A")], "kw", "").unwrap();
+    save_last_search_with_tokens(&home, &[row("aaa1", "tok-a", "A")], "kw", "tagA").unwrap();
     let got = expand_note_target("note:1", &home).unwrap();
     assert_eq!(
         got,
@@ -235,7 +245,7 @@ fn numeric_non_ordinal_values_are_plain_note_ids() {
         &home,
         &[row("aaa1", "tok-a", "A"), row("bbb2", "tok-b", "B")],
         "kw",
-        "",
+        "tagA",
     )
     .unwrap();
     for raw in ["0", "051", "51", "99", "999", "12345678901234567890"] {
@@ -345,7 +355,6 @@ fn xhslink_and_rednote_are_rejected_without_network() {
             "{raw} 必须 Err（短链不跟随重定向 / 海外链不支持）"
         );
     }
-    std::thread::sleep(Duration::from_millis(100));
     assert_eq!(mock.conns.load(Ordering::SeqCst), 0, "短链/海外链必须 0 网络");
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -388,30 +397,30 @@ fn snapshot_empty_token_falls_back_to_local_index() {
     save_search_tokens(&home, &[row("aaa1", "index-tok", "A")]).unwrap();
     write_snapshot_raw(
         &home,
-        "",
+        "tagA",
         json!([{"rank": 1, "note_id": "aaa1", "title": "A", "xsec_token": "", "xsec_source": "pc_feed"}]),
     );
-    let got = expand_note_target("1", &home).unwrap();
+    let got = expand_note_target_with_tag("1", &home, "tagA").unwrap();
     assert_eq!(got.note_id, "aaa1");
     assert_eq!(got.source_token.as_deref(), Some("index-tok"), "快照 token 为空才回退索引");
 
     // 条目自带 token 时不再查索引
     write_snapshot_raw(
         &home,
-        "",
+        "tagA",
         json!([{"rank": 1, "note_id": "aaa1", "title": "A", "xsec_token": "snap-tok", "xsec_source": "pc_feed"}]),
     );
-    let got2 = expand_note_target("1", &home).unwrap();
+    let got2 = expand_note_target_with_tag("1", &home, "tagA").unwrap();
     assert_eq!(got2.source_token.as_deref(), Some("snap-tok"));
     assert_eq!(got2.source_xsec_source.as_deref(), Some("pc_feed"));
 
     // 快照与索引都没有 token → None，source 兜底 pc_search
     write_snapshot_raw(
         &home,
-        "",
+        "tagA",
         json!([{"rank": 1, "note_id": "zzz9", "title": "Z", "xsec_token": "", "xsec_source": ""}]),
     );
-    let got3 = expand_note_target("1", &home).unwrap();
+    let got3 = expand_note_target_with_tag("1", &home, "tagA").unwrap();
     assert_eq!(got3.note_id, "zzz9");
     assert_eq!(got3.source_token, None);
     assert_eq!(got3.source_xsec_source.as_deref(), Some("pc_search"));
@@ -423,16 +432,22 @@ fn snapshot_entry_with_invalid_note_id_is_rejected() {
     let home = tmp_home("bad-entry");
     write_snapshot_raw(
         &home,
-        "",
+        "tagA",
         json!([{"rank": 1, "note_id": "bad id", "title": "", "xsec_token": "t", "xsec_source": "pc_search"}]),
     );
-    assert!(expand_note_target("1", &home).is_err(), "快照里非法 note_id 必须 Err");
+    assert!(
+        expand_note_target_with_tag("1", &home, "tagA").is_err(),
+        "快照里非法 note_id 必须 Err"
+    );
     write_snapshot_raw(
         &home,
-        "",
+        "tagA",
         json!([{"rank": 1, "note_id": "", "title": "", "xsec_token": "t", "xsec_source": "pc_search"}]),
     );
-    assert!(expand_note_target("1", &home).is_err(), "快照里空 note_id 必须 Err");
+    assert!(
+        expand_note_target_with_tag("1", &home, "tagA").is_err(),
+        "快照里空 note_id 必须 Err"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -440,13 +455,19 @@ fn snapshot_entry_with_invalid_note_id_is_rejected() {
 fn all_paths_make_zero_network_connections() {
     let mock = spawn_counting_mock();
     let home = tmp_home("zero-net");
-    save_last_search_with_tokens(&home, &[row("aaa1", "tok-a", "A")], "kw", "").unwrap();
+    write_cookies(&home, &[("web_session", "session-a")]);
+    let tag = account_tag_of_cookies(&[CookiePair {
+        name: "web_session".to_string(),
+        value: "session-a".to_string(),
+    }]);
+    save_last_search_with_tokens(&home, &[row("aaa1", "tok-a", "A")], "kw", &tag).unwrap();
     let _ = expand_note_target("1", &home).unwrap();
     let _ = expand_note_target("2", &home).unwrap_err();
     let _ = expand_note_target("note:aaa1", &home).unwrap();
     let _ = expand_note_target("aaa1", &home).unwrap();
     let _ = expand_note_target("https://xhslink.com/a/x", &home).unwrap_err();
-    std::thread::sleep(Duration::from_millis(150));
+    // 注意：mock 地址从未注入被测环境（`expand_note_target` 无任何 base_url 入参），
+    // 此断言恒真，只表达意图；0 网络的真正保证来自 `note_target_source_has_no_network_apis` 源码级断言。
     assert_eq!(
         mock.conns.load(Ordering::SeqCst),
         0,
@@ -454,3 +475,85 @@ fn all_paths_make_zero_network_connections() {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+#[test]
+fn note_target_source_has_no_network_apis() {
+    // 0 网络的真正保证：源码级断言。mock 连接数断言恒真（mock 地址未注入被测环境），
+    // 只有这条能在实现里真接网络时失败。
+    let src = include_str!("../src/note_target.rs");
+    for banned in [
+        "wreq",
+        "reqwest",
+        "std::net",
+        "TcpStream",
+        "TcpListener",
+        "Client::",
+        "post_api",
+        "get_api",
+    ] {
+        assert!(
+            !src.contains(banned),
+            "src/note_target.rs 不得出现网络 API 标识 `{banned}`（必须纯本地 0 网络）"
+        );
+    }
+}
+
+#[test]
+fn snapshot_without_account_tag_is_rejected_fail_closed() {
+    let mock = spawn_counting_mock();
+    let home = tmp_home("ownerless");
+    let item = json!([{"rank": 1, "note_id": "aaa1", "title": "A", "xsec_token": "tok-a", "xsec_source": "pc_search"}]);
+
+    // ① 快照 tag 为空 + 当前 tag 为空 → Err
+    write_snapshot_raw(&home, "", item.clone());
+    assert!(
+        expand_note_target_with_tag("1", &home, "").is_err(),
+        "无主快照 + 当前 tag 未知必须 Err"
+    );
+    // ② 快照 tag 为空 + 当前 tag 非空 → Err
+    assert!(
+        expand_note_target_with_tag("1", &home, "tagA").is_err(),
+        "无主快照 + 当前 tag 已知也必须 Err（fail-closed）"
+    );
+    // 快照 tag 只有空白同样算无主
+    write_snapshot_raw(&home, "   ", item.clone());
+    assert!(
+        expand_note_target_with_tag("1", &home, "tagA").is_err(),
+        "全空白 tag 视为无主"
+    );
+    // ③ 快照 tag 非空 + 当前 tag 为空 → Err
+    write_snapshot_raw(&home, "tagA", item.clone());
+    assert!(
+        expand_note_target_with_tag("1", &home, "").is_err(),
+        "当前账号 tag 未知时不得复用他人快照"
+    );
+    // ④ 快照 tag 非空且相等 → Ok
+    let got = expand_note_target_with_tag("1", &home, "tagA").unwrap();
+    assert_eq!(got.note_id, "aaa1");
+    assert_eq!(got.source_token.as_deref(), Some("tok-a"));
+    // 两侧空白不影响匹配
+    assert_eq!(expand_note_target_with_tag("1", &home, " tagA ").unwrap().note_id, "aaa1");
+    assert_eq!(mock.conns.load(Ordering::SeqCst), 0);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn save_last_search_rejects_empty_account_tag_without_touching_disk() {
+    let home = tmp_home("no-tag-save");
+    for bad in ["", "   "] {
+        let err = save_last_search_with_tokens(&home, &[row("aaa1", "tok-a", "A")], "kw", bad)
+            .expect_err("空 account_tag 必须拒绝写入");
+        assert!(err.contains("账号标识"), "错误文案应点明账号标识: {err}");
+        assert!(err.contains("拒绝写入"), "错误文案应点明拒绝写入: {err}");
+    }
+    assert!(
+        !last_search_path(&home).exists(),
+        "拒绝写入时磁盘上不得产生 last_search.json"
+    );
+    // token 索引同样不得被这次拒绝写入污染
+    assert!(
+        !home.join("bin").join("xsec_index.json").exists(),
+        "拒绝写入不得顺带写 xsec_index.json"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+

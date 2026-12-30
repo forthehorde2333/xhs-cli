@@ -162,7 +162,7 @@ fn fresh_held_lock_times_out_after_about_3_5s() {
 
 use std::collections::BTreeMap;
 use xhs_cli::config::CookiePair;
-use xhs_cli::note_target::expand_note_target;
+use xhs_cli::note_target::{expand_note_target, expand_note_target_with_tag};
 use xhs_cli::token_index::{
     LastSearchItem, TokenEntry, account_tag_of_cookies, build_note_feed_url, clear_last_search,
     last_search_path, lookup_token_entry, lookup_token_fresh, read_last_search,
@@ -234,14 +234,14 @@ fn last_search_truncates_to_50_but_index_keeps_all() {
     let home = tmp_home("truncate50");
     let rows: Vec<SearchRow> =
         (0..60).map(|i| row(&format!("id{i:02}"), &format!("tok{i}"))).collect();
-    save_last_search_with_tokens(&home, &rows, "kw", "").unwrap();
+    save_last_search_with_tokens(&home, &rows, "kw", "tagA").unwrap();
     let snap = read_last_search(&home).unwrap();
     assert_eq!(snap.items.len(), 50, "last_search.json 只保留前 50 条");
     assert_eq!(snap.items[0].rank, 1);
     assert_eq!(snap.items[49].rank, 50);
     assert_eq!(snap.items[49].note_id, "id49");
     assert_eq!(load_index(&home).len(), 60, "xsec_index.json 不得被 50 条截断（MAX_ENTRIES=500）");
-    let hit = expand_note_target("50", &home).unwrap();
+    let hit = expand_note_target_with_tag("50", &home, "tagA").unwrap();
     assert_eq!(hit.note_id, "id49", "第 50 条可展开");
     assert_eq!(hit.source_token.as_deref(), Some("tok49"));
     // Ruling-2：51 超出 1..=50，不再是序号，按普通 note_id 处理（绝不回退成快照第 51 条）。
@@ -262,7 +262,7 @@ fn last_search_filters_empty_ids_and_dedupes_keeping_first() {
         row("aaa1", "t4"),
         row("bbb2", "t5"),
     ];
-    save_last_search_with_tokens(&home, &rows, "kw", "").unwrap();
+    save_last_search_with_tokens(&home, &rows, "kw", "tagA").unwrap();
     let snap = read_last_search(&home).unwrap();
     let ids: Vec<&str> = snap.items.iter().map(|i| i.note_id.as_str()).collect();
     assert_eq!(ids, vec!["aaa1", "bbb2"], "过滤空 id 并按首次出现去重");
@@ -287,7 +287,7 @@ fn clear_last_search_empties_items_but_keeps_index() {
 #[test]
 fn atomic_writes_leave_no_tmp_or_lock_residue() {
     let home = tmp_home("no-tmp");
-    save_last_search_with_tokens(&home, &[row("aaa1", "tok")], "kw", "").unwrap();
+    save_last_search_with_tokens(&home, &[row("aaa1", "tok")], "kw", "tagA").unwrap();
     save_search_tokens(&home, &[row("bbb2", "tok2")]).unwrap();
     save_single_token_with_meta(&home, "ccc3", "tok3", "pc_search", "tagA").unwrap();
     clear_last_search(&home).unwrap();
@@ -388,7 +388,7 @@ fn select_cached_token_follows_three_tag_rules() {
 }
 
 #[test]
-fn build_note_feed_url_defaults_source_and_only_concatenates() {
+fn build_note_feed_url_defaults_source_and_encodes_parameters() {
     assert_eq!(
         build_note_feed_url("abc", "TOK", ""),
         "https://www.xiaohongshu.com/explore/abc?xsec_token=TOK&xsec_source=pc_search"
@@ -397,10 +397,37 @@ fn build_note_feed_url_defaults_source_and_only_concatenates() {
         build_note_feed_url("abc", "TOK", "pc_feed"),
         "https://www.xiaohongshu.com/explore/abc?xsec_token=TOK&xsec_source=pc_feed"
     );
-    // 本函数只拼接，非法 source 的校验在 CLI 入口（退 2）。
+    // 非法 source 的字符集校验在 CLI 入口（退 2）；本函数只编码不拒绝。
     assert_eq!(
         build_note_feed_url("abc", "TOK", "bad-source"),
         "https://www.xiaohongshu.com/explore/abc?xsec_token=TOK&xsec_source=bad-source"
+    );
+    // 合法裸 note_id 不被改动
+    let id = "68abc1234567890abcdef123456";
+    assert_eq!(
+        build_note_feed_url(id, "TOK", "pc_search"),
+        format!("https://www.xiaohongshu.com/explore/{id}?xsec_token=TOK&xsec_source=pc_search")
+    );
+    // 参数注入：token 里的 `&xsec_source=` 被编码，整个 URL 里 `xsec_source=` 只出现一次
+    let injected = build_note_feed_url("abc", "a&xsec_source=pc_feed", "pc_search");
+    assert_eq!(
+        injected,
+        "https://www.xiaohongshu.com/explore/abc?xsec_token=a%26xsec_source%3Dpc_feed&xsec_source=pc_search"
+    );
+    assert_eq!(
+        injected.matches("xsec_source=").count(),
+        1,
+        "xsec_source= 只能出现一次: {injected}"
+    );
+    // source 含空格与 # 被编码
+    assert_eq!(
+        build_note_feed_url("abc", "TOK", "pc search#frag"),
+        "https://www.xiaohongshu.com/explore/abc?xsec_token=TOK&xsec_source=pc%20search%23frag"
+    );
+    // 其余保留字符：`?` `%` `+` 与 `=` 同样编码
+    assert_eq!(
+        build_note_feed_url("abc", "a?b%c+d=e", "pc_search"),
+        "https://www.xiaohongshu.com/explore/abc?xsec_token=a%3Fb%25c%2Bd%3De&xsec_source=pc_search"
     );
 }
 
@@ -460,3 +487,23 @@ fn save_with_meta_records_account_tag_and_source() {
     assert!(raw["notes"]["ccc3"].get("account_tag").is_none(), "空 tag 跳过序列化");
     let _ = std::fs::remove_dir_all(&home);
 }
+#[test]
+fn account_tag_of_cookies_matches_sha1_first_8_hex_vectors() {
+    // 期望值由 node `crypto.createHash('sha1').update(v).digest('hex').slice(0, 8)` 独立算出，
+    // 写死常量保证跨 rustc / 跨工具链稳定（DefaultHasher 做不到）。
+    for (value, expected) in [
+        ("session-a", "ec9f7e02"),
+        ("session-b", "a683c944"),
+        ("abc", "a9993e36"),
+        ("abd", "cb4cc28d"),
+        ("zzz", "40fa37ec"),
+    ] {
+        let tag = account_tag_of_cookies(&[cookie("web_session", value)]);
+        assert_eq!(tag, expected, "web_session={value} 的 SHA-1 前 8 hex 必须是 {expected}");
+        assert_eq!(tag.len(), 8);
+        assert!(tag.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
+    // a1 回退路径同样走 SHA-1：zzz → 40fa37ec
+    assert_eq!(account_tag_of_cookies(&[cookie("a1", "zzz")]), "40fa37ec");
+}
+

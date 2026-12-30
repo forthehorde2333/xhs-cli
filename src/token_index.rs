@@ -6,15 +6,14 @@
 //! Task 7 追加：`last_search.json` 序号快照（最多 50 条）、账号 tag 隔离、
 //! 统一原子写（临时文件 + rename，任何失败分支都清理自己的临时文件）与旧签名的兄弟函数。
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
-use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
 
 use crate::api::SearchRow;
 use crate::config::CookiePair;
@@ -323,8 +322,9 @@ pub fn lookup_token_fresh(home_root: &Path, note_id: &str, max_age_ms: i64) -> O
     }
 }
 
-/// 账号 tag：cookie `web_session`（缺或空值回退 `a1`）哈希前 8 位小写十六进制；皆空为 `""`。
-/// P0 不引 `sha1` crate：用 `DefaultHasher` 64 位输出取低 32 位（Ruling-14）。
+/// 账号 tag：cookie `web_session`（缺或空值回退 `a1`）的 SHA-1 前 8 位小写十六进制；皆空为 `""`。
+/// 不存原始 `web_session` 凭证；`sha1` 已在 `Cargo.toml` 依赖中（`src/creator.rs` / `src/login.rs` 已在用），
+/// 取 SHA-1 前 4 字节 → 8 位小写十六进制，跨 rustc 版本稳定（Spec §12.2 L1817 / §3 L330）。
 pub fn account_tag_of_cookies(cookies: &[CookiePair]) -> String {
     let pick = |name: &str| -> &str {
         cookies
@@ -334,14 +334,14 @@ pub fn account_tag_of_cookies(cookies: &[CookiePair]) -> String {
             .unwrap_or("")
     };
     let web_session = pick("web_session");
+    // Spec §12.2 L1817 授权：`web_session` 缺失时回退 `a1`；`a1` 是设备级 cookie，
+    // 隔离强度弱于 `web_session`，仅在无 `web_session` 时启用。
     let value = if web_session.is_empty() { pick("a1") } else { web_session };
     if value.is_empty() {
         return String::new();
     }
-    let mut hasher = DefaultHasher::new();
-    value.hash(&mut hasher);
-    let low = (hasher.finish() & 0xffff_ffff) as u32;
-    format!("{low:08x}")
+    let digest = Sha1::digest(value.as_bytes());
+    format!("{:02x}{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2], digest[3])
 }
 
 /// 当前会话的账号 tag（`session.cookies`）。
@@ -351,6 +351,12 @@ pub fn current_account_tag(session: &Session) -> String {
 
 /// 选缓存 token，三条规则：tag 非空且等于 current → 采用；tag 为空（旧缓存）→ 兼容采用；
 /// tag 非空且不等 → 一律不选。`source` 为空兜底 `pc_search`。
+///
+/// 与 `note_target::expand_ordinal` 的空 tag 语义**故意不同**：
+/// - 缓存路径（本函数）对旧格式条目兼容：升级前写入的条目没有 `account_tag` 字段，
+///   若把空 tag 判为拒绝，升级后所有历史 token 立即失效。
+/// - 序号展开路径 fail-closed：`last_search.json` 里的 token 是本次搜索刚拿到的，没有历史包袱，
+///   无主快照宁可拒绝也不跨账号混用。
 pub fn select_cached_token(
     map: &BTreeMap<String, TokenEntry>,
     note_id: &str,
@@ -373,10 +379,33 @@ pub fn select_cached_token(
     Some((token.to_string(), source.to_string()))
 }
 
-/// 拼笔记详情 URL（`source` 空兜底 `pc_search`）。本函数只拼接，非法 `xsec_source` 的校验在 CLI 入口。
+/// 百分号编码：保留 RFC 3986 unreserved（`A-Za-z0-9-._~`），其余字节一律 `%XX` 大写十六进制。
+/// 覆盖 `&` `=` `#` `?` `%` 空格 `+` 等，杜绝查询参数注入。
+fn percent_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.as_bytes() {
+        let c = *b as char;
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~') {
+            out.push(c);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{b:02X}"));
+        }
+    }
+    out
+}
+
+/// 拼笔记详情 URL（`source` 空兜底 `pc_search`）。
+/// 三个参数都做百分号编码，token / source 里的 `&` `=` `#` `?` `%` 空格 `+` 无法注入额外查询参数。
+/// 字符集白名单校验（`xsec_source` 只允许 `[A-Za-z0-9_]`）仍留在 CLI 入口，本函数只编码不拒绝。
 pub fn build_note_feed_url(note_id: &str, token: &str, source: &str) -> String {
     let source = if source.trim().is_empty() { INDEX_SOURCE } else { source };
-    format!("https://www.xiaohongshu.com/explore/{note_id}?xsec_token={token}&xsec_source={source}")
+    format!(
+        "https://www.xiaohongshu.com/explore/{}?xsec_token={}&xsec_source={}",
+        percent_encode(note_id),
+        percent_encode(token),
+        percent_encode(source)
+    )
 }
 
 /// 由最终展示列表构造快照条目：过滤空 id、按首次出现去重、rank 从 1 连续编号、最多 50 条。
@@ -404,12 +433,19 @@ fn build_last_search_items(rows: &[SearchRow]) -> Vec<LastSearchItem> {
 
 /// 写序号快照并在**同一把 `xsec_index.lock` 临界区**内合并 token 到 `xsec_index.json`。
 /// 锁获取失败只打 warning 并退化为直接写空状态文件，绝不阻塞联网搜索。
+/// `account_tag` 为空（trim 后）时**拒绝写入**：无主快照无法做跨账号校验，从写入侧消灭。
 pub fn save_last_search_with_tokens(
     home_root: &Path,
     rows: &[crate::api::search::SearchRow],
     query: &str,
     account_tag: &str,
 ) -> Result<(), String> {
+    if account_tag.trim().is_empty() {
+        return Err(
+            "缺少账号标识，拒绝写入序号快照以避免跨账号混用（请先登录，或改用完整 URL / note_id）"
+                .to_string(),
+        );
+    }
     let now = crate::state::now_ms() as i64;
     let snap = LastSearch {
         updated_at_ms: now,
