@@ -1,6 +1,7 @@
 //! 业务接口（搜索 / 详情 / 评论 / 当前用户）与 JSON 映射。
 
 pub mod comment;
+pub mod drift;
 pub mod feed;
 pub mod search;
 

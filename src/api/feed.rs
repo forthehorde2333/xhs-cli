@@ -189,6 +189,20 @@ pub async fn get_note_typed(s: &mut Session, url: &str) -> Result<Note, crate::e
     let parsed = parse_note_url(url);
     let body = feed_body(&parsed.note_id, &parsed.xsec_source, &parsed.xsec_token);
     let v = crate::http::post_api_typed(s, FEED_API, &body).await?;
+    // 结构漂移防线：字段改名同样返回 200 + success:true，绝不能当作空笔记静默成功（§32.3，退 1）。
+    let drift = super::drift::detect_feed_drift(&v);
+    if !drift.is_empty() {
+        return Err(ApiError {
+            kind: ErrorKind::Business,
+            code: v.get("code").and_then(Value::as_i64),
+            message: format!(
+                "detail: 响应结构异常（疑似平台字段变更或接口漂移，不能当作空笔记处理）：{}。请更新 xhs-cli 版本或提交 issue 附带该提示（无需发送 Cookie）",
+                drift.join("；")
+            ),
+            verify_type: None,
+            verify_uuid: None,
+        });
+    }
     map_note(&v).ok_or_else(|| ApiError {
         kind: ErrorKind::Business,
         code: v.get("code").and_then(|c| c.as_i64()),

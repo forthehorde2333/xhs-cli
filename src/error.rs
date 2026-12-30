@@ -70,11 +70,22 @@ pub fn classify_response(status: u16, body: &str, headers: &[(String, String)]) 
                 verify_uuid: None,
             });
         }
-        if code == Some(300012) || code == Some(300015) {
-            return Err(risk_err(
+        // §18.2：按码区分固定中文文案，绝不回显服务端 msg（300011 的「请稍后重启试试」属诱导重试措辞，
+        // 上游 issue #877 有「仅浏览先收到警告、继续使用后被封 3 天」的真实案例）。
+        let risk_msg = match code {
+            Some(300011) => Some(
+                "触发小红书账号异常风控预警（code 300011 Account abnormal）。这是账号级安全限制信号（App 内正常也可能被限制 Web 接口）；请立即停止所有自动化调用与重试，打开官方 App 查看系统通知，人工冷却或通过官方渠道处理，切勿换号绕封",
+            ),
+            Some(300013) => Some(
+                "触发访问频次异常风控（code 300013）。请立即停止请求并长时间冷却（至少数十分钟以上），切勿立即重试",
+            ),
+            Some(300012 | 300015) => Some(
                 "触发小红书 IP/签名风控拦截（code 300012/300015）。请停止请求并稍后重试",
-                headers,
-            ).tap_code(code));
+            ),
+            _ => None,
+        };
+        if let Some(msg) = risk_msg {
+            return Err(risk_err(msg, headers).tap_code(code));
         }
         let success = v.get("success").and_then(|s| s.as_bool());
         let is_err_status = matches!(v.get("status").and_then(|s| s.as_str()), Some("error" | "fail" | "failed"));
