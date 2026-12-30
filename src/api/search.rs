@@ -200,7 +200,17 @@ pub struct SearchPagesOutcome {
     pub business_requests: u32,
     pub warnings: Vec<String>,
     /// 中断时的退出码（风控 5、登录失效 3、业务错误 1）；未中断为 `None`。
+    ///
+    /// **硬约束**：非 `None` 时调用方**必须优先**按中断收尾，**禁止**再走零结果（退 4）
+    /// 与 `suggests` 分支（否则风控 / 登录失效 / 结构漂移会被伪装成「没搜到」）。
     pub abort_exit_code: Option<i32>,
+    /// 中断时的原始错误；非 `None` 时调用方**必须优先**按它收尾，**不得**再走零结果（退 4）
+    /// 与 `suggests` 分支。
+    ///
+    /// 与 [`Self::abort_exit_code`] 同源（后者即 `exit_code_of` 的结果），保留原始 `ApiError`
+    /// 是为了让旧入口 [`search_notes_typed`] 能原样向上抛、让 MCP 的 `record_result`
+    /// 收到 `Err(RiskBlocked)` 触发熔断。
+    pub abort_error: Option<crate::error::ApiError>,
     /// 最后一页 `data.items` 显式为空数组（真零结果信号）。
     pub last_page_explicit_empty: bool,
     /// 出现过「原始页非空但过滤后为空」（非笔记卡片）的页。
@@ -326,6 +336,10 @@ pub async fn search_notes_with_opts(
                         return Err(e);
                     }
                     out.abort_exit_code = Some(exit_code_of(&e));
+                    // `ApiError` 派生 `Clone`：先留一份原始错误给调用方（`search_notes_typed`
+                    // 要原样向上抛，MCP 的 `record_result` 靠 `Err(RiskBlocked)` 触发熔断），
+                    // 下面拼 warning 仍用 `e.message`。
+                    out.abort_error = Some(e.clone());
                     out.partial = true;
                     out.warnings.push(format!(
                         "第 {page} 页搜索中断，已保留前 {} 页结果：{}",
@@ -335,11 +349,48 @@ pub async fn search_notes_with_opts(
                     return Ok(out);
                 }
             };
+        // 必须在自增**前**捕获：下面结构缺失分支要靠它判断「第 1 页 → 直接 Err」。
+        let first_page = out.pages_fetched == 0;
         out.pages_fetched += 1;
         has_more = more;
         let raw_len = parse_search_raw_count(&v);
         let raw_items = filtered_items(&v);
         prev_raw_non_empty = raw_len > 0;
+        // I1 / fix round 2：只有 `data.items` **确实是数组**且长度为 0 才算「显式空页」（真零结果信号）。
+        //
+        // 其余形态（`data` 缺失 / 非对象 / 空对象、`items` 键缺失、`items` 非数组）在能到达这里时
+        // **必然是成功信封**（`src/http.rs` 的 `classify_response` 已把 `code != 0` / `success == false` /
+        // `status` 为 error|fail|failed 全部拦成 `Err`），因此它们是**真结构漂移**，不是业务错误：
+        // 构造 `Business` 错误走与风控/登录失效完全同构的中断路径 —— 第 1 页直接 `Err`（退 1），
+        // 第 2 页起保留已抓 rows + `abort_error` + `abort_exit_code = Some(1)` + `partial = true`。
+        // `search_notes_typed` 的 C1 委托体会把 `abort_error` 抛成 `Err` → CLI 退 1，
+        // **绝不退 4、绝不发 suggests**。
+        let items_is_array = v
+            .get("data")
+            .and_then(|d| d.get("items"))
+            .is_some_and(|i| i.is_array());
+        if raw_len == 0 && !items_is_array {
+            let e = crate::error::ApiError {
+                kind: ErrorKind::Business,
+                code: v.get("code").and_then(Value::as_i64),
+                message: format!(
+                    "search: 第 {page} 页响应结构异常（data.items 缺失或不是数组，疑似平台搜索字段变更，未按零结果处理）"
+                ),
+                verify_type: None,
+                verify_uuid: None,
+            };
+            if first_page {
+                return Err(e);
+            }
+            out.abort_exit_code = Some(exit_code_of(&e));
+            out.abort_error = Some(e.clone());
+            out.partial = true;
+            out.warnings.push(format!(
+                "第 {page} 页 data.items 缺失或不是数组，未按零结果处理：{}",
+                crate::sanitize::sanitize_single_line(&e.message)
+            ));
+            return Ok(out);
+        }
         if raw_len == 0 {
             out.last_page_explicit_empty = true;
         } else if raw_items.is_empty() {
@@ -390,18 +441,27 @@ pub async fn search_notes_with_opts(
 /// 搜索笔记（typed 版）：保留风控/登录失效 ApiError 类型，供 MCP 等需要熔断判定的只读调用使用。
 ///
 /// 签名不变，内部委托给 [`search_notes_with_opts`] 的默认参数（§28.3 L2806）。
+///
+/// **任何页失败都向上抛 `Err`**（含第 2 页起的风控 / 登录失效 / 结构漂移），让旧调用点
+/// `src/cli.rs` 与 `src/mcp.rs` 零改动即恢复旧行为：CLI 按 `exit_code_of` 退 5 / 3 / 1，
+/// MCP 的 `record_result` 收到 `Err(RiskBlocked)` 触发熔断。**绝不**把中断伪装成
+/// `Ok(vec![])`（零结果退 4）。需要部分结果的 Task 6 新入口请直接用
+/// [`search_notes_with_opts`] 并自行检查 [`SearchPagesOutcome::abort_error`]。
 pub async fn search_notes_typed(
     s: &mut Session,
     keyword: &str,
     count: usize,
 ) -> Result<Vec<SearchRow>, crate::error::ApiError> {
-    search_notes_with_opts(
+    let out = search_notes_with_opts(
         s,
         keyword,
         count,
         &SearchFilterOpts::default(),
         &LocalFilterOpts::default(),
     )
-    .await
-    .map(|o| o.rows)
+    .await?;
+    match out.abort_error {
+        Some(e) => Err(e),
+        None => Ok(out.rows),
+    }
 }

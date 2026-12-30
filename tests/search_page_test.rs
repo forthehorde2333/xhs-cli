@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use xhs_cli::api::search::{
     MAX_SEARCH_PAGES, MAX_TOTAL_SEARCH_REQUESTS, SearchFilterOpts, SearchPagesOutcome,
-    SearchRow, parse_search_raw_count, search_notes_page_typed, search_notes_with_opts,
+    SearchRow, parse_search_raw_count, search_notes_page_typed, search_notes_typed,
+    search_notes_with_opts,
 };
 use xhs_cli::error::ErrorKind;
 use xhs_cli::search_extra::{LocalFilterOpts, author_group_key, is_valid_note_search_item};
@@ -79,6 +80,16 @@ impl SearchMock {
         self.search_reqs()
             .iter()
             .filter(|r| r.method == "POST")
+            .count()
+    }
+
+    /// 除搜索接口与 `/api/sec/v1/ds` 之外的请求数（`suggests` 等必须为 0）。
+    fn other_request_count(&self) -> usize {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| !r.path.starts_with(SEARCH_PATH) && !r.path.contains("/api/sec/v1/ds"))
             .count()
     }
 
@@ -778,6 +789,305 @@ async fn drift_on_second_page_keeps_rows_and_aborts_with_exit_1() {
     assert_eq!(mock.search_post_count(), 2, "漂移后不得再翻页");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// ---------- C1：search_notes_typed 任何页失败都向上抛（防风控伪装成零结果） ----------
+
+#[tokio::test]
+async fn typed_risk_blocked_on_second_page_returns_err_exit_5() {
+    let _lock = ENV_LOCK.lock().await;
+    let mock = spawn_search_mock(|seq, _body| {
+        if seq == 0 {
+            (200, page_body(full_page("p0", 10), json!(true)), vec![])
+        } else {
+            (
+                461,
+                r#"{"success":false,"code":300012,"msg":"risk"}"#.to_string(),
+                vec![
+                    ("verifytype".to_string(), "60".to_string()),
+                    ("verifyuuid".to_string(), "s-1".to_string()),
+                ],
+            )
+        }
+    });
+    let _guard = install_env(&mock.base_url);
+    let (mut s, home) = mock_session("typed-risk-2nd");
+
+    let err = search_notes_typed(&mut s, "咖啡", 100)
+        .await
+        .expect_err("第 2 页风控必须向上抛 Err，旧调用点零改动即恢复熔断");
+    assert_eq!(err.kind, ErrorKind::RiskBlocked);
+    assert_eq!(xhs_cli::error::exit_code_of(&err), 5);
+    assert_eq!(mock.search_post_count(), 2, "风控后不得重试");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn typed_login_expired_on_second_page_returns_err_exit_3() {
+    let _lock = ENV_LOCK.lock().await;
+    let mock = spawn_search_mock(|seq, _body| {
+        if seq == 0 {
+            (200, page_body(full_page("p0", 10), json!(true)), vec![])
+        } else {
+            (200, r#"{"success":false,"code":-100,"msg":"login"}"#.to_string(), vec![])
+        }
+    });
+    let _guard = install_env(&mock.base_url);
+    let (mut s, home) = mock_session("typed-login-2nd");
+
+    let err = search_notes_typed(&mut s, "咖啡", 100)
+        .await
+        .expect_err("第 2 页登录失效必须向上抛 Err");
+    assert!(
+        matches!(err.kind, ErrorKind::LoginExpired | ErrorKind::NotLoggedIn),
+        "必须是登录类错误: {:?}",
+        err.kind
+    );
+    assert_eq!(xhs_cli::error::exit_code_of(&err), 3);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn typed_drift_on_second_page_returns_err_exit_1() {
+    let _lock = ENV_LOCK.lock().await;
+    // 真漂移形态：items 是数组但过半元素既无 id 也无 note_card（detect_search_drift 会报）。
+    let drift_items: Vec<Value> = (0..6).map(|i| json!({"junk": format!("x{i}")})).collect();
+    let mock = spawn_search_mock(move |seq, _body| {
+        if seq == 0 {
+            (200, page_body(full_page("p0", 10), json!(true)), vec![])
+        } else {
+            (200, page_body(drift_items.clone(), json!(true)), vec![])
+        }
+    });
+    let _guard = install_env(&mock.base_url);
+    let (mut s, home) = mock_session("typed-drift-2nd");
+
+    let err = search_notes_typed(&mut s, "咖啡", 100)
+        .await
+        .expect_err("第 2 页结构漂移必须向上抛 Err，绝不退 4");
+    assert_eq!(err.kind, ErrorKind::Business);
+    assert_eq!(xhs_cli::error::exit_code_of(&err), 1);
+    assert!(err.message.contains("响应结构异常"), "消息要点明结构异常: {}", err.message);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn typed_empty_rows_then_risk_on_second_page_is_err_not_empty_ok() {
+    let _lock = ENV_LOCK.lock().await;
+    // 第 1 页整页 hot_query（rows 为空但 raw_len>0）+ 第 2 页风控：
+    // 绝不能退化成 Ok(vec![])（那会被 CLI 当零结果退 4）。
+    let mock = spawn_search_mock(|seq, _body| {
+        if seq == 0 {
+            let hot: Vec<Value> = (0..3)
+                .map(|i| json!({"model_type": "hot_query", "id": format!("h{i}"), "note_card": {"display_title": "热搜"}}))
+                .collect();
+            (200, page_body(hot, json!(true)), vec![])
+        } else {
+            (
+                461,
+                r#"{"success":false,"code":300012,"msg":"risk"}"#.to_string(),
+                vec![("verifytype".to_string(), "60".to_string())],
+            )
+        }
+    });
+    let _guard = install_env(&mock.base_url);
+    let (mut s, home) = mock_session("typed-empty-then-risk");
+
+    let err = search_notes_typed(&mut s, "咖啡", 10)
+        .await
+        .expect_err("rows 为空 + 第 2 页风控必须是 Err，不是 Ok(vec![])");
+    assert_eq!(err.kind, ErrorKind::RiskBlocked);
+    assert_eq!(xhs_cli::error::exit_code_of(&err), 5);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn with_opts_risk_on_second_page_keeps_rows_and_sets_abort_error() {
+    let _lock = ENV_LOCK.lock().await;
+    let mock = spawn_search_mock(|seq, _body| {
+        if seq == 0 {
+            (200, page_body(full_page("p0", 10), json!(true)), vec![])
+        } else {
+            (
+                461,
+                r#"{"success":false,"code":300012,"msg":"risk"}"#.to_string(),
+                vec![("verifytype".to_string(), "60".to_string())],
+            )
+        }
+    });
+    let _guard = install_env(&mock.base_url);
+    let (mut s, home) = mock_session("opts-abort-error");
+
+    let outcome = search_notes_with_opts(
+        &mut s,
+        "咖啡",
+        100,
+        &SearchFilterOpts::default(),
+        &default_local(),
+    )
+    .await
+    .expect("Task 6 入口仍要拿到部分结果：必须 Ok");
+
+    assert_eq!(outcome.rows.len(), 20, "已抓 rows 必须保留");
+    assert!(outcome.partial, "partial 必须为 true");
+    assert_eq!(outcome.abort_exit_code, Some(5));
+    let e = outcome.abort_error.as_ref().expect("abort_error 必须非 None");
+    assert_eq!(e.kind, ErrorKind::RiskBlocked);
+    assert_eq!(xhs_cli::error::exit_code_of(e), 5, "abort_exit_code 与 abort_error 同源");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+// ---------- I1 / fix round 2：结构缺失 = 真结构漂移（Business 退 1，绝不退 4、绝不发 suggests） ----------
+
+/// 三种「取不到数组」形态（都带成功信封，`classify_response` 放行 → 真结构漂移）。
+fn i1_broken_shapes() -> [(&'static str, String); 3] {
+    [
+        (
+            "items 是对象",
+            json!({"success": true, "code": 0, "data": {"has_more": true, "items": {"a": 1}}}).to_string(),
+        ),
+        (
+            "items 是字符串",
+            json!({"success": true, "code": 0, "data": {"has_more": true, "items": "oops"}}).to_string(),
+        ),
+        ("data 整体缺失", json!({"success": true, "code": 0}).to_string()),
+    ]
+}
+
+#[tokio::test]
+async fn first_page_items_not_array_returns_err_business_exit_1() {
+    for (tag, body) in i1_broken_shapes() {
+        let _lock = ENV_LOCK.lock().await;
+        let mock = spawn_search_mock(move |_seq, _b| (200, body.clone(), vec![]));
+        let _guard = install_env(&mock.base_url);
+        let (mut s, home) = mock_session("i1-first-page");
+
+        // `search_notes_with_opts`：第 1 页结构缺失 → pages_fetched == 0 → 直接 Err（退 1）。
+        let err = search_notes_with_opts(
+            &mut s,
+            "咖啡",
+            10,
+            &SearchFilterOpts::default(),
+            &default_local(),
+        )
+        .await
+        .expect_err("{tag}：第 1 页结构缺失必须直接 Err");
+        assert_eq!(err.kind, ErrorKind::Business, "{tag}");
+        assert_eq!(xhs_cli::error::exit_code_of(&err), 1, "{tag}：退 1，绝不退 4");
+        assert!(err.message.contains("响应结构异常"), "{tag}：{err:?}");
+
+        // `search_notes_typed`（旧入口）同样必须 Err。
+        let err2 = search_notes_typed(&mut s, "咖啡", 10)
+            .await
+            .expect_err("{tag}：search_notes_typed 必须 Err");
+        assert_eq!(err2.kind, ErrorKind::Business, "{tag}");
+        assert_eq!(xhs_cli::error::exit_code_of(&err2), 1, "{tag}");
+
+        assert_eq!(mock.search_post_count(), 2, "{tag}：两次调用各恰好 1 次 POST");
+        assert_eq!(mock.other_request_count(), 0, "{tag}：绝不发 suggests");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[tokio::test]
+async fn second_page_items_not_array_keeps_rows_and_aborts_with_exit_1() {
+    let _lock = ENV_LOCK.lock().await;
+    let broken = json!({"success": true, "code": 0, "data": {"has_more": true, "items": {"a": 1}}}).to_string();
+    let mock = spawn_search_mock(move |seq, _b| {
+        if seq == 0 {
+            (200, page_body(full_page("p0", 10), json!(true)), vec![])
+        } else {
+            (200, broken.clone(), vec![])
+        }
+    });
+    let _guard = install_env(&mock.base_url);
+    let (mut s, home) = mock_session("i1-second-page");
+
+    let outcome = search_notes_with_opts(
+        &mut s,
+        "咖啡",
+        100,
+        &SearchFilterOpts::default(),
+        &default_local(),
+    )
+    .await
+    .expect("第 2 页结构缺失保留已抓 rows 并 Ok");
+
+    assert_eq!(outcome.rows.len(), 20, "必须保留第 1 页");
+    assert!(outcome.partial);
+    assert_eq!(outcome.abort_exit_code, Some(1), "退 1，绝不退 4");
+    let e = outcome.abort_error.as_ref().expect("abort_error 必须非 None");
+    assert_eq!(e.kind, ErrorKind::Business);
+    assert!(
+        !outcome.last_page_explicit_empty,
+        "结构缺失绝不能标记为显式空页（否则退 4）"
+    );
+    assert!(
+        outcome.warnings.iter().any(|w| w.contains("data.items")),
+        "warning 必须点明 data.items: {:?}",
+        outcome.warnings
+    );
+    assert_eq!(mock.search_post_count(), 2, "结构缺失后不得再翻页");
+    assert_eq!(mock.other_request_count(), 0, "绝不发 suggests");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn typed_second_page_items_not_array_returns_err_exit_1() {
+    let _lock = ENV_LOCK.lock().await;
+    let broken = json!({"success": true, "code": 0, "data": {"has_more": true, "items": {"a": 1}}}).to_string();
+    let mock = spawn_search_mock(move |seq, _b| {
+        if seq == 0 {
+            (200, page_body(full_page("p0", 10), json!(true)), vec![])
+        } else {
+            (200, broken.clone(), vec![])
+        }
+    });
+    let _guard = install_env(&mock.base_url);
+    let (mut s, home) = mock_session("i1-typed-second");
+
+    let err = search_notes_typed(&mut s, "咖啡", 100)
+        .await
+        .expect_err("第 2 页结构缺失必须向上抛 Err");
+    assert_eq!(err.kind, ErrorKind::Business);
+    assert_eq!(xhs_cli::error::exit_code_of(&err), 1, "退 1，绝不退 4");
+    assert_eq!(mock.other_request_count(), 0, "绝不发 suggests");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn first_page_empty_items_array_is_still_ok_zero_result() {
+    let _lock = ENV_LOCK.lock().await;
+    let mock = spawn_search_mock(|_seq, _b| (200, page_body(Vec::new(), json!(false)), vec![]));
+    let _guard = install_env(&mock.base_url);
+    let (mut s, home) = mock_session("i1-real-empty");
+
+    // 真零结果：正常退 4 语义不受影响。
+    let rows = search_notes_typed(&mut s, "咖啡", 10)
+        .await
+        .expect("items: [] 是真零结果，必须 Ok");
+    assert!(rows.is_empty());
+
+    let outcome = search_notes_with_opts(
+        &mut s,
+        "咖啡",
+        10,
+        &SearchFilterOpts::default(),
+        &default_local(),
+    )
+    .await
+    .expect("应 Ok");
+    assert!(outcome.last_page_explicit_empty, "items: [] 仍是真零结果信号");
+    assert!(!outcome.partial, "显式空数组不算中断");
+    assert!(outcome.abort_error.is_none(), "零结果不得有 abort_error");
+    assert!(outcome.abort_exit_code.is_none(), "零结果不得有 abort_exit_code");
+    assert!(
+        !outcome.warnings.iter().any(|w| w.contains("data.items")),
+        "显式空数组不得推结构缺失 warning: {:?}",
+        outcome.warnings
+    );
+    assert_eq!(mock.other_request_count(), 0);
+    let _ = std::fs::remove_dir_all(&home);
+}
 // ---------- 本地二次过滤 ----------
 
 #[tokio::test]
@@ -994,6 +1304,7 @@ fn search_pages_outcome_default_is_all_empty() {
     assert_eq!(o.business_requests, 0);
     assert!(o.warnings.is_empty());
     assert_eq!(o.abort_exit_code, None);
+    assert!(o.abort_error.is_none(), "未中断时 abort_error 必须是 None");
     assert!(!o.last_page_explicit_empty);
     assert!(!o.saw_non_note_or_empty_items);
 }
