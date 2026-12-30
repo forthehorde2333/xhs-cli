@@ -1,4 +1,6 @@
-use xhs_cli::cli::{FetchNoteOptions, cmd_check, cmd_fetch, cmd_fetch_note, cmd_search, selftest};
+use xhs_cli::cli::{
+    FetchNoteOptions, cmd_check, cmd_fetch_note, cmd_fetch_with_opts, cmd_search, selftest,
+};
 use xhs_cli::cli_args::{ParsedArgs, parse_args};
 use xhs_cli::interact_api::{comment_payload, comment_like_payload, delete_comment_payload, exec_write_post, note_fav_payload, note_like_payload};
 use xhs_cli::error::{exit_code_of};
@@ -56,6 +58,19 @@ async fn main() {
 
 async fn cmd_search_args(env: Option<&str>, rest: &[String]) -> i32 {
     let Some(p) = parse_or_report(rest, &xhs_cli::cli_args::SEARCH_SPEC, false) else { return 2; };
+    // Spec §21 参数语义层：build_session 之前的 0 网络纯函数校验（未接线 flag 与跨参数互斥）。
+    // 必须接线：SEARCH_SPEC 扩写后 --quality/--fields/--max-per-author/--unique-authors 已能通过
+    // parse_args，不校验就会被静默忽略（违反 Ruling-6「绝不静默忽略」）。
+    if let Err(e) = xhs_cli::semantic_args::validate_semantic_args("search", &p) {
+        eprintln!("{e}");
+        return 2;
+    }
+    // Spec §73.2 强制预检：--location city/nearby 缺经纬度等组合在此退 2，0 网络。
+    // opts 由 Task 5 的 search_notes_with_opts 消费，本批仅校验不改 cmd_search 签名。
+    if let Err(e) = xhs_cli::search_extra::parse_search_filters(&p) {
+        eprintln!("{e}");
+        return 2;
+    }
     let Some(keyword) = p.positionals.first().filter(|s| !s.is_empty()) else {
         eprintln!("用法: xhs-cli search \"<关键词>\" [条数]");
         return 2;
@@ -72,6 +87,12 @@ async fn cmd_search_args(env: Option<&str>, rest: &[String]) -> i32 {
 
 async fn cmd_fetch_unified(env: Option<&str>, rest: &[String]) -> i32 {
     let Some(p) = parse_or_report(rest, &xhs_cli::cli_args::FETCH_SPEC, false) else { return 2; };
+    // Spec §21 参数语义层：拒绝 obsidian/summary/live-photos/video/fields 等本批未接线 flag，
+    // 避免 FETCH_SPEC 扩写后这些 flag 能通过 parse_args 却被静默忽略（Ruling-6）。
+    if let Err(e) = xhs_cli::semantic_args::validate_semantic_args("fetch", &p) {
+        eprintln!("{e}");
+        return 2;
+    }
     if !p.values_of("note").is_empty() {
         if !p.positionals.is_empty() || p.value("picks").is_some() {
             eprintln!("参数冲突：--note 模式不能与 <目录> 或 --picks 混用");
@@ -96,7 +117,10 @@ async fn cmd_fetch_unified(env: Option<&str>, rest: &[String]) -> i32 {
         eprintln!("用法: xhs-cli fetch <目录> --picks 1,3,5");
         return 2;
     }
-    cmd_fetch(env, &p.positionals[0], p.value("picks").unwrap_or("")).await
+    // Spec §23.3 L2473：目录模式必须带 --images 才下图。
+    // cmd_fetch 旧签名保留（内部委托 images=true）以保护既有风控用例，
+    // 目录模式改走兄弟函数 cmd_fetch_with_opts 按 --images 条件化。
+    cmd_fetch_with_opts(env, &p.positionals[0], p.value("picks").unwrap_or(""), p.flag("images")).await
 }
 
 async fn cmd_doctor_args(env: Option<&str>, rest: &[String]) -> i32 {
