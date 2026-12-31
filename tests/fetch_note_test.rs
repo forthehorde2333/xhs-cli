@@ -2203,3 +2203,53 @@ fn fix1_c8_html_71_3_extra_branches_and_get_counts() {
     assert!(!home.join("e4").join("note.json").exists());
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// ================= Wave 6 Task 11 fix round 2 回归测试 =================
+
+#[test]
+fn fetch_non_html_feed_body_defaults_to_pc_search_and_source_flag_overrides() {
+    let home = tmp_home("fix2_source");
+    write_valid_cookies(&home);
+    let mock = spawn_routed_mock();
+    let _ = mock.base_url;
+    let r1 = run_fetch(&home, &["--note", "68abc123", "--token", "tokabc", "--out", home.join("o1").to_str().unwrap()], Some(&mock.base_url));
+    assert_eq!(r1.status.code(), Some(0), "非 HTML 正常 fetch 应退 0: {}", String::from_utf8_lossy(&r1.stderr));
+    let feed_bodies: Vec<String> = mock.requests.lock().unwrap().iter().filter(|(m, s)| m == "POST" && s.starts_with("/api/sns/web/v1/feed")).map(|(_, s)| s.clone()).collect();
+    assert_eq!(feed_bodies.len(), 1, "只应发 1 次 /feed");
+    assert!(feed_bodies[0].contains("\"xsec_source\":\"pc_search\""), "非 HTML /feed body 的 xsec_source 必须为 pc_search，实际: {}", feed_bodies[0]);
+    let r2 = run_fetch(&home, &["--note", "68abc123", "--token", "tokabc", "--source", "pc_feed", "--out", home.join("o2").to_str().unwrap()], Some(&mock.base_url));
+    assert_eq!(r2.status.code(), Some(0), "--source pc_feed 应退 0: {}", String::from_utf8_lossy(&r2.stderr));
+    let feed2: Vec<String> = mock.requests.lock().unwrap().iter().filter(|(m, s)| m == "POST" && s.starts_with("/api/sns/web/v1/feed")).map(|(_, s)| s.clone()).collect();
+    assert_eq!(feed2.len(), 2);
+    assert!(feed2[1].contains("\"xsec_source\":\"pc_feed\""), "显式 --source 应覆盖 source: {}", feed2[1]);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fetch_source_invalid_values_exit_2_with_zero_network() {
+    for bad in ["", "pc-feed", "pc feed", "x;y", &"a".repeat(33)] {
+        let home = tmp_home("fix2_bad_src");
+        let mock = spawn_routed_mock();
+        let out = run_fetch(&home, &["--note", "68abc123", "--token", "tokabc", "--source", bad], Some(&mock.base_url));
+        assert_eq!(out.status.code(), Some(2), "--source {bad:?} 应退 2: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(mock.conns.load(Ordering::SeqCst), 0, "--source {bad:?} 非法时 mock 必须 0 连接");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[test]
+fn html_shell_head_stops_at_head_close_and_does_not_scan_body_scripts() {
+    let home = tmp_home("fix2_head_cut");
+    write_valid_cookies(&home);
+    let mut html = String::from("<html><head><title>普通页</title></head><body><script>var cfg={verifyType:0};</script>");
+    html.push_str(&"x".repeat(40000));
+    html.push_str("</body></html>");
+    let mock = spawn_raw_mock(move |m, p, _| {
+        if m == "GET" && p.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], "{\"success\":true,\"data\":{\"user_id\":\"u1\"}}".into()); }
+        if m == "GET" && p.starts_with("/explore/") { (200, vec![("Content-Type".into(), "text/html".into())], html.clone()) }
+        else { (200, vec![], "{\"success\":true,\"data\":{}}".into()) }
+    });
+    let out = run_fetch(&home, &["--note", "plainredir", "--html", "--out", home.join("o").to_str().unwrap()], Some(&mock.base_url));
+    assert_eq!(out.status.code(), Some(1), "</head> 之后的 verifyType 字样不得判风控退 5，应退 1: {}", String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::remove_dir_all(&home);
+}

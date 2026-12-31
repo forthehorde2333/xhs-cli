@@ -181,6 +181,14 @@ async fn cmd_fetch_unified(env: Option<&str>, rest: &[String]) -> i32 {
         eprintln!("{e}");
         return 2;
     }
+    // --source 仅允许 1..=32 位 [A-Za-z0-9_]（Spec §12.1，0 网络预检，在 build_session 前拒绝）。
+    let source_parsed = match p.value("source") {
+        Some(raw) => match xhs_cli::cli::parse_source_value(raw) {
+            Ok(s) => Some(s),
+            Err(e) => { eprintln!("{e}"); return 2; }
+        },
+        None => None,
+    };
     // --max-roots 严格纯 ASCII 数字且 1..=20（0 网络预检，在 build_session 前拒绝）。
     let max_roots_parsed = match p.value("max-roots") {
         Some(raw) => match xhs_cli::cli::parse_max_roots_value(raw) {
@@ -219,6 +227,7 @@ async fn cmd_fetch_unified(env: Option<&str>, rest: &[String]) -> i32 {
                 obsidian: p.flag("obsidian"),
                 video: p.flag("video"),
                 max_roots: p.value("max-roots").map(str::to_string),
+                source: source_parsed.clone(),
             },
         ).await;
     }

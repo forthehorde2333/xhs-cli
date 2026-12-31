@@ -1582,7 +1582,14 @@ fn extract_target_note_from_html(html: &str, note_id: &str) -> Result<(Note, boo
             if !matches!(last_err, Some(HtmlExtractErr::IdMismatch)) { last_err = Some(HtmlExtractErr::IdMismatch); }
             continue;
         }
-        if let Some(n) = crate::api::map_note(&state) { return Ok((n, false)); }
+        if let Some(n) = crate::api::map_note(&state) {
+            // 无 noteDetailMap 的扁平 JSON：若节点里写了显式 id 且与目标不符，同样拒绝（防张冠李戴）。
+            let explicit_ok = [n_title_id(&state), n_id_field(&state)].into_iter().flatten().any(|id| id == note_id)
+                || !state_has_any_id(&state);
+            if explicit_ok { return Ok((n, false)); }
+            last_err.get_or_insert(HtmlExtractErr::IdMismatch);
+            continue;
+        }
         last_err.get_or_insert(HtmlExtractErr::NoDetailMap);
     }
     Err(last_err.unwrap_or(HtmlExtractErr::NoDetailMap))
@@ -1678,15 +1685,19 @@ async fn get_note_via_html(
         Err(extract_err) => {
             let title_lc = html_title_text(&raw.body).to_ascii_lowercase();
             let final_url_lc = full.to_ascii_lowercase();
-            let head = &raw.body[..floor_char_boundary(&raw.body, 32768)];
+            let head_raw = &raw.body[..floor_char_boundary(&raw.body, 32768)];
+            let head_lc = head_raw.to_ascii_lowercase();
+            let head_end = head_lc.find("</head>").unwrap_or(head_raw.len()).min(floor_char_boundary(head_raw, head_raw.len()));
+            let head = &head_raw[..head_end];
+            let head_lower = head.to_ascii_lowercase();
             let risk_shell = title_lc.contains("安全验证")
                 || title_lc.contains("security verification")
                 || title_lc.contains("captcha")
                 || final_url_lc.contains("website-login/captcha")
                 || final_url_lc.contains("verifyuuid=")
-                || head.contains("<meta name=\"verifytype\"")
-                || head.contains("window.__VERIFY_UUID__")
-                || head.contains("verifyType");
+                || head_lower.contains("<meta name=\"verifytype\"")
+                || head_lower.contains("window.__verify_uuid__")
+                || head_lower.contains("name=\"verifytype\"");
             if risk_shell {
                 return Err(risk_err_html("HTML 兜底未提取到目标笔记且页面外壳含平台安全验证特征，触发风控".to_string(), &raw.headers));
             }
@@ -1709,6 +1720,19 @@ async fn get_note_via_html(
             Err(business_err(detail))
         }
     }
+}
+
+fn n_title_id(v: &serde_json::Value) -> Option<String> {
+    v.get("note_id").or_else(|| v.get("noteId")).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+fn n_id_field(v: &serde_json::Value) -> Option<String> {
+    v.get("id").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+fn state_has_any_id(v: &serde_json::Value) -> bool {
+    for container in [Some(v), v.get("note"), v.get("data")].into_iter().flatten() {
+        if n_title_id(container).is_some() || n_id_field(container).is_some() { return true; }
+    }
+    false
 }
 
 fn floor_char_boundary(s: &str, idx: usize) -> usize {
@@ -1808,6 +1832,15 @@ pub struct FetchDirFlags {
     pub redact: bool,
     pub json: bool,
     pub html: bool,
+}
+
+/// 校验 --source：仅允许 1..=32 位 ASCII 字母数字或下划线 [A-Za-z0-9_]（Spec §12.1，0 网络预检）。
+pub fn parse_source_value(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 32 || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(format!("--source 仅允许 1..=32 位字母、数字或下划线 [A-Za-z0-9_]，收到: {raw:?}"));
+    }
+    Ok(s.to_string())
 }
 
 /// 解析 --max-roots：必须纯 ASCII 数字且 1..=20（拒 +3 / 3abc / 0 / 21）。
@@ -2137,6 +2170,8 @@ pub struct FetchNoteOptions {
     pub obsidian: bool,
     pub video: bool,
     pub max_roots: Option<String>,
+    /// 显式 --source（Spec §12.1）：仅允许 1..=32 位 [A-Za-z0-9_]，在 build_session 前校验。
+    pub source: Option<String>,
 }
 
 /// 对评论做本地脱敏：非空 user_id 转为 SHA-1 前 4 字节小写 hex（u_<8hex>），ip 置空。
@@ -2249,6 +2284,7 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
     let plan = comment_plan_for_flags(opts.comments, opts.all_comments, opts.replies, full_comments, max_roots, false);
     let home_root = resolve_home(env);
     // resolved: (note_id, xsec_token, xsec_source)。--html 模式允许无 token。
+    let default_source = if opts.html { "pc_feed" } else { "pc_search" };
     let mut resolved: Vec<(String, String, String)> = Vec::with_capacity(opts.targets.len());
     for target in &opts.targets {
         let trimmed = target.trim();
@@ -2256,7 +2292,11 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
         let cached = lookup_cached_token(&home_root, &cache_key);
         let explicit = if opts.targets.len() == 1 { opts.token.as_deref() } else { None };
         let url_source = if looks_like_http_url(trimmed) { query_xsec_source(trimmed) } else { None };
-        let xsec_source = url_source.unwrap_or_else(|| "pc_feed".to_string());
+        // Spec §12.1：显式 --source 最高优先；否则 URL 自带 source；再按模式缺省（非 --html 保持旧行为 pc_search，--html 兜底为 pc_feed）。
+        // 注意：纯 note_id 传 --token 时也按 §12.1 默认 pc_search（pc_feed 绝不串进非 HTML 的 /feed 请求）。
+        let xsec_source = opts.source.as_deref().map(str::to_string)
+            .or(url_source)
+            .unwrap_or_else(|| default_source.to_string());
         if opts.html {
             if looks_like_http_url(trimmed) {
                 let parsed = parse_note_url(trimmed);
