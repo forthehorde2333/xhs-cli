@@ -10,7 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+use std::fs::FileTimes;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
@@ -80,15 +83,39 @@ pub fn last_search_path(home_root: &Path) -> PathBuf {
     home_root.join("bin").join("last_search.json")
 }
 
-/// 读快照；文件缺失或损坏一律 `None`（绝不 panic）。
-pub fn read_last_search(home_root: &Path) -> Option<LastSearch> {
-    let text = std::fs::read_to_string(last_search_path(home_root)).ok()?;
-    serde_json::from_str::<LastSearch>(&text).ok()
+/// 区分「快照不存在」与「读取/解析失败」：NotFound 返回 `Ok(None)`，其它 IO 或 JSON 解析失败返回 `Err`。
+pub fn read_last_search_checked(home_root: &Path) -> Result<Option<LastSearch>, String> {
+    let path = last_search_path(home_root);
+    for attempt in 0..=5 {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                return serde_json::from_str::<LastSearch>(&text)
+                    .map(Some)
+                    .map_err(|e| format!("解析 last_search.json 快照失败: {e}"));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                let retriable = matches!(e.raw_os_error(), Some(32) | Some(5));
+                if retriable && attempt < 5 {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                return Err(format!("读取 last_search.json 快照失败: {e}"));
+            }
+        }
+    }
+    Err("读取 last_search.json 快照失败: 重试耗尽".to_string())
 }
 
-/// 原子写：先写 `{文件名}.{pid}.{seq}.tmp` 再 `rename` 覆盖目标。
-/// 任何 `write`/`sync_all`/`rename` 失败分支都在返回前尽力删除**自己**创建的临时文件。
-fn atomic_write(path: &Path, payload: &str) -> Result<(), String> {
+/// 读快照；文件缺失或损坏一律 `None`（绝不 panic）。
+pub fn read_last_search(home_root: &Path) -> Option<LastSearch> {
+    read_last_search_checked(home_root).ok().flatten()
+}
+
+/// 原子写字节切片：先写 `{文件名}.{pid}.{seq}.tmp` 并 `sync_all`，再 `rename` 覆盖目标。
+/// `rename` 遇 Windows 共享冲突/拒绝访问（os error 32/5）最多重试 5 次、每次间隔 20ms；
+/// 任何失败分支都在返回前尽力删除**自己**创建的临时文件。
+pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let name = path
         .file_name()
@@ -98,12 +125,11 @@ fn atomic_write(path: &Path, payload: &str) -> Result<(), String> {
     let mut file = match std::fs::File::create(&tmp) {
         Ok(f) => f,
         Err(e) => {
-            // create 失败也可能留下 0 字节残留，尽力清理自己创建的临时文件。
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("写 {} 失败: {e}", tmp.display()));
         }
     };
-    if let Err(e) = file.write_all(payload.as_bytes()) {
+    if let Err(e) = file.write_all(bytes) {
         drop(file);
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("写 {} 失败: {e}", tmp.display()));
@@ -114,11 +140,26 @@ fn atomic_write(path: &Path, payload: &str) -> Result<(), String> {
         return Err(format!("写 {} 失败: {e}", tmp.display()));
     }
     drop(file);
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("替换 {} 失败: {e}", path.display()));
+    for attempt in 0..=5 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let retriable = matches!(e.raw_os_error(), Some(32) | Some(5));
+                if retriable && attempt < 5 {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("替换 {} 失败: {e}", path.display()));
+            }
+        }
     }
-    Ok(())
+    let _ = std::fs::remove_file(&tmp);
+    Err(format!("替换 {} 失败: 原子重命名重试耗尽", path.display()))
+}
+
+fn atomic_write(path: &Path, payload: &str) -> Result<(), String> {
+    write_bytes_atomic(path, payload.as_bytes())
 }
 
 fn write_last_search_file(home_root: &Path, snap: &LastSearch) -> Result<(), String> {
@@ -130,10 +171,47 @@ fn write_last_search_file(home_root: &Path, snap: &LastSearch) -> Result<(), Str
 struct IndexLockGuard {
     path: PathBuf,
     token: String,
+    stop_heartbeat: Arc<AtomicBool>,
+    heartbeat: Option<std::thread::JoinHandle<()>>,
+}
+
+/// 构造持锁守卫并启动心跳线程：每 300ms 校验锁仍属自己后刷新 mtime，防止慢盘 sync_all 期间被误判 stale。
+fn make_lock_guard(path: PathBuf, token: String) -> IndexLockGuard {
+    let stop_heartbeat = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_heartbeat);
+    let hb_path = path.clone();
+    let hb_token = token.clone();
+    let handle = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            let owns_lock = std::fs::read_to_string(&hb_path)
+                .map(|s| s.trim() == hb_token)
+                .unwrap_or(false);
+            if !owns_lock {
+                break;
+            }
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&hb_path) {
+                let _ = f.set_times(FileTimes::new().set_modified(SystemTime::now()));
+            } else {
+                break;
+            }
+            std::thread::park_timeout(Duration::from_millis(300));
+        }
+    });
+    IndexLockGuard {
+        path,
+        token,
+        stop_heartbeat,
+        heartbeat: Some(handle),
+    }
 }
 
 impl Drop for IndexLockGuard {
     fn drop(&mut self) {
+        self.stop_heartbeat.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.heartbeat.take() {
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
         if let Ok(cur) = std::fs::read_to_string(&self.path)
             && cur.trim() == self.token
         {
@@ -167,7 +245,9 @@ fn acquire_index_lock(home_root: &Path) -> Result<IndexLockGuard, String> {
             Ok(mut f) => {
                 use std::io::Write;
                 let _ = f.write_all(token.as_bytes());
-                return Ok(IndexLockGuard { path: lock_path, token });
+                let _ = f.sync_data();
+                drop(f);
+                return Ok(make_lock_guard(lock_path, token));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if is_stale_lock(&lock_path) {
@@ -181,7 +261,9 @@ fn acquire_index_lock(home_root: &Path) -> Result<IndexLockGuard, String> {
                         if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&lock_path) {
                             use std::io::Write;
                             let _ = f.write_all(token.as_bytes());
-                            return Ok(IndexLockGuard { path: lock_path, token });
+                            let _ = f.sync_data();
+                            drop(f);
+                            return Ok(make_lock_guard(lock_path, token));
                         }
                     }
                     return Err("更新 xsec_token 索引超时（锁被占用）".to_string());
@@ -382,7 +464,8 @@ pub fn select_cached_token(
 
 /// 百分号编码：保留 RFC 3986 unreserved（`A-Za-z0-9-._~`），其余字节一律 `%XX` 大写十六进制。
 /// 覆盖 `&` `=` `#` `?` `%` 空格 `+` 等，杜绝查询参数注入。
-fn percent_encode(raw: &str) -> String {
+/// 对 URL 查询参数做百分号编码。
+pub(crate) fn percent_encode(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for b in raw.as_bytes() {
         let c = *b as char;
@@ -433,7 +516,7 @@ fn build_last_search_items(rows: &[SearchRow]) -> Vec<LastSearchItem> {
 }
 
 /// 写序号快照并在**同一把 `xsec_index.lock` 临界区**内合并 token 到 `xsec_index.json`。
-/// 锁获取失败只打 warning 并退化为直接写空状态文件，绝不阻塞联网搜索。
+/// 锁获取失败返回 `Err` 且绝不写空快照覆盖旧快照（fail-closed）。
 /// `account_tag` 为空（trim 后）时**拒绝写入**：无主快照无法做跨账号校验，从写入侧消灭。
 pub fn save_last_search_with_tokens(
     home_root: &Path,
@@ -457,20 +540,43 @@ pub fn save_last_search_with_tokens(
     let _guard = match acquire_index_lock(home_root) {
         Ok(guard) => guard,
         Err(e) => {
-            eprintln!("[warn] 获取索引锁失败（{e}），退化为只写空 last_search.json，不阻塞搜索");
-            let _ = std::fs::create_dir_all(home_root.join("bin"));
-            let empty = LastSearch {
-                updated_at_ms: now,
-                query: query.to_string(),
-                account_tag: account_tag.to_string(),
-                items: Vec::new(),
-            };
-            return write_last_search_file(home_root, &empty);
+            return Err(format!("写入搜索快照失败（获取索引锁超时）: {e}"));
         }
     };
     let mut map = load_index(home_root);
     merge_rows(&mut map, rows, account_tag, INDEX_SOURCE, now);
     write_index_locked(home_root, &map)?;
+    write_last_search_file(home_root, &snap)
+}
+
+/// 单次持锁完成「合并 token 索引 + 原子写序号快照」事务，消除双锁窗口。
+/// `account_tag` 非空时写非空快照；为空（无主）时仍更新索引，但写空 query/tag/items 快照（fail-closed）并返回 `Ok(())`。
+pub fn save_search_results_and_snapshot(
+    home_root: &Path,
+    rows: &[crate::api::search::SearchRow],
+    query: &str,
+    account_tag: &str,
+) -> Result<(), String> {
+    let _guard = acquire_index_lock(home_root)?;
+    let now = crate::state::now_ms() as i64;
+    let mut map = load_index(home_root);
+    merge_rows(&mut map, rows, account_tag, INDEX_SOURCE, now);
+    write_index_locked(home_root, &map)?;
+    let snap = if account_tag.trim().is_empty() {
+        LastSearch {
+            updated_at_ms: now,
+            query: String::new(),
+            account_tag: String::new(),
+            items: Vec::new(),
+        }
+    } else {
+        LastSearch {
+            updated_at_ms: now,
+            query: query.to_string(),
+            account_tag: account_tag.to_string(),
+            items: build_last_search_items(rows),
+        }
+    };
     write_last_search_file(home_root, &snap)
 }
 
@@ -519,7 +625,7 @@ mod tests {
         let dir = tmp_dir("owner");
         let path = dir.join("xsec_index.lock");
         std::fs::write(&path, "pid-uuid-owner").unwrap();
-        let guard = IndexLockGuard { path: path.clone(), token: "pid-uuid-owner".to_string() };
+        let guard = IndexLockGuard { path: path.clone(), token: "pid-uuid-owner".to_string(), stop_heartbeat: Arc::new(AtomicBool::new(true)), heartbeat: None };
         drop(guard);
         assert!(!path.exists(), "属主 token 一致时 Drop 应删除锁文件");
         let _ = std::fs::remove_dir_all(&dir);
@@ -530,13 +636,53 @@ mod tests {
         let dir = tmp_dir("foreign");
         let path = dir.join("xsec_index.lock");
         std::fs::write(&path, "other-owner\n").unwrap();
-        let guard = IndexLockGuard { path: path.clone(), token: "pid-uuid-owner".to_string() };
+        let guard = IndexLockGuard { path: path.clone(), token: "pid-uuid-owner".to_string(), stop_heartbeat: Arc::new(AtomicBool::new(true)), heartbeat: None };
         drop(guard);
         assert!(path.exists(), "锁文件已被他人接管时 Drop 绝不得删除");
         assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "other-owner");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn lock_guard_refreshes_mtime_beyond_stale_ms() {
+        let home = tmp_dir("hb-refresh");
+        let g = acquire_index_lock(&home).unwrap();
+        let lock_path = home.join("bin").join("xsec_index.lock");
+        assert!(lock_path.exists());
+        std::thread::sleep(std::time::Duration::from_millis(3400));
+        let mtime = std::fs::metadata(&lock_path).unwrap().modified().unwrap();
+        let age_ms = SystemTime::now().duration_since(mtime).unwrap().as_millis();
+        assert!(age_ms < 1000, "持锁 3.4s 后 mtime 应被心跳持续刷新，实际 age={age_ms}ms");
+        drop(g);
+        assert!(!lock_path.exists(), "Drop 应停止心跳并删除锁文件");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn lock_timeout_keeps_fresh_lock_and_does_not_reclaim() {
+        let home = tmp_dir("lock-timeout-unit");
+        let lock_path = home.join("bin").join("xsec_index.lock");
+        std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        std::fs::write(&lock_path, "other-owner").unwrap();
+        // 模拟活跃外部持锁者持续刷 mtime，避免被判为 stale 删除
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let lp2 = lock_path.clone();
+        let keeper = std::thread::spawn(move || {
+            while !stop2.load(Ordering::Relaxed) {
+                if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&lp2) {
+                    let _ = f.set_times(FileTimes::new().set_modified(SystemTime::now()));
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        });
+        let res = acquire_index_lock(&home);
+        stop.store(true, Ordering::Relaxed);
+        let _ = keeper.join();
+        assert!(res.is_err(), "新鲜锁在超时前应持续互斥不可抢入");
+        assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), "other-owner");
+        let _ = std::fs::remove_dir_all(&home);
+    }
     #[test]
     fn lock_owner_token_has_pid_and_unique_suffix() {
         let a = lock_owner_token();

@@ -508,3 +508,119 @@ fn account_tag_of_cookies_matches_sha1_first_8_hex_vectors() {
     assert_eq!(account_tag_of_cookies(&[cookie("a1", "zzz")]), "40fa37ec");
 }
 
+
+#[test]
+fn read_last_search_checked_distinguishes_missing_vs_corrupt() {
+    let home = tmp_home("read-checked");
+    assert_eq!(xhs_cli::token_index::read_last_search_checked(&home).unwrap(), None);
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    std::fs::write(home.join("bin").join("last_search.json"), "{not valid json").unwrap();
+    let err = xhs_cli::token_index::read_last_search_checked(&home).unwrap_err();
+    assert!(err.contains("失败"), "应明确报告读取/解析失败: {err}");
+    assert_eq!(read_last_search(&home), None);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn save_last_search_lock_timeout_returns_err_without_overwriting() {
+    let home = tmp_home("snap-lock-timeout");
+    save_last_search_with_tokens(&home, &[row("n1", "t1")], "q1", "tagA").unwrap();
+    let lock_path = home.join("bin").join("xsec_index.lock");
+    std::fs::write(&lock_path, "other-owner").unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let lock2 = lock_path.clone();
+    let keeper = std::thread::spawn(move || {
+        while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&lock2) {
+                let _ = f.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    });
+    let res = save_last_search_with_tokens(&home, &[row("n2", "t2")], "q2", "tagA");
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = keeper.join();
+    let err = res.expect_err("锁超时时必须返回 Err 而非 Ok");
+    assert!(err.contains("获取索引锁超时"), "锁超时错误文案: {err}");
+    let snap = read_last_search(&home).expect("原有快照应保留");
+    assert_eq!(snap.items.len(), 1, "锁超时不得用空快照覆盖原有快照");
+    let _ = std::fs::remove_file(&lock_path);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn clear_last_search_lock_timeout_still_clears_snapshot() {
+    let home = tmp_home("clear-lock-timeout");
+    save_last_search_with_tokens(&home, &[row("n1", "t1")], "q1", "tagA").unwrap();
+    let lock_path = home.join("bin").join("xsec_index.lock");
+    std::fs::write(&lock_path, "other-owner").unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let lock2 = lock_path.clone();
+    let keeper = std::thread::spawn(move || {
+        while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&lock2) {
+                let _ = f.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    });
+    let res = xhs_cli::token_index::clear_last_search(&home);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = keeper.join();
+    assert!(res.is_ok(), "clear_last_search 锁失败降级原子清空应成功: {res:?}");
+    assert!(read_last_search(&home).unwrap().items.is_empty(), "clear_last_search 必须清空旧快照");
+    let _ = std::fs::remove_file(&lock_path);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn stale_lock_recovered_and_concurrent_writers_do_not_lose_entries() {
+    let home = std::sync::Arc::new(tmp_home("lock-hb"));
+    let lock_path = home.join("bin").join("xsec_index.lock");
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    std::fs::write(&lock_path, "999999-deadbeef").unwrap();
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+    let f = std::fs::OpenOptions::new().write(true).open(&lock_path).unwrap();
+    f.set_times(std::fs::FileTimes::new().set_modified(past)).unwrap();
+    drop(f);
+    xhs_cli::token_index::save_search_tokens_for_account(&home, &[row("aaaa1111", "tok1")], "tagA", "pc_search").unwrap();
+    assert!(!lock_path.exists());
+    let mut handles = Vec::new();
+    for t in 0..4u32 {
+        let h = std::sync::Arc::clone(&home);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..8u32 {
+                let id = format!("{t:02x}{i:02x}abcd");
+                let _ = xhs_cli::token_index::save_search_tokens_for_account(&h, &[row(&id, "tok")], "tagA", "pc_search");
+            }
+        }));
+    }
+    for h in handles { h.join().unwrap(); }
+    let idx = xhs_cli::token_index::load_index(&home);
+    for t in 0..4u32 {
+        for i in 0..8u32 {
+            let id = format!("{t:02x}{i:02x}abcd");
+            assert!(idx.contains_key(&id), "并发条目 {id} 不得丢失");
+        }
+    }
+    let _ = std::fs::remove_dir_all(home.as_ref());
+}
+
+#[test]
+fn save_search_results_and_snapshot_writes_both_under_single_pass() {
+    let home = tmp_home("single-tx");
+    let rows = vec![row("note1111", "tok111"), row("note2222", "tok222")];
+    xhs_cli::token_index::save_search_results_and_snapshot(&home, &rows, "词甲,词乙", "tagA").unwrap();
+    let snap = read_last_search(&home).unwrap();
+    assert_eq!(snap.query, "词甲,词乙");
+    assert_eq!(snap.items.len(), 2);
+    assert_eq!(snap.account_tag, "tagA");
+    let idx = xhs_cli::token_index::load_index(&home);
+    assert_eq!(idx.get("note1111").map(|e| e.xsec_token.as_str()), Some("tok111"));
+    xhs_cli::token_index::save_search_results_and_snapshot(&home, &[row("note3333", "tok333")], "kw", "").unwrap();
+    assert!(xhs_cli::token_index::load_index(&home).contains_key("note3333"));
+    assert!(read_last_search(&home).unwrap().items.is_empty());
+    let _ = std::fs::remove_dir_all(&home);
+}
