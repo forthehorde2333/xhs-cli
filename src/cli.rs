@@ -1582,14 +1582,6 @@ fn extract_target_note_from_html(html: &str, note_id: &str) -> Result<(Note, boo
             if !matches!(last_err, Some(HtmlExtractErr::IdMismatch)) { last_err = Some(HtmlExtractErr::IdMismatch); }
             continue;
         }
-        if let Some(n) = crate::api::map_note(&state) {
-            // 无 noteDetailMap 的扁平 JSON：若节点里写了显式 id 且与目标不符，同样拒绝（防张冠李戴）。
-            let explicit_ok = [n_title_id(&state), n_id_field(&state)].into_iter().flatten().any(|id| id == note_id)
-                || !state_has_any_id(&state);
-            if explicit_ok { return Ok((n, false)); }
-            last_err.get_or_insert(HtmlExtractErr::IdMismatch);
-            continue;
-        }
         last_err.get_or_insert(HtmlExtractErr::NoDetailMap);
     }
     Err(last_err.unwrap_or(HtmlExtractErr::NoDetailMap))
@@ -1720,19 +1712,6 @@ async fn get_note_via_html(
             Err(business_err(detail))
         }
     }
-}
-
-fn n_title_id(v: &serde_json::Value) -> Option<String> {
-    v.get("note_id").or_else(|| v.get("noteId")).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
-}
-fn n_id_field(v: &serde_json::Value) -> Option<String> {
-    v.get("id").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
-}
-fn state_has_any_id(v: &serde_json::Value) -> bool {
-    for container in [Some(v), v.get("note"), v.get("data")].into_iter().flatten() {
-        if n_title_id(container).is_some() || n_id_field(container).is_some() { return true; }
-    }
-    false
 }
 
 fn floor_char_boundary(s: &str, idx: usize) -> usize {

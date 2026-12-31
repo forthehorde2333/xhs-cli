@@ -2253,3 +2253,23 @@ fn html_shell_head_stops_at_head_close_and_does_not_scan_body_scripts() {
     assert_eq!(out.status.code(), Some(1), "</head> 之后的 verifyType 字样不得判风控退 5，应退 1: {}", String::from_utf8_lossy(&out.stderr));
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn html_without_detail_map_does_not_fallback_to_unverified_map_note() {
+    let home = tmp_home("fix2-no-detailmap");
+    write_valid_cookies(&home);
+    // 无 noteDetailMap，但 state 里存在可映射的 data.items[0] 卡片（id 还是别的笔记）——
+    // 按 §71.1 契约只认 noteDetailMap，缺失即 NoDetailMap 退 1，绝不回退采信未知卡片。
+    let initial = r#"<html><head><title>探索</title></head><script>window.__INITIAL_STATE__ = {"data":{"items":[{"id":"other_note","note_card":{"title":"别的笔记","desc":"错内容"}}]}};</script></html>"#;
+    let mock = spawn_raw_mock(move |_m, path, _b| {
+        if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/explore/") { return (200, vec![], initial.to_string()); }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    let dir = home.join("out");
+    let out = run_fetch_env(&home, &["--note", "targetnote1", "--html", "--out", dir.to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(out.status.code(), Some(1), "无 noteDetailMap 应退 1，stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(!dir.join("note.json").exists(), "不得落盘 note.json");
+    assert!(!dir.join("笔记.md").exists());
+    let _ = std::fs::remove_dir_all(&home);
+}
