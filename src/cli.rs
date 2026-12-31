@@ -1224,7 +1224,7 @@ impl CommentPlan {
         match max_roots {
             Some(n) => {
                 let sub_pages = 5usize;
-                Self { enabled: true, max_pages: 20, max_total_requests: (n * sub_pages + 20).max(40), max_sub_roots: n, max_sub_pages: sub_pages, strict_roots: true, hint_default_roots: false }
+                Self { enabled: true, max_pages: 20, max_total_requests: 40, max_sub_roots: n, max_sub_pages: sub_pages, strict_roots: true, hint_default_roots: false }
             }
             None => Self { enabled: true, max_pages: 20, max_total_requests: 40, max_sub_roots: 3, max_sub_pages: 3, strict_roots: true, hint_default_roots: true },
         }
@@ -1386,6 +1386,16 @@ async fn fetch_comments_plan(
     (comments, warnings, None)
 }
 
+/// HTML 兜底请求 URL：非空 XHS_EDITH_BASE_URL_OVERRIDE（经参数传入）时用 http::full_url 便于 mock 拦截；
+/// 未设置或为空时拼生产网页域名 https://www.xiaohongshu.com{path_with_query}。
+pub fn html_fallback_url_for(path_with_query: &str, edith_override: Option<&str>) -> String {
+    let has_override = edith_override.map(|s| !s.trim().is_empty()).unwrap_or(false);
+    if has_override {
+        format!("{}{}", edith_override.unwrap().trim().trim_end_matches('/'), path_with_query)
+    } else {
+        format!("https://www.xiaohongshu.com{path_with_query}")
+    }
+}
 
 fn business_err(msg: String) -> crate::error::ApiError {
     crate::error::ApiError { kind: crate::error::ErrorKind::Business, code: None, message: msg, verify_type: None, verify_uuid: None }
@@ -1400,85 +1410,225 @@ fn risk_err_html(msg: String, headers: &[(String, String)]) -> crate::error::Api
     crate::error::ApiError { kind: crate::error::ErrorKind::RiskBlocked, code: None, message: msg, verify_type: pick("verifytype"), verify_uuid: pick("verifyuuid") }
 }
 
-/// 从 HTML 页面提取 window.__INITIAL_STATE__ JSON 并映射为 Note（§7.2 第 4 条 / --html 兜底）。
-fn parse_note_from_html(html: &str, note_id: &str) -> Result<Note, crate::error::ApiError> {
-    let marker = "__INITIAL_STATE__";
-    let pos = html.find(marker).ok_or_else(|| business_err("HTML 中未找到 __INITIAL_STATE__，解析失败".to_string()))?;
-    let after = &html[pos + marker.len()..];
-    let eq_pos = after.find('=').ok_or_else(|| business_err("__INITIAL_STATE__ 赋值格式异常".to_string()))?;
-    let rest = after[eq_pos + 1..].trim_start();
-    let end = rest.find("</script>").unwrap_or(rest.len());
-    let mut text = rest[..end].trim().to_string();
-    if text.ends_with(';') { text.pop(); text = text.trim().to_string(); }
-    let start_brace = text.find('{').ok_or_else(|| business_err("__INITIAL_STATE__ 非 JSON 对象".to_string()))?;
-    text = text[start_brace..].to_string();
-    // 找配对的末尾大括号（serde_json 流式反序列化最稳）
-    let mut de = serde_json::Deserializer::from_str(&text);
-    use serde::Deserialize as _;
-    let state = serde_json::Value::deserialize(&mut de).map_err(|e| business_err(format!("__INITIAL_STATE__ JSON 解析失败: {e}")))?;
-
-    let card_from_note = |n: &serde_json::Value| -> Option<Note> {
-        if n.is_null() { return None; }
-        let user_nick = n.get("user").and_then(|u| u.get("nickname")).or_else(|| n.pointer("/userInfo/nickname")).and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let ii = n.get("interactInfo").or_else(|| n.get("interact_info"));
-        let num_field = |obj: Option<&serde_json::Value>, k1: &str, k2: &str| -> i64 {
-            obj.and_then(|o| o.get(k1).or_else(|| o.get(k2))).map(crate::api::num).unwrap_or(0)
-        };
-        let imgs: Vec<serde_json::Value> = n.get("imageList").or_else(|| n.get("image_list")).and_then(|x| x.as_array()).map(|arr| {
-            arr.iter().map(|im| {
-                if let Some(s) = im.as_str() { return serde_json::json!({"url_default": s}); }
-                let url = im.get("urlDefault").or_else(|| im.get("url_default")).or_else(|| im.get("url")).cloned().unwrap_or(serde_json::Value::String(String::new()));
-                serde_json::json!({"url_default": url})
-            }).collect()
-        }).unwrap_or_default();
-        let tags: Vec<serde_json::Value> = n.get("tagList").or_else(|| n.get("tag_list")).and_then(|x| x.as_array()).map(|arr| {
-            arr.iter().map(|t| {
-                if let Some(s) = t.as_str() { serde_json::json!({"name": s}) } else { t.clone() }
-            }).collect()
-        }).unwrap_or_default();
-        let card = serde_json::json!({
-            "title": n.get("title").cloned().unwrap_or(serde_json::Value::String(String::new())),
-            "desc": n.get("desc").cloned().unwrap_or(serde_json::Value::String(String::new())),
-            "type": n.get("type").cloned().unwrap_or(serde_json::json!("normal")),
-            "user": { "nickname": user_nick },
-            "ip_location": n.get("ipLocation").or_else(|| n.get("ip_location")).cloned().unwrap_or(serde_json::Value::String(String::new())),
-            "interact_info": {
-                "liked_count": num_field(ii, "likedCount", "liked_count"),
-                "collected_count": num_field(ii, "collectedCount", "collected_count"),
-                "comment_count": num_field(ii, "commentCount", "comment_count"),
-            },
-            "image_list": imgs,
-            "tag_list": tags,
-        });
-        crate::api::map_note(&serde_json::json!({"data": {"items": [{"note_card": card}]}}))
-    };
-
-    // 1) 常见结构：note.noteDetailMap.<id>.note
-    if let Some(map) = state.pointer("/note/noteDetailMap").and_then(|x| x.as_object())
-        && let Some(entry) = map.get(note_id).or_else(|| map.values().next())
-    {
-        let inner = entry.get("note").or_else(|| entry.get("note_card")).unwrap_or(entry);
-        if let Some(note) = card_from_note(inner) { return Ok(note); }
+fn explicit_note_ids(card: &serde_json::Value, entry: &serde_json::Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for obj in [card, entry] {
+        for k in ["note_id", "noteId", "id"] {
+            if let Some(s) = obj.get(k).and_then(|v| v.as_str()) {
+                let t = s.trim();
+                if !t.is_empty() && t != "undefined" && t != "null" && !out.iter().any(|x| x == t) {
+                    out.push(t.to_string());
+                }
+            }
+        }
     }
-    // 2) 直接 { data: { items: [...] } } 或其它含 note_card 的路径
-    if let Some(note) = crate::api::map_note(&state) { return Ok(note); }
-    if let Some(note) = state.get("note").and_then(card_from_note) { return Ok(note); }
-    Err(business_err("HTML __INITIAL_STATE__ 中未解析出有效笔记正文".to_string()))
+    out
 }
 
-/// --html 兜底拉取详情：不跟随重定向，识别 /login（退 3）与 captcha/verifyuuid/verifytype（退 5）。
+fn card_from_html_value(n: &serde_json::Value) -> Option<Note> {
+    if n.is_null() || !n.is_object() { return None; }
+    let user_nick = n.get("user").and_then(|u| u.get("nickname")).or_else(|| n.pointer("/userInfo/nickname")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let ii = n.get("interactInfo").or_else(|| n.get("interact_info"));
+    let num_field = |obj: Option<&serde_json::Value>, k1: &str, k2: &str| -> i64 {
+        obj.and_then(|o| o.get(k1).or_else(|| o.get(k2))).map(crate::api::num).unwrap_or(0)
+    };
+    let imgs: Vec<serde_json::Value> = n.get("imageList").or_else(|| n.get("image_list")).and_then(|x| x.as_array()).map(|arr| {
+        arr.iter().map(|im| {
+            if let Some(s) = im.as_str() { return serde_json::json!({"url_default": s}); }
+            let url = im.get("urlDefault").or_else(|| im.get("url_default")).or_else(|| im.get("url")).cloned().unwrap_or(serde_json::Value::String(String::new()));
+            serde_json::json!({"url_default": url})
+        }).collect()
+    }).unwrap_or_default();
+    let tags: Vec<serde_json::Value> = n.get("tagList").or_else(|| n.get("tag_list")).and_then(|x| x.as_array()).map(|arr| {
+        arr.iter().map(|t| {
+            if let Some(s) = t.as_str() { serde_json::json!({"name": s}) } else { t.clone() }
+        }).collect()
+    }).unwrap_or_default();
+    let card = serde_json::json!({
+        "title": n.get("title").cloned().unwrap_or(serde_json::Value::String(String::new())),
+        "desc": n.get("desc").cloned().unwrap_or(serde_json::Value::String(String::new())),
+        "type": n.get("type").cloned().unwrap_or(serde_json::json!("normal")),
+        "user": { "nickname": user_nick },
+        "ip_location": n.get("ipLocation").or_else(|| n.get("ip_location")).cloned().unwrap_or(serde_json::Value::String(String::new())),
+        "interact_info": {
+            "liked_count": num_field(ii, "likedCount", "liked_count"),
+            "collected_count": num_field(ii, "collectedCount", "collected_count"),
+            "comment_count": num_field(ii, "commentCount", "comment_count"),
+        },
+        "image_list": imgs,
+        "tag_list": tags,
+    });
+    crate::api::map_note(&serde_json::json!({"data": {"items": [{"note_card": card}]}}))
+}
+
+fn parse_state_object(html: &str, marker: &str) -> Option<serde_json::Value> {
+    let pos = html.find(marker)?;
+    let after = &html[pos + marker.len()..];
+    let eq_pos = after.find('=')?;
+    let rest = &after[eq_pos + 1..];
+    let start = rest.find('{')?;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut end_idx = None;
+    for (byte_i, ch) in rest[start..].char_indices() {
+        if in_str {
+            if escaped { escaped = false; continue; }
+            if ch == '\\' { escaped = true; continue; }
+            if ch == '"' { in_str = false; }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 { end_idx = Some(start + byte_i + 1); break; }
+            }
+            _ => {}
+        }
+    }
+    let obj_text = &rest[..end_idx?];
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(obj_text) { return Some(v); }
+    let replaced = replace_undefined_outside_strings(obj_text);
+    serde_json::from_str::<serde_json::Value>(&replaced).ok()
+}
+
+fn replace_undefined_outside_strings(text: &str) -> String {
+    let b = text.as_bytes();
+    let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    while i < b.len() {
+        if in_str {
+            if b[i].is_ascii() {
+                let ch = b[i];
+                out.push(ch as char);
+                i += 1;
+                if escaped { escaped = false; continue; }
+                if ch == b'\\' { escaped = true; continue; }
+                if ch == b'"' { in_str = false; }
+            } else {
+                let ch = text[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if b[i] == b'"' { in_str = true; out.push('"'); i += 1; continue; }
+        if text[i..].starts_with("undefined")
+            && (i == 0 || !is_word(b[i - 1]))
+            && (i + 9 >= b.len() || !is_word(b[i + 9]))
+        {
+            out.push_str("null");
+            i += 9;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn find_note_detail_map(state: &serde_json::Value) -> Option<&serde_json::Map<String, serde_json::Value>> {
+    for m in [
+        state.pointer("/note/noteDetailMap"),
+        state.pointer("/Main/noteDetailMap"),
+        state.get("noteDetailMap"),
+        state.pointer("/Main/note/noteDetailMap"),
+    ] {
+        if let Some(obj) = m.and_then(|x| x.as_object()).filter(|o| !o.is_empty()) {
+            return Some(obj);
+        }
+    }
+    if let Some(top) = state.as_object() {
+        for v in top.values() {
+            if let Some(obj) = v.get("noteDetailMap").and_then(|x| x.as_object()).filter(|o| !o.is_empty()) {
+                return Some(obj);
+            }
+        }
+    }
+    None
+}
+
+enum HtmlExtractErr {
+    IdMismatch,
+    NoDetailMap,
+    NoTargetNote,
+}
+
+fn extract_target_note_from_html(html: &str, note_id: &str) -> Result<(Note, bool), HtmlExtractErr> {
+    let mut last_err: Option<HtmlExtractErr> = None;
+    for marker in ["window.__INITIAL_STATE__", "window.__INITIAL_SSR_STATE__"] {
+        let Some(state) = parse_state_object(html, marker) else { continue };
+        if let Some(map) = find_note_detail_map(&state) {
+            for (map_key, entry) in map.iter() {
+                let card = entry.get("note").filter(|n| n.is_object()).unwrap_or(entry);
+                let ids = explicit_note_ids(card, entry);
+                if map_key == note_id || ids.iter().any(|id| id == note_id) {
+                    return card_from_html_value(card).map(|n| (n, false)).ok_or(HtmlExtractErr::NoTargetNote);
+                }
+            }
+            if map.len() == 1 {
+                let (_, entry) = map.iter().next().unwrap();
+                let card = entry.get("note").filter(|n| n.is_object()).unwrap_or(entry);
+                if explicit_note_ids(card, entry).is_empty() {
+                    return card_from_html_value(card).map(|n| (n, true)).ok_or(HtmlExtractErr::NoTargetNote);
+                }
+            }
+            if !matches!(last_err, Some(HtmlExtractErr::IdMismatch)) { last_err = Some(HtmlExtractErr::IdMismatch); }
+            continue;
+        }
+        if let Some(n) = crate::api::map_note(&state) { return Ok((n, false)); }
+        last_err.get_or_insert(HtmlExtractErr::NoDetailMap);
+    }
+    Err(last_err.unwrap_or(HtmlExtractErr::NoDetailMap))
+}
+
+fn html_title_text(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let Some(start_tag) = lower.find("<title") else { return String::new() };
+    let after = &html[start_tag + 6..];
+    let Some(gt) = after.find('>') else { return String::new() };
+    let content = &after[gt + 1..];
+    let end = content.to_ascii_lowercase().find("</title>").unwrap_or(content.len());
+    content[..end].trim().to_string()
+}
+
+fn query_xsec_source(raw_url: &str) -> Option<String> {
+    let q = raw_url.split('#').next().unwrap_or(raw_url).split_once('?').map(|(_, q)| q).unwrap_or("");
+    for pair in q.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == "xsec_source" && !v.is_empty() {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+/// --html 兜底拉取详情：不跟随重定向，严格按 §71.1 身份硬校验与 §71.2 风控/登录/业务三层判别。
 async fn get_note_via_html(
     session: &mut crate::session::Session,
     html_target_url: &str,
     note_id: &str,
+    explicit_source: Option<&str>,
 ) -> Result<Note, crate::error::ApiError> {
     let parsed = parse_note_url(html_target_url);
+    let xsec_source = explicit_source
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| query_xsec_source(html_target_url))
+        .unwrap_or_else(|| "pc_feed".to_string());
     let query = crate::api::urlencode(&[
         ("xsec_token", parsed.xsec_token.as_str()),
-        ("xsec_source", "pc_search"),
+        ("xsec_source", xsec_source.as_str()),
     ]);
     let path_with_query = format!("/explore/{note_id}?{query}");
-    let full = crate::http::full_url(&path_with_query);
+    let edith_ov = std::env::var("XHS_EDITH_BASE_URL_OVERRIDE").ok();
+    let full = html_fallback_url_for(&path_with_query, edith_ov.as_deref());
     let client = crate::http::build_client_no_redirect().map_err(business_err)?;
     let cookie_header = crate::config::cookie_header(&session.cookies);
     let raw = crate::http::send_request(
@@ -1494,13 +1644,23 @@ async fn get_note_via_html(
         None,
         None,
     ).await.map_err(business_err)?;
-    let location = raw.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.to_ascii_lowercase()).unwrap_or_default();
-    let loc_risk = location.contains("captcha") || location.contains("verifyuuid=") || location.contains("verifytype=") || location.contains("/verify");
-    let loc_login = location.contains("login");
     if raw.status == 302 || raw.status == 301 || raw.status == 303 || raw.status == 307 || raw.status == 308 {
-        if loc_login { return Err(login_err("HTML 页面重定向到登录页（/login），登录态已失效".to_string())); }
-        if loc_risk { return Err(risk_err_html("HTML 页面重定向到风控验证页（captcha/verifyuuid），触发风控".to_string(), &raw.headers)); }
-        return Err(business_err(format!("HTML 请求返回重定向 HTTP {} 但未识别目标", raw.status)));
+        let location = raw.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.as_str()).unwrap_or("");
+        let loc_lower = location.to_ascii_lowercase();
+        let loc_risk = loc_lower.contains("website-login/captcha")
+            || loc_lower.contains("captcha")
+            || loc_lower.contains("verifyuuid=")
+            || loc_lower.contains("verifytype=")
+            || loc_lower.contains("/verify");
+        if loc_risk {
+            // 不附带 verify_uuid 长 token，避免 stderr 泄露完整 Location query 值
+            let headers_no_token: Vec<(String, String)> = raw.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("verifyuuid")).cloned().collect();
+            return Err(risk_err_html("HTML 兜底被重定向至平台安全验证页（未跟随跳转），可在浏览器完成验证后运行 xhs-cli risk-verify".to_string(), &headers_no_token));
+        }
+        if loc_lower.contains("/login") || loc_lower.contains("passport.") {
+            return Err(login_err("HTML 兜底重定向至登录页（/login），登录态已失效".to_string()));
+        }
+        return Err(business_err(format!("HTML 兜底返回未预期的重定向（状态码 {}）", raw.status)));
     }
     if raw.status == 461 || raw.status == 471 {
         return Err(risk_err_html("HTML 页面返回风控状态码 461/471".to_string(), &raw.headers));
@@ -1508,12 +1668,53 @@ async fn get_note_via_html(
     if !(200..300).contains(&raw.status) {
         return Err(business_err(format!("HTML 请求失败 HTTP {}", raw.status)));
     }
-    let body_lower = raw.body.to_ascii_lowercase();
-    if body_lower.contains("captcha") || body_lower.contains("verifyuuid=") || body_lower.contains("verifytype=") {
-        return Err(risk_err_html("HTML 页面包含验证码/风控参数（captcha/verifyuuid）".to_string(), &raw.headers));
+    match extract_target_note_from_html(&raw.body, note_id) {
+        Ok((note, used_idless)) => {
+            if used_idless {
+                eprintln!("提示：HTML 兜底页面未携带笔记 ID 字段，已按唯一 SSR 条目映射（请核对落盘标题与正文）");
+            }
+            Ok(note)
+        }
+        Err(extract_err) => {
+            let title_lc = html_title_text(&raw.body).to_ascii_lowercase();
+            let final_url_lc = full.to_ascii_lowercase();
+            let head = &raw.body[..floor_char_boundary(&raw.body, 32768)];
+            let risk_shell = title_lc.contains("安全验证")
+                || title_lc.contains("security verification")
+                || title_lc.contains("captcha")
+                || final_url_lc.contains("website-login/captcha")
+                || final_url_lc.contains("verifyuuid=")
+                || head.contains("<meta name=\"verifytype\"")
+                || head.contains("window.__VERIFY_UUID__")
+                || head.contains("verifyType");
+            if risk_shell {
+                return Err(risk_err_html("HTML 兜底未提取到目标笔记且页面外壳含平台安全验证特征，触发风控".to_string(), &raw.headers));
+            }
+            let has_detail_map = raw.body.contains("noteDetailMap");
+            let login_shell = title_lc == "登录"
+                || title_lc == "login"
+                || title_lc.contains("登录 - 小红书")
+                || (!has_detail_map && (raw.body.contains("login-modal") || raw.body.contains("login-container")));
+            if login_shell {
+                return Err(login_err("HTML 页面为登录页或含登录跳转特征，登录态已失效".to_string()));
+            }
+            let detail = match extract_err {
+                HtmlExtractErr::IdMismatch => format!(
+                    "HTML 兜底返回的笔记与目标 note_id（{}…）不一致，已拒绝落盘以防张冠李戴（可能为网页端降级/推荐页或触发风控）；本次未覆盖已有落盘文件",
+                    note_id.chars().take(8).collect::<String>()
+                ),
+                HtmlExtractErr::NoDetailMap => "HTML 中未包含 noteDetailMap（未找到目标笔记数据）".to_string(),
+                HtmlExtractErr::NoTargetNote => "HTML 中未包含目标笔记数据（卡片正文解析失败）".to_string(),
+            };
+            Err(business_err(detail))
+        }
     }
-    let _ = html_target_url;
-    parse_note_from_html(&raw.body, note_id)
+}
+
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) { i -= 1; }
+    i
 }
 
 #[allow(dead_code)]
@@ -1531,7 +1732,7 @@ async fn fetch_one_note(
         CommentMode::FirstPageTolerant => CommentPlan::first_page(),
         CommentMode::AllStrict => CommentPlan::full_strict(),
     };
-    fetch_one_note_with_plan(session, img_client, url, note_id, img_dir, plan, false, user_agent).await.map(|(o, _)| o)
+    fetch_one_note_with_plan(session, img_client, url, note_id, img_dir, plan, false, None, user_agent).await.map(|(o, _)| o)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1543,11 +1744,23 @@ async fn fetch_one_note_with_plan(
     img_dir: &Path,
     plan: CommentPlan,
     html: bool,
+    html_source: Option<&str>,
     user_agent: &str,
 ) -> Result<(FetchedNoteOutcome, Option<DownloadImagesReport>), crate::error::ApiError> {
     // 外层 Err 只代表正文详情没拿到（§11.3 主线程裁决 4）。
-    let note = if html {
-        get_note_via_html(session, url, note_id).await?
+    // §4.3：--html 仅作兜底——有 token 先试 /feed，仅当 ErrorKind::Business（非 3/5）才发 1 次 HTML GET；
+    // 缺 token 且显式 --html 时直接走 HTML 兜底（调用方预检放行）。不带 --html 缺 token 由预检 0 网络拦截。
+    let token_present = !parse_note_url(url).xsec_token.is_empty();
+    let note = if html && !token_present {
+        get_note_via_html(session, url, note_id, html_source).await?
+    } else if html {
+        match get_note_typed(session, url).await {
+            Ok(n) => n,
+            Err(e) if e.kind == crate::error::ErrorKind::Business => {
+                get_note_via_html(session, url, note_id, html_source).await?
+            }
+            Err(e) => return Err(e),
+        }
     } else {
         get_note_typed(session, url).await?
     };
@@ -1579,7 +1792,7 @@ pub async fn cmd_fetch(env: Option<&str>, dir: &str, picks: &str) -> i32 {
     cmd_fetch_with_opts(env, dir, picks, true).await
 }
 
-/// Task 10 兼容入口：仅当 `images` 为真时才下图；评论策略按目录模式新契约走 `FetchDirFlags::default()`（首屏 1 页）。
+/// Task 10 兼容入口：仅当 images 为真时才下图；评论策略按目录模式新契约走 FetchDirFlags::default()（首屏 1 页）。
 pub async fn cmd_fetch_with_opts(env: Option<&str>, dir: &str, picks: &str, images: bool) -> i32 {
     cmd_fetch_dir_with_flags(env, dir, picks, images, &FetchDirFlags::default()).await
 }
@@ -1727,6 +1940,7 @@ pub async fn cmd_fetch_dir_with_flags(env: Option<&str>, dir: &str, picks: &str,
         }
         let row = &feeds[n - 1];
         let url = url_of(&row.id, &row.share);
+        let row_source = query_xsec_source(&row.share);
         let ua = session.user_agent.clone();
         let sub_dir = dir_path.join(safe_note_id_for_file(&row.id));
         let sub_img_dir = sub_dir.join("images");
@@ -1738,6 +1952,7 @@ pub async fn cmd_fetch_dir_with_flags(env: Option<&str>, dir: &str, picks: &str,
             &sub_img_dir,
             plan.clone(),
             flags.html,
+            row_source.as_deref(),
             &ua,
         ).await;
         let (outcome, image_report) = match fetched {
@@ -1755,6 +1970,7 @@ pub async fn cmd_fetch_dir_with_flags(env: Option<&str>, dir: &str, picks: &str,
             }
         };
         // 先落盘本篇文件与汇总 Markdown（在下方统一写汇总），遇 fatal_error 也先落盘再止损。
+        let mut saved_ok = true;
         match write_note_item_files(&sub_dir, &outcome, flags.redact, &account_tag) {
             Ok(_) => {
                 if let Some(report) = &image_report {
@@ -1768,17 +1984,25 @@ pub async fn cmd_fetch_dir_with_flags(env: Option<&str>, dir: &str, picks: &str,
                     eprintln!("[warn] 更新 xsec_token 索引失败: {e}");
                 }
             }
-            Err(e) => eprintln!("[warn] 写单篇落盘文件失败: {e}"),
+            Err(e) => {
+                saved_ok = false;
+                let msg = format!("写单篇落盘文件失败: {e}");
+                eprintln!("[warn] {msg}");
+                failures.push(serde_json::json!({"note_id": outcome.note_id, "error": msg}));
+                bad.push(format!("[{n}] {msg}"));
+            }
         }
         for w in &outcome.warnings {
             eprintln!("[warn] {w}");
             all_warnings.push(w.clone());
         }
         let fatal = outcome.fatal_error.clone().map(|e| (crate::error::exit_code_of(&e), format_api_error_brief(&e)));
-        items_json.push(note_json_item(&outcome, &sub_dir, flags.redact));
-        ok.push(outcome);
+        if saved_ok {
+            items_json.push(note_json_item(&outcome, &sub_dir, flags.redact));
+            ok.push(outcome);
+        }
         if let Some((code, msg)) = fatal {
-            stop_err = Some((code, format!("  [{n}] {msg}"), true));
+            stop_err = Some((code, format!("  [{n}] {msg}"), saved_ok));
             break;
         }
     }
@@ -1838,7 +2062,7 @@ pub async fn cmd_fetch_dir_with_flags(env: Option<&str>, dir: &str, picks: &str,
         }).to_string());
         return exit_code;
     }
-    if bad.len() == total { 1 } else { 0 }
+    if ok.len() == total && failures.is_empty() { 0 } else { 1 }
 }
 /// 合法的纯 note_id：长度 1..=32 且全部为 ASCII 字母数字。
 fn is_valid_bare_note_id(s: &str) -> bool {
@@ -2022,15 +2246,17 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
         eprintln!("批量全量评论一次最多 10 篇");
         return 2;
     }
-    let plan = comment_plan_for_flags(opts.comments, opts.all_comments, opts.replies, false, max_roots, false);
+    let plan = comment_plan_for_flags(opts.comments, opts.all_comments, opts.replies, full_comments, max_roots, false);
     let home_root = resolve_home(env);
-    // resolved: (note_id, xsec_token)。--html 模式允许无 token。
-    let mut resolved: Vec<(String, String)> = Vec::with_capacity(opts.targets.len());
+    // resolved: (note_id, xsec_token, xsec_source)。--html 模式允许无 token。
+    let mut resolved: Vec<(String, String, String)> = Vec::with_capacity(opts.targets.len());
     for target in &opts.targets {
         let trimmed = target.trim();
         let cache_key = if looks_like_http_url(trimmed) { parse_note_url(trimmed).note_id } else { trimmed.to_string() };
         let cached = lookup_cached_token(&home_root, &cache_key);
         let explicit = if opts.targets.len() == 1 { opts.token.as_deref() } else { None };
+        let url_source = if looks_like_http_url(trimmed) { query_xsec_source(trimmed) } else { None };
+        let xsec_source = url_source.unwrap_or_else(|| "pc_feed".to_string());
         if opts.html {
             if looks_like_http_url(trimmed) {
                 let parsed = parse_note_url(trimmed);
@@ -2041,20 +2267,24 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
                 let tok = if !parsed.xsec_token.is_empty() { parsed.xsec_token }
                     else if let Some(ex) = explicit.filter(|s| !s.trim().is_empty()) { ex.trim().to_string() }
                     else { cached.unwrap_or_default() };
-                resolved.push((parsed.note_id, tok));
+                resolved.push((parsed.note_id, tok, xsec_source));
             } else if is_valid_bare_note_id(trimmed) {
                 let tok = explicit.filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string()).or(cached).unwrap_or_default();
-                resolved.push((trimmed.to_string(), tok));
+                resolved.push((trimmed.to_string(), tok, xsec_source));
             } else {
                 eprintln!("非法 note_id（仅允许 1..=32 位 ASCII 字母数字）: {target:?}");
                 return 2;
             }
         } else {
             match resolve_note_target(target, explicit, cached.as_deref()) {
-                Ok(pair) => resolved.push(pair),
+                Ok(pair) => resolved.push((pair.0, pair.1, xsec_source)),
                 Err(msg) => {
-                    eprintln!("{msg}");
-                    return if msg.starts_with("非法") || msg.starts_with("笔记 URL 中的 note_id 非法") { 2 } else { 1 };
+                    if msg.starts_with("非法") || msg.starts_with("笔记 URL 中的 note_id 非法") {
+                        eprintln!("{msg}");
+                        return 2;
+                    }
+                    eprintln!("{msg}（可添加 --html 尝试网页兜底）");
+                    return 1;
                 }
             }
         }
@@ -2093,12 +2323,13 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
     let mut all_warnings: Vec<String> = Vec::new();
     let mut abort_exit: Option<(i32, String)> = None;
 
-    for (i, (note_id, token)) in resolved.iter().enumerate() {
+    for (i, (note_id, token, xsec_source)) in resolved.iter().enumerate() {
         if i > 0 {
             let gap = std::env::var("XHS_FETCH_NOTE_GAP_MS").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(2000);
             if gap > 0 { tokio::time::sleep(Duration::from_millis(gap)).await; }
         }
-        let url = format!("https://www.xiaohongshu.com/explore/{note_id}?xsec_token={token}&xsec_source=pc_search");
+        let url_query = crate::api::urlencode(&[("xsec_token", token.as_str()), ("xsec_source", xsec_source.as_str())]);
+        let url = format!("https://www.xiaohongshu.com/explore/{note_id}?{url_query}");
         let dir = match &opts.out_dir {
             Some(base) => if multi { base.join(note_id) } else { base.clone() },
             None => match &multi_base {
@@ -2108,7 +2339,7 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
         };
         let img_dir = dir.join("images");
         let ua = session.user_agent.clone();
-        let fetched = fetch_one_note_with_plan(&mut session, img_client.as_ref(), &url, note_id, &img_dir, plan.clone(), opts.html, &ua).await;
+        let fetched = fetch_one_note_with_plan(&mut session, img_client.as_ref(), &url, note_id, &img_dir, plan.clone(), opts.html, Some(xsec_source.as_str()), &ua).await;
         let (outcome, image_report) = match fetched {
             Ok(v) => v,
             Err(e) => {
@@ -2226,7 +2457,7 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
         }).to_string());
         return if all_ok { 0 } else { 1 };
     }
-    if fail_count == total { 1 } else { 0 }
+    if ok_count == total && fail_count == 0 { 0 } else { 1 }
 }
 /// 写 `images_manifest.json`（§23.2 L2452-2466）：顶层固定 4 键
 /// `note_id` / `source_total` / `saved_count` / `images`（`images` 直接序列化 `manifest_entries`）。

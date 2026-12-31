@@ -1148,10 +1148,11 @@ fn fetch_html_fallback_parses_initial_state_and_redirect_login_risk() {
     let initial = r#"<html><script>window.__INITIAL_STATE__ = {"note":{"noteDetailMap":{"68abc123":{"note":{"noteId":"68abc123","title":"HTML标题","desc":"HTML正文描述","type":"normal","user":{"nickname":"HTML作者"},"interactInfo":{"likedCount":"7","collectedCount":"2","commentCount":"0"},"imageList":[]}}}}};</script></html>"#;
     let mock = spawn_raw_mock(|_m, path, _b| {
         if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/api/sns/web/v1/feed") { return (200, vec![], "{\"success\":false,\"code\":300031,\"msg\":\"当前笔记暂时无法浏览\"}".into()); }
         if path.starts_with("/explore/loginnote123") { return (302, vec![("Location".to_string(), "/login?redirect=x".to_string())], String::new()); }
         if path.starts_with("/explore/risknote123") { return (302, vec![("Location".to_string(), "https://edith.xiaohongshu.com/captcha?verifyuuid=1".to_string())], String::new()); }
-        if path.starts_with("/explore/badhtml123") { return (200, vec![], "<html>no state</html>".into()); }
-        if path.starts_with("/explore/riskbody123") { return (200, vec![], "<html>captcha verifytype=60 verifyuuid=abc</html>".into()); }
+        if path.starts_with("/explore/badhtml123") { return (200, vec![], "<html><head><title>页面不存在</title></head><body>no state</body></html>".into()); }
+        if path.starts_with("/explore/riskbody123") { return (200, vec![], "<html><head><title>安全验证</title></head><body>请完成验证</body></html>".into()); }
         if path.starts_with("/explore/") { return (200, vec![], initial.to_string()); }
         (200, vec![], "{\"success\":true,\"data\":{}}".into())
     });
@@ -1889,5 +1890,316 @@ fn search_typed_success_writes_feeds_json() {
         .expect("应生成搜索目录");
     let feeds = std::fs::read_to_string(feeds_dir.join("feeds.json")).expect("feeds.json");
     assert!(feeds.contains("咖啡测评"), "{feeds}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+// ==================== Wave 6 / Task 11 fix round 1 新增测试 ====================
+
+#[test]
+fn fix1_c1_html_wrong_note_id_rejected_and_never_overwrites() {
+    let home = tmp_home("fix1-c1-wrong");
+    write_valid_cookies(&home);
+    let initial = r#"<html><script>window.__INITIAL_STATE__ = {"note":{"noteDetailMap":{"other_note":{"note":{"noteId":"other_note","title":"别的笔记","desc":"错内容"}}}} };</script></html>"#;
+    let mock = spawn_raw_mock(move |_m, path, _b| {
+        if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/explore/") { return (200, vec![], initial.to_string()); }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    // 预置目录里已有上一次成功的历史文件，验证本次失败不覆盖
+    let dir = home.join("out-c1");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("note.json"), "{\"historical\":true}").unwrap();
+    std::fs::write(dir.join("笔记.md"), "历史正文").unwrap();
+    // 缺 token + --html：直接走 HTML，返回其它 note_id 必须退 1 且不覆盖
+    let out = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/targetnote1?xsec_token=", "--html", "--out", dir.to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(out.status.code(), Some(1), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("不一致") || stderr.contains("拒绝"), "错误文案应说明身份不一致: {stderr}");
+    assert_eq!(std::fs::read_to_string(dir.join("note.json")).unwrap(), "{\"historical\":true}", "失败不得覆盖旧 note.json");
+    assert_eq!(std::fs::read_to_string(dir.join("笔记.md")).unwrap(), "历史正文");
+    // 全新目录失败时绝不生成 note.json / 笔记.md
+    let fresh = home.join("out-c1-fresh");
+    let out2 = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/targetnote1?xsec_token=", "--html", "--out", fresh.to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(out2.status.code(), Some(1));
+    assert!(!fresh.join("note.json").exists(), "IdMismatch 绝不生成 note.json");
+    assert!(!fresh.join("笔记.md").exists(), "IdMismatch 绝不生成 笔记.md");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fix1_c1_html_risk_words_in_matched_note_and_unique_idless_ok() {
+    let home = tmp_home("fix1-c1-words");
+    write_valid_cookies(&home);
+    let initial = r#"<html><script>window.__INITIAL_STATE__ = {"note":{"noteDetailMap":{"68abc123":{"note":{"noteId":"68abc123","title":"求助！小红书老是提示「安全验证」「请求过于频繁」怎么办？","desc":"正文含 captcha 与安全验证字样","type":"normal","user":{"nickname":"作者"}}}} }};</script></html>"#;
+    let idless = r#"<html><script>window.__INITIAL_SSR_STATE__ = {"note":{"noteDetailMap":{"opaque":{"note":{"title":"无ID笔记标题","desc":"无ID正文"}}}} };</script></html>"#;
+    let mock = spawn_raw_mock(move |_m, path, _b| {
+        if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/explore/idless12345") { return (200, vec![], idless.to_string()); }
+        if path.starts_with("/explore/") { return (200, vec![], initial.to_string()); }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    let d1 = home.join("out-words");
+    let out = run_fetch_env(&home, &["--note", "68abc123", "--html", "--out", d1.to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(out.status.code(), Some(0), "标题含安全验证但 ID 匹配必须退 0，stderr={}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d1.join("note.json")).unwrap()).unwrap();
+    assert!(v["note"]["title"].as_str().unwrap().contains("安全验证"));
+
+    let d2 = home.join("out-idless");
+    let out2 = run_fetch_env(&home, &["--note", "idless12345", "--html", "--out", d2.to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(out2.status.code(), Some(0), "唯一条目无 id 字段应降级采信，stderr={}", String::from_utf8_lossy(&out2.stderr));
+    assert!(String::from_utf8_lossy(&out2.stderr).contains("唯一 SSR 条目"), "stderr 应提示唯一无 ID 条目采信: {}", String::from_utf8_lossy(&out2.stderr));
+    let v2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d2.join("note.json")).unwrap()).unwrap();
+    assert_eq!(v2["note"]["title"], "无ID笔记标题");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fix1_i1_html_only_after_feed_business_error_or_missing_token() {
+    let home = tmp_home("fix1-i1-fallback");
+    write_valid_cookies(&home);
+    let initial = r#"<html><script>window.__INITIAL_STATE__ = {"note":{"noteDetailMap":{"noteHtml01":{"note":{"noteId":"noteHtml01","title":"HTML兜底标题","desc":"兜底正文"}}}}};</script></html>"#;
+    let feed_mode = Arc::new(std::sync::Mutex::new(String::from("ok")));
+    let feed_mode2 = feed_mode.clone();
+    let mock = spawn_raw_mock(move |_m, path, _body| {
+        if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/api/sns/web/v1/feed") {
+            match feed_mode2.lock().unwrap().as_str() {
+                "business" => return (200, vec![], "{\"success\":false,\"code\":300031,\"msg\":\"当前笔记暂时无法浏览\"}".into()),
+                "risk" => return (461, vec![], "{\"success\":false}".into()),
+                "login" => return (200, vec![], "{\"success\":false,\"code\":-100}".into()),
+                _ => return (200, vec![], feed_ok_json("noteHtml01", "API标题", &[])),
+            }
+        }
+        if path.starts_with("/explore/brandnew99") {
+            return (200, vec![], r#"<html><script>window.__INITIAL_STATE__ = {"note":{"noteDetailMap":{"brandnew99":{"note":{"noteId":"brandnew99","title":"全新笔记"}}}}};</script></html>"#.to_string());
+        }
+        if path.starts_with("/explore/") { return (200, vec![], initial.to_string()); }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    let count_html = || {
+        mock.requests.lock().unwrap().iter().filter(|(_, p)| p.starts_with("/explore/")).count()
+    };
+    // a) 有 token + --html，/feed 正常 -> 用 API 数据，0 次 HTML 请求
+    *feed_mode.lock().unwrap() = "ok".into();
+    let d1 = home.join("d-ok");
+    let out1 = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/noteHtml01?xsec_token=T&xsec_source=pc_feed", "--html", "--out", d1.to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(out1.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out1.stderr));
+    assert_eq!(count_html(), 0, "有 token 且 /feed 成功时绝不发 HTML 请求");
+    let v1: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d1.join("note.json")).unwrap()).unwrap();
+    assert_eq!(v1["note"]["title"], "API标题");
+
+    // b) 有 token + --html，/feed 普通 Business 失败 -> 1 次 HTML 兜底成功
+    *feed_mode.lock().unwrap() = "business".into();
+    let d2 = home.join("d-biz");
+    let out2 = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/noteHtml01?xsec_token=T", "--html", "--out", d2.to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(out2.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out2.stderr));
+    assert_eq!(count_html(), 1, "/feed 普通 Business 失败时恰发 1 次 HTML GET");
+    let v2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d2.join("note.json")).unwrap()).unwrap();
+    assert_eq!(v2["note"]["title"], "HTML兜底标题");
+
+    // c) 有 token + --html，/feed 461 风控 -> 不触发 HTML，直接退 5
+    *feed_mode.lock().unwrap() = "risk".into();
+    mock.requests.lock().unwrap().clear();
+    let out3 = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/noteHtml01?xsec_token=T", "--html", "--out", home.join("d-risk").to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(out3.status.code(), Some(5), "/feed 461 风控绝不回退 HTML: {}", String::from_utf8_lossy(&out3.stderr));
+    assert_eq!(count_html(), 0, "/feed 461 时 HTML 请求必须为 0");
+
+    // d) 有 token + --html，/feed -100 登录失效 -> 不触发 HTML，直接退 3
+    *feed_mode.lock().unwrap() = "login".into();
+    let out4 = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/noteHtml01?xsec_token=T", "--html", "--out", home.join("d-login").to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(out4.status.code(), Some(3));
+    assert_eq!(count_html(), 0);
+
+    // e) 不带 --html 缺 token：退 1 且 stderr 提示 --html，且 0 新网络请求
+    mock.requests.lock().unwrap().clear();
+    let out5 = run_fetch_env(&home, &["--note", "noteNoToken99", "--out", home.join("d-notok").to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(out5.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out5.stderr).contains("--html"), "stderr 应提示可添加 --html: {}", String::from_utf8_lossy(&out5.stderr));
+    assert_eq!(mock.requests.lock().unwrap().len(), 0, "不带 --html 缺 token 0 网络");
+
+    // f) 全新 home（无本地缓存 token）的 URL 未指定 xsec_source 时走 HTML 请求且 query 缺省 pc_feed
+    let fresh_home = tmp_home("fix1-i1-src-home");
+    write_valid_cookies(&fresh_home);
+    mock.requests.lock().unwrap().clear();
+    let of = run_fetch_env(&fresh_home, &["--note", "https://www.xiaohongshu.com/explore/brandnew99", "--html", "--out", fresh_home.join("d-src").to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(of.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&of.stderr));
+    {
+        let reqs = mock.requests.lock().unwrap();
+        let html_req = reqs.iter().find(|(_, p)| p.starts_with("/explore/")).expect("应发 HTML 请求");
+        assert!(html_req.1.contains("xsec_source=pc_feed"), "xsec_source 缺省应为 pc_feed: {}", html_req.1);
+    }
+    let _ = std::fs::remove_dir_all(&fresh_home);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fix1_i2_html_url_for_override_and_production() {
+    // 抽纯函数分支：override 非空 -> full_url 拦截；无 override/空白 -> www.xiaohongshu.com
+    let mock_base = "http://127.0.0.1:12345";
+    let pq = "/explore/abc?xsec_token=T&xsec_source=pc_feed";
+    assert_eq!(
+        xhs_cli::cli::html_fallback_url_for(pq, Some(mock_base)),
+        format!("{mock_base}{pq}")
+    );
+    assert_eq!(
+        xhs_cli::cli::html_fallback_url_for(pq, None),
+        format!("https://www.xiaohongshu.com{pq}")
+    );
+    assert_eq!(
+        xhs_cli::cli::html_fallback_url_for(pq, Some("   ")),
+        format!("https://www.xiaohongshu.com{pq}")
+    );
+}
+
+#[test]
+fn fix1_i3_replies_max_roots_20_budget_capped_at_40() {
+    let home = tmp_home("fix1-i3-budget40");
+    write_valid_cookies(&home);
+    let mock = spawn_raw_mock(move |_m, path, _b| {
+        if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/api/sns/web/v1/feed") { return (200, vec![], w6_feed_body("68abc123")); }
+        if path.starts_with("/api/sns/web/v2/comment/sub/page") {
+            // 子页 cursor 前进，has_more 恒 true
+            return (200, vec![], "{\"success\":true,\"data\":{\"has_more\":true,\"cursor\":\"sc-next\",\"comments\":[{\"id\":\"s1\",\"content\":\"子\"}]}}".into());
+        }
+        if path.starts_with("/api/sns/web/v2/comment/page") {
+            let rows: Vec<_> = (0..20).map(|i| serde_json::json!({"id": format!("r{i}"), "content": "根", "sub_comment_has_more": true, "sub_comment_cursor": "sc0", "user_info": {"nickname": "u", "user_id": format!("u{i}")}})).collect();
+            let body = serde_json::json!({"success": true, "data": {"has_more": true, "cursor": "page-next", "comments": rows}}).to_string();
+            return (200, vec![], body);
+        }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    let dir = home.join("replies20");
+    let out = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/68abc123?xsec_token=T", "--replies", "--max-roots", "20", "--json", "--out", dir.to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let (pages, subs) = {
+        let reqs = mock.requests.lock().unwrap();
+        let p = reqs.iter().filter(|(_, p)| p.starts_with("/api/sns/web/v2/comment/page")).count();
+        let s = reqs.iter().filter(|(_, p)| p.starts_with("/api/sns/web/v2/comment/sub/page")).count();
+        (p, s)
+    };
+    assert!(pages + subs <= 40, "--replies --max-roots 20 总评论请求必须 <= 40，实际 pages={pages} subs={subs} total={}", pages + subs);
+    let v: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).expect("stdout JSON");
+    assert_eq!(v["truncated_by_budget"], true, "达到 40 预算应标 truncated_by_budget: {v}");
+    let md = std::fs::read_to_string(dir.join("笔记.md")).unwrap();
+    assert!(md.contains("truncated_by_budget: true"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fix1_i4_partial_failure_exits_1_in_non_json_for_note_and_dir() {
+    let home = tmp_home("fix1-i4-partial");
+    write_valid_cookies(&home);
+    let mock = spawn_raw_mock(|_m, path, body| {
+        if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/api/sns/web/v1/feed") {
+            let id = source_note_id(body);
+            if id == "badNote" { return (200, vec![], "{\"success\":false,\"code\":404001,\"msg\":\"not found\"}".into()); }
+            return (200, vec![], w6_feed_body(&id));
+        }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    // --note 非 JSON 部分失败 -> 退 1
+    let out = run_fetch_env(&home, &[
+        "--note", "https://www.xiaohongshu.com/explore/goodNote?xsec_token=T1",
+        "--note", "https://www.xiaohongshu.com/explore/badNote?xsec_token=T2",
+        "--out", home.join("note-multi").to_str().unwrap(),
+    ], &mock.base_url, &[]);
+    assert_eq!(out.status.code(), Some(1), "--note 非 JSON 部分成功部分失败必须退 1，stderr={}", String::from_utf8_lossy(&out.stderr));
+
+    // 目录模式非 JSON 部分失败 -> 退 1
+    let dir = home.join("feeds-i4");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rows = vec![search_row("goodNote", "tok1", "好"), search_row("badNote", "tok2", "坏")];
+    std::fs::write(dir.join("feeds.json"), serde_json::to_string(&rows).unwrap()).unwrap();
+    let out2 = run_fetch_env(&home, &[dir.to_str().unwrap(), "--picks", "1,2"], &mock.base_url, &[]);
+    assert_eq!(out2.status.code(), Some(1), "目录模式非 JSON 部分成功部分失败必须退 1");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fix1_i5_dir_write_failure_not_counted_as_ok() {
+    let home = tmp_home("fix1-i5-writefail");
+    write_valid_cookies(&home);
+    let mock = spawn_raw_mock(|_m, path, body| {
+        if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/api/sns/web/v1/feed") { return (200, vec![], w6_feed_body(&source_note_id(body))); }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    let dir = home.join("feeds-i5");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rows = vec![search_row("noteA", "tokA", "甲"), search_row("noteB", "tokB", "乙")];
+    std::fs::write(dir.join("feeds.json"), serde_json::to_string(&rows).unwrap()).unwrap();
+    // 用同名目录占位 noteA 的 note.json，使原子 rename 失败（Windows 下目标为目录必失败）
+    std::fs::create_dir_all(dir.join("noteA").join("note.json")).unwrap();
+    let out = run_fetch_env(&home, &[dir.to_str().unwrap(), "--picks", "1,2", "--json"], &mock.base_url, &[]);
+    assert_eq!(out.status.code(), Some(1), "落盘失败不能报成功退 0: {}", String::from_utf8_lossy(&out.stdout));
+    let v: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(v["count"], 1, "落盘失败项不计入 count: {v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 1, "落盘失败项不进 items: {v}");
+    assert_eq!(v["failures"].as_array().unwrap().len(), 1, "落盘失败项应记入 failures: {v}");
+    assert_eq!(v["failures"][0]["note_id"], "noteA");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fix1_c8_html_71_2_redirect_order_and_200_shell_only() {
+    let home = tmp_home("fix1-c8-712");
+    write_valid_cookies(&home);
+    let risk_title = r#"<html><head><title>安全验证</title></head><body><p>普通说明</p></body></html>"#;
+    let normal_title_bad_body = r#"<html><head><title>小红书 - 你的生活指南</title></head><body>captcha verifyuuid=xx 安全验证</body></html>"#;
+    let mock = spawn_raw_mock(move |_m, path, _b| {
+        if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/explore/bothcaptcha") {
+            return (302, vec![("Location".to_string(), "/login?captcha=1&verifyuuid=secret-long-token".to_string())], String::new());
+        }
+        if path.starts_with("/explore/risk200title") { return (200, vec![], risk_title.to_string()); }
+        if path.starts_with("/explore/norm200body") { return (200, vec![], normal_title_bad_body.to_string()); }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    // 1) Location 同时含 login 与 captcha/verifyuuid：风控优先 -> 退 5，错误日志不打印完整 query token
+    let o1 = run_fetch_env(&home, &["--note", "bothcaptcha", "--html", "--out", home.join("b1").to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(o1.status.code(), Some(5), "captcha 优先于 login 应退 5，stderr={}", String::from_utf8_lossy(&o1.stderr));
+    assert!(!String::from_utf8_lossy(&o1.stderr).contains("secret-long-token"), "stderr 不得泄露完整 query token");
+
+    // 2) HTTP 200 无 noteDetailMap 但 <title> 是「安全验证」-> 退 5
+    let o2 = run_fetch_env(&home, &["--note", "risk200title", "--html", "--out", home.join("b2").to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(o2.status.code(), Some(5), "<title> 含安全验证且无目标笔记应退 5，stderr={}", String::from_utf8_lossy(&o2.stderr));
+
+    // 3) HTTP 200 无 noteDetailMap，<title> 正常而 <body> 含 captcha 字样 -> 退 1 而非 5（绝不扫 body 判风控）
+    let o3 = run_fetch_env(&home, &["--note", "norm200body", "--html", "--out", home.join("b3").to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(o3.status.code(), Some(1), "body 含 captcha 字样不得误判风控退 5，应退 1：stderr={}", String::from_utf8_lossy(&o3.stderr));
+}
+
+#[test]
+fn fix1_c8_html_71_3_extra_branches_and_get_counts() {
+    let home = tmp_home("fix1-c8-extra");
+    write_valid_cookies(&home);
+    let match_by_inner = r#"<html><script>window.__INITIAL_STATE__ = {"note":{"noteDetailMap":{"key1":{"note":{"noteId":"innerhit99","title":"内部ID命中"}}}}};</script></html>"#;
+    let two_idless = r#"<html><script>window.__INITIAL_STATE__ = {"note":{"noteDetailMap":{"k1":{"note":{"title":"甲"}},"k2":{"note":{"title":"乙"}}}}};</script></html>"#;
+    let mock = spawn_raw_mock(move |_m, path, _b| {
+        if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/explore/plainredir") { return (302, vec![("Location".to_string(), "/explore/target_note".to_string())], String::new()); }
+        if path.starts_with("/explore/logintitle") { return (200, vec![], "<html><head><title>登录</title></head><body></body></html>".into()); }
+        if path.starts_with("/explore/innerhit99") { return (200, vec![], match_by_inner.to_string()); }
+        if path.starts_with("/explore/twoidless") { return (200, vec![], two_idless.to_string()); }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    let get_count = || mock.requests.lock().unwrap().iter().filter(|(m, p)| m == "GET" && p.starts_with("/explore/")).count();
+
+    let r1 = run_fetch_env(&home, &["--note", "plainredir", "--html", "--out", home.join("e1").to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(r1.status.code(), Some(1), "普通 302 不跟随应退 1: {}", String::from_utf8_lossy(&r1.stderr));
+    assert_eq!(get_count(), 1, "普通 302 后 HTML GET 数恰为 1");
+
+    let r2 = run_fetch_env(&home, &["--note", "logintitle", "--html", "--out", home.join("e2").to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(r2.status.code(), Some(3), "<title>登录</title> 应退 3: {}", String::from_utf8_lossy(&r2.stderr));
+    assert_eq!(get_count(), 2, "登录页不应追加 HTML GET");
+
+    let r3 = run_fetch_env(&home, &["--note", "innerhit99", "--html", "--out", home.join("e3").to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(r3.status.code(), Some(0), "map_key 不等但内部 noteId 匹配应成功: {}", String::from_utf8_lossy(&r3.stderr));
+
+    let r4 = run_fetch_env(&home, &["--note", "twoidless", "--html", "--out", home.join("e4").to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(r4.status.code(), Some(1), "多条目无 id 歧义退 1: {}", String::from_utf8_lossy(&r4.stderr));
+    assert!(!home.join("e4").join("note.json").exists());
     let _ = std::fs::remove_dir_all(&home);
 }
