@@ -57,119 +57,203 @@ fn is_sensitive_key(k: &str) -> bool {
     SENSITIVE_KEYS.iter().any(|sk| sk.eq_ignore_ascii_case(k))
 }
 
+fn redact_xml_secret_tags(raw: &str) -> String {
+    let tags = ["signature", "securitytoken", "accesskeyid", "sessiontoken"];
+    let lower_all = raw.to_ascii_lowercase();
+    let mut out = String::with_capacity(raw.len());
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let mut found: Option<(usize, usize, usize)> = None; // (content_start, content_end, close_end)
+        let mut cursor = pos;
+        while let Some(lt_rel) = raw[cursor..].find('<') {
+            let lt = cursor + lt_rel;
+            let name_start = lt + 1;
+            if name_start >= raw.len() || !raw.as_bytes()[name_start].is_ascii_alphabetic() {
+                cursor = name_start.min(raw.len());
+                continue;
+            }
+            let after_name = raw[name_start..].find(|c: char| c.is_whitespace() || c == '>')
+                .map(|d| name_start + d).unwrap_or(raw.len());
+            if raw.as_bytes().get(after_name) != Some(&b'>') { cursor = after_name; continue; }
+            let tag_name = raw[name_start..after_name].to_ascii_lowercase();
+            let local = tag_name.rsplit(':').next().unwrap_or("");
+            if tags.contains(&local) {
+                let close_tag = format!("</{tag_name}>");
+                if let Some(close_rel) = lower_all[after_name + 1..].find(&close_tag) {
+                    let close_start = after_name + 1 + close_rel;
+                    found = Some((after_name + 1, close_start, close_start + close_tag.len()));
+                    break;
+                }
+            }
+            cursor = after_name + 1;
+        }
+        match found {
+            Some((content_start, content_end, close_end)) => {
+                out.push_str(&raw[pos..content_start]);
+                out.push_str("***");
+                out.push_str(&raw[content_end..close_end]);
+                pos = close_end;
+            }
+            None => { out.push_str(&raw[pos..]); break; }
+        }
+    }
+    out
+}
+
+/// 脱敏并清洗错误文本：XML 凭证脱敏 → 键值脱敏 → 单行净化 → 去首尾空白。
+pub fn sanitize_error_text(raw: &str) -> String {
+    let xml_clean = redact_xml_secret_tags(raw);
+    let secret_clean = redact_sensitive_values(&xml_clean);
+    let line_clean = crate::sanitize::sanitize_single_line(&secret_clean);
+    line_clean.trim().to_string()
+}
+
+fn is_val_term(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(c, ',' | ';' | '}' | ']' | '"' | '<' | '>' | '&')
+        || c == char::from(92)
+        || c == char::from(39)
+}
+
 /// 将敏感键对应的 value 替换为 ***，保留键名与分隔符结构。
 fn redact_sensitive_values(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let n = chars.len();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
+    let bs_c = char::from(92);
     while i < n {
-        // 形式 1：带引号 JSON 键 "key" : "value" 或 "key": value
-        if chars[i] == '"' {
-            if let Some(close_rel) = chars[i + 1..].iter().position(|&c| c == '"') {
-                let close = i + 1 + close_rel;
-                let key: String = chars[i + 1..close].iter().collect();
-                if is_sensitive_key(&key) {
-                    let mut j = close + 1;
-                    while j < n && chars[j].is_whitespace() {
-                        j += 1;
-                    }
-                    if j < n && chars[j] == ':' {
-                        j += 1;
-                        while j < n && chars[j].is_whitespace() {
-                            j += 1;
-                        }
-                        if j < n && chars[j] == '"' {
-                            let mut k = j + 1;
-                            while k < n && chars[k] != '"' {
-                                k += 1;
-                            }
-                            if k < n {
-                                out.push_str(&format!("\"{key}\":\"***\""));
-                                i = k + 1;
-                                continue;
-                            }
-                        } else if j < n {
-                            let mut k = j;
-                            while k < n
-                                && chars[k] != ','
-                                && chars[k] != '}'
-                                && !chars[k].is_whitespace()
-                            {
-                                k += 1;
-                            }
-                            out.push_str(&format!("\"{key}\":***"));
-                            i = k.max(i + 1);
-                            continue;
-                        }
-                    }
-                }
+        // 每轮先尝试匹配敏感键得到 after_sep（键 + 分隔符 + 分隔符后空白区间末尾）
+        let after_sep: Option<usize> = if chars[i] == '"' {
+            let mut ke = i + 1;
+            while ke < n && chars[ke] != '"' {
+                ke += 1;
             }
-            out.push('"');
-            i += 1;
-            continue;
-        }
-        // 形式 2：裸键 key=value 或 key: value（仅当首字符是 ASCII 字母时进入扫描，否则必走兜底 +1）
-        let prev_ok = if i == 0 {
-            true
+            if ke < n {
+                let key: String = chars[i + 1..ke]
+                    .iter()
+                    .collect::<String>()
+                    .trim_matches(|c: char| c == bs_c || c.is_whitespace())
+                    .to_ascii_lowercase();
+                if is_sensitive_key(&key) {
+                    let mut p = ke + 1;
+                    while p < n && (chars[p] == bs_c || chars[p].is_whitespace()) {
+                        p += 1;
+                    }
+                    if p < n && (chars[p] == ':' || chars[p] == '=') {
+                        p += 1;
+                        while p < n && chars[p].is_whitespace() {
+                            p += 1;
+                        }
+                        Some(p)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
-            let p = chars[i - 1];
-            !(p.is_ascii_alphanumeric() || p == '_')
-        };
-        if prev_ok && chars[i].is_ascii_alphabetic() {
-            let start_idx = i;
-            let mut j = i + 1;
+            let prev_ok = i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_');
+            let mut j = i;
             while j < n && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
                 j += 1;
             }
-            let key: String = chars[start_idx..j].iter().collect();
-            if j < n && (chars[j] == '=' || chars[j] == ':') && is_sensitive_key(&key) {
-                let sep = chars[j];
-                j += 1;
-                let masked = if j < n && chars[j] == '"' {
-                    j += 1;
-                    while j < n && chars[j] != '"' {
-                        j += 1;
+            if prev_ok && j > i {
+                let key: String = chars[i..j].iter().collect::<String>().to_ascii_lowercase();
+                if is_sensitive_key(&key) {
+                    let mut p = j;
+                    while p < n && chars[p].is_whitespace() {
+                        p += 1;
                     }
-                    if j < n {
-                        j += 1;
-                    }
-                    format!("{key}{sep}\"***\"")
-                } else {
-                    while j < n {
-                        let c = chars[j];
-                        if c.is_whitespace()
-                            || c == '&'
-                            || c == ';'
-                            || c == ','
-                            || c == '}'
-                            || c == ')'
-                        {
-                            break;
+                    if p < n && (chars[p] == ':' || chars[p] == '=') {
+                        p += 1;
+                        while p < n && chars[p].is_whitespace() {
+                            p += 1;
                         }
-                        j += 1;
+                        Some(p)
+                    } else {
+                        None
                     }
-                    format!("{key}{sep}***")
-                };
-                out.push_str(&masked);
-                i = j.max(i + 1);
-                continue;
+                } else {
+                    None
+                }
+            } else {
+                None
             }
-            out.extend(chars[start_idx..j].iter());
-            i = j;
+        };
+
+        let Some(after_sep) = after_sep else {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        };
+
+        out.extend(chars[i..after_sep].iter());
+        let p = after_sep;
+        // 转义引号起始
+        if p + 1 < n && chars[p] == bs_c && chars[p + 1] == '"' {
+            out.push(bs_c);
+            out.push('"');
+            out.push_str("***");
+            let mut k = p + 2;
+            while k + 1 < n {
+                if chars[k] == bs_c && chars[k + 1] == '"' {
+                    break;
+                }
+                k += 1;
+            }
+            if k + 1 < n {
+                out.push(bs_c);
+                out.push('"');
+                i = k + 2;
+            } else {
+                i = n;
+            }
             continue;
         }
-        out.push(chars[i]);
-        i += 1;
+        // 普通引号起始
+        if p < n && chars[p] == '"' {
+            out.push('"');
+            out.push_str("***");
+            let mut k = p + 1;
+            while k < n {
+                if chars[k] == bs_c && k + 1 < n {
+                    k += 2;
+                } else if chars[k] == '"' {
+                    break;
+                } else {
+                    k += 1;
+                }
+            }
+            if k < n {
+                out.push('"');
+                i = k + 1;
+            } else {
+                i = n;
+            }
+            continue;
+        }
+        // 裸值
+        let mut k = p;
+        while k < n && !is_val_term(chars[k]) {
+            k += 1;
+        }
+        if k > p {
+            out.push_str("***");
+            i = k;
+        } else {
+            if p < n {
+                out.push(chars[p]);
+            }
+            i = if p < n { p + 1 } else { n };
+        }
     }
     out
 }
 
-fn sanitize_error_text(raw: &str) -> String {
-    let cleaned = crate::sanitize::sanitize_single_line(raw);
-    let trimmed = cleaned.trim();
-    redact_sensitive_values(trimmed).trim().to_string()
-}
 fn risk_err(msg: &str, headers: &[(String, String)]) -> ApiError {
     ApiError {
         kind: ErrorKind::RiskBlocked,
@@ -224,7 +308,7 @@ pub fn classify_response(status: u16, body: &str, headers: &[(String, String)]) 
                 .get("msg")
                 .and_then(|m| m.as_str())
                 .filter(|s| !s.is_empty())
-                .map(|s| sanitize_error_text(&s.chars().take(200).collect::<String>()))
+                .map(|s| sanitize_error_text(s).chars().take(200).collect::<String>())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("业务请求失败（code={}）", code.unwrap_or(0)));
             return Err(ApiError {
@@ -237,7 +321,7 @@ pub fn classify_response(status: u16, body: &str, headers: &[(String, String)]) 
         }
     }
     if !(200..300).contains(&status) {
-        let snippet = sanitize_error_text(&body.chars().take(200).collect::<String>());
+        let snippet: String = sanitize_error_text(body).chars().take(200).collect();
         let message = if snippet.is_empty() {
             format!("HTTP {status} 请求失败")
         } else {

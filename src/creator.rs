@@ -262,7 +262,7 @@ pub async fn upload_one_image(session: &mut crate::session::Session, path: &Path
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         let body_text = resp.text().await.unwrap_or_default();
-        let snippet: String = body_text.trim().chars().take(300).collect();
+        let snippet: String = crate::error::sanitize_error_text(&body_text).chars().take(300).collect();
         let msg = if snippet.is_empty() {
             format!("图片上传被拒绝（HTTP {status}）")
         } else {

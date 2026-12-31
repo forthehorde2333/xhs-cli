@@ -28,7 +28,7 @@ pub fn sanitize_single_line(s: &str) -> String {
             '\u{9b}' => i = skip_csi(&chars, i + 1),
             '\u{80}'..='\u{9f}' => i += 1,
             c if is_bidi_or_zero_width(c) => i += 1,
-            c if c.is_control() => {
+            c if c.is_control() || c == char::from_u32(0x2028).unwrap() || c == char::from_u32(0x2029).unwrap() => {
                 out.push(' ');
                 i += 1;
             }

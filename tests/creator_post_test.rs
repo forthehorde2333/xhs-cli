@@ -340,7 +340,7 @@ fn spawn_upload_reject_mock(body: String) -> (String, std::sync::Arc<Mutex<Vec<S
                 let _ = stream.flush();
                 continue;
             }
-            respond(&mut stream, "200 OK", r#"{"code":0}"#);
+            respond(&mut stream, "200 OK", "function getdss() { return '1700000000000'; };");
         }
     });
     thread::sleep(std::time::Duration::from_millis(50));
@@ -368,6 +368,7 @@ async fn upload_one_image_error_includes_first_300_chars_of_response_body() {
     let (url, _events) = spawn_upload_reject_mock(long_body.clone());
     unsafe {
         std::env::set_var("XHS_EDITH_BASE_URL_OVERRIDE", &url);
+        std::env::set_var("XHS_DS_BASE_URL_OVERRIDE", &url);
         std::env::set_var("XHS_ROS_BASE_URL_OVERRIDE", &url);
     }
     struct Guard;
@@ -375,6 +376,7 @@ async fn upload_one_image_error_includes_first_300_chars_of_response_body() {
         fn drop(&mut self) {
             unsafe {
                 std::env::remove_var("XHS_EDITH_BASE_URL_OVERRIDE");
+                std::env::remove_var("XHS_DS_BASE_URL_OVERRIDE");
                 std::env::remove_var("XHS_ROS_BASE_URL_OVERRIDE");
             }
         }
@@ -390,5 +392,83 @@ async fn upload_one_image_error_includes_first_300_chars_of_response_body() {
     assert!(err.message.contains(&"错".repeat(300)), "应附前 300 字响应体: len={}", err.message.chars().count());
     assert!(!err.message.contains(&"错".repeat(301)), "响应体应截断到 300 字: len={}", err.message.chars().count());
     assert!(err.message.chars().count() < 400, "总长应受控: {}", err.message.chars().count());
+    let _ = std::fs::remove_file(&img);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn upload_one_image_redacts_xml_credentials() {
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let xml_body = "<Error><Signature>sigLEAK123456</Signature><SecurityToken>tokLEAK987</SecurityToken></Error>";
+    // 自建合并 mock：DS 请求返回 getdss 脚本，permit 返回凭证，PUT 返回含 XML 凭证的 403。
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            let (mut stream, _) = match listener.accept() {
+                Ok(s) => s,
+                Err(_) => { thread::sleep(std::time::Duration::from_millis(20)); continue; }
+            };
+            stream.set_nonblocking(false).ok();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(3))).ok();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 8192];
+            loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        let s = String::from_utf8_lossy(&buf);
+                        if let Some(pos) = s.find("\r\n\r\n") {
+                            let cl = s.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+                            if buf.len() >= pos + 4 + cl { break; }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            let first = text.lines().next().unwrap_or("").to_string();
+            let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+            if path.contains("upload/creator/permit") {
+                respond(&mut stream, "200 OK", r#"{"code":0,"data":{"uploadTempPermits":[{"uploadAddr":"ros-upload.xiaohongshu.com","fileIds":["spectrum/fakefile1"],"expireTime":1780003600,"token":"tok"}]}}"#);
+            } else if path.starts_with("/spectrum/") {
+                let r = format!("HTTP/1.1 403 Forbidden\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", xml_body.len(), xml_body);
+                let _ = stream.write_all(r.as_bytes());
+                let _ = stream.flush();
+            } else {
+                respond(&mut stream, "200 OK", "function getdss() { return '1700000000000'; };");
+            }
+        }
+    });
+    thread::sleep(std::time::Duration::from_millis(50));
+    let url = format!("http://127.0.0.1:{port}");
+    unsafe {
+        std::env::set_var("XHS_EDITH_BASE_URL_OVERRIDE", &url);
+        std::env::set_var("XHS_DS_BASE_URL_OVERRIDE", &url);
+        std::env::set_var("XHS_ROS_BASE_URL_OVERRIDE", &url);
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe {
+                std::env::remove_var("XHS_EDITH_BASE_URL_OVERRIDE");
+                std::env::remove_var("XHS_DS_BASE_URL_OVERRIDE");
+                std::env::remove_var("XHS_ROS_BASE_URL_OVERRIDE");
+            }
+        }
+    }
+    let _guard = Guard;
+    let tmp = std::env::temp_dir().join(format!("xhs-upload-redact-img-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).ok();
+    let img = tmp.join("e.png");
+    sample_png(&img);
+    let mut s = make_upload_session(1, "uredact");
+    let err = upload_one_image(&mut s, &img).await.unwrap_err();
+    assert!(!err.message.contains("sigLEAK123456"), "XML Signature 不得泄露: {}", err.message);
+    assert!(!err.message.contains("tokLEAK987"), "XML SecurityToken 不得泄露: {}", err.message);
     let _ = std::fs::remove_file(&img);
 }

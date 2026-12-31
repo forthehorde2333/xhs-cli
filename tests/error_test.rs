@@ -234,3 +234,41 @@ fn header_value_with_control_chars_is_ignored() {
     assert_eq!(e.verify_uuid, None, "含 ESC 的响应头不得读取");
 }
 
+
+#[test]
+fn redact_escaped_quote_value_does_not_leak_tail_or_swallow_next_key() {
+    let bsq = format!("{}{}", char::from(92), char::from(34)); // 两个字符：反斜杠 + 双引号
+    let inner = format!("{{\"xsec_token\":\"abc{bsq}defSECRET456\",\"other\":\"keep\"}}");
+    let body = serde_json::json!({"success": false, "code": 500, "msg": inner}).to_string();
+    let err = classify_response(200, &body, &[]).unwrap_err();
+    assert!(!err.message.contains("defSECRET456"), "转义引号后的秘密尾部不得泄露: {}", err.message);
+    assert!(err.message.contains("keep"), "非敏感后续字段必须保留: {}", err.message);
+}
+
+#[test]
+fn redact_double_escaped_json_key_and_value() {
+    let bsq = format!("{}{}", char::from(92), char::from(34));
+    let secret = "abcSECRET789def";
+    let log_fragment = format!("log={bsq}xsec_token{bsq}:{bsq}{secret}{bsq}");
+    let body = serde_json::json!({"success": false, "code": 500, "msg": log_fragment}).to_string();
+    let err = classify_response(200, &body, &[]).unwrap_err();
+    assert!(!err.message.contains(secret), "二次转义 token 不得泄露: {}", err.message);
+}
+
+#[test]
+fn redact_bare_key_colon_space_and_url_query() {
+    let s = xhs_cli::error::sanitize_error_text("invalid signature, sign: s3cr3tValue99 ok");
+    assert!(!s.contains("s3cr3tValue99"), "冒号后空格的密钥必须脱敏: {s}");
+    let u = xhs_cli::error::sanitize_error_text("https://a.com/x?xsec_token=SECRET123&xsec_source=pc_search");
+    assert!(!u.contains("SECRET123"), "URL token 必须脱敏: {u}");
+    assert!(u.contains("pc_search"), "后续参数保留: {u}");
+}
+
+#[test]
+fn redact_before_truncating_200_never_leaks_cut_token() {
+    let secret = "SECRETTAIL".repeat(8);
+    let pad = "x".repeat(160);
+    let body = format!("{pad} token={secret} end");
+    let err = classify_response(500, &body, &[]).unwrap_err();
+    assert!(!err.message.contains("SECRETTAIL"), "截断落在 token 中间时绝不能漏明文: {}", err.message);
+}
