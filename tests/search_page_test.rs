@@ -271,6 +271,261 @@ fn default_local() -> LocalFilterOpts {
     LocalFilterOpts::default()
 }
 
+fn has_corner_publish_time(item: &Value, text: &str) -> Value {
+    let mut v = item.clone();
+    v["note_card"]["corner_tag_info"] = json!([{"type": "publish_time", "text": text}]);
+    v
+}
+
+#[test]
+fn publish_time_corner_tag_16_chars_limit_and_trim() {
+    // M-2 / Spec §64.4：<=16 字（trim 后非空）采用；>16 字或非字符串/纯空白忽略并回退时间戳格式化。
+    let normal = has_corner_publish_time(&note_item("n1", "标题", "正文", 1, "作者"), "07-30");
+    let rows = xhs_cli::api::search::map_search_items(&json!({"data": {"items": [normal]}}));
+    assert_eq!(rows[0].publish_time_text, "07-30");
+
+    let spaced = has_corner_publish_time(&note_item("n2", "标题", "正文", 1, "作者"), "  3天前  ");
+    let rows = xhs_cli::api::search::map_search_items(&json!({"data": {"items": [spaced]}}));
+    assert_eq!(rows[0].publish_time_text, "3天前", "角标文本应 trim");
+
+    let exact16 = "字".repeat(16);
+    let ok16 = has_corner_publish_time(&note_item("n3", "标题", "正文", 1, "作者"), &exact16);
+    let rows = xhs_cli::api::search::map_search_items(&json!({"data": {"items": [ok16]}}));
+    assert_eq!(rows[0].publish_time_text, exact16, "16 个 Unicode 字符应保留");
+
+    let over17 = "字".repeat(17);
+    let bad17 = has_corner_publish_time(&note_item("n4", "标题", "正文", 1, "作者"), &over17);
+    let rows = xhs_cli::api::search::map_search_items(&json!({"data": {"items": [bad17]}}));
+    assert_eq!(rows[0].publish_time_text, "", "无 time 时间戳且角标超长时保持空串（Spec §64.4）");
+
+    let mut bad17_with_ts = has_corner_publish_time(&note_item("n4b", "标题", "正文", 1, "作者"), &over17);
+    bad17_with_ts["note_card"]["time"] = json!(1_700_000_000_000_i64);
+    let rows = xhs_cli::api::search::map_search_items(&json!({"data": {"items": [bad17_with_ts]}}));
+    assert_ne!(rows[0].publish_time_text, over17, "17 字角标必须拒绝，回退时间戳格式化");
+    assert_eq!(rows[0].publish_time_text, "2023-11-15");
+
+    // 首个 publish_time 超长时跳过它找下一个合法 publish_time，绝不读 ubt_sig_token。
+    let mut multi = note_item("n5", "标题", "正文", 1, "作者");
+    multi["note_card"]["time"] = json!(0);
+    multi["note_card"]["corner_tag_info"] = json!([
+        {"type": "ubt_sig_token", "text": "RAbGN23tpB4vjwki4gX44pWHRJe2"},
+        {"type": "publish_time", "text": "这是一个非常非常非常非常非常非常非常非常长的加密串乱码令牌"},
+        {"type": "publish_time", "text": " 07-30 "}
+    ]);
+    let rows = xhs_cli::api::search::map_search_items(&json!({"data": {"items": [multi]}}));
+    assert_eq!(rows[0].publish_time_text, "07-30", "超长角标应跳过并取下一个合法 publish_time");
+}
+
+#[tokio::test]
+async fn first_page_unconfirmed_empty_probe_gets_notes_on_page2() {
+    let _lock = ENV_LOCK.lock().await;
+    let mock = spawn_search_mock(|seq, _body| {
+        if seq == 0 {
+            (200, page_body(Vec::new(), json!(true)), vec![])
+        } else {
+            (
+                200,
+                page_body(vec![note_item("probe-hit", "补探命中", "正文", 5, "作者")], json!(false)),
+                vec![],
+            )
+        }
+    });
+    let _guard = install_env(&mock.base_url);
+    let (mut s, home) = mock_session("probe-p2-hit");
+
+    let out = search_notes_with_opts(
+        &mut s,
+        "咖啡",
+        10,
+        &SearchFilterOpts::default(),
+        &default_local(),
+    )
+    .await
+    .expect("应 Ok");
+    assert_eq!(mock.search_post_count(), 2, "首页未确认空包必须补探第 2 页");
+    assert_eq!(out.business_requests, 2);
+    assert_eq!(out.pages_fetched, 2);
+    assert_eq!(out.rows.len(), 1);
+    assert_eq!(out.rows[0].id, "probe-hit");
+    assert_eq!(out.abort_exit_code, None);
+    assert!(!out.partial);
+    let reqs = mock.search_reqs();
+    let b1: Value = serde_json::from_str(&reqs[0].body).unwrap();
+    let b2: Value = serde_json::from_str(&reqs[1].body).unwrap();
+    assert_eq!(b1["page"], json!(1));
+    assert_eq!(b2["page"], json!(2));
+    assert_eq!(b1["search_id"], b2["search_id"], "补探必须沿用同一 search_id");
+    assert_eq!(b1["session_id"], b2["session_id"], "补探必须沿用同一 session_id");
+    assert!(!out.last_page_explicit_empty, "第 2 页非空页 is_explicit_empty_search 为 false");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn first_page_unconfirmed_empty_probe_still_unconfirmed_empty_stops_at_2() {
+    let _lock = ENV_LOCK.lock().await;
+    let mock = spawn_search_mock(|_seq, _body| {
+        (200, page_body(Vec::new(), json!(true)), vec![])
+    });
+    let _guard = install_env(&mock.base_url);
+    let (mut s, home) = mock_session("probe-p2-unconfirmed");
+
+    let out = search_notes_with_opts(
+        &mut s,
+        "咖啡",
+        10,
+        &SearchFilterOpts::default(),
+        &default_local(),
+    )
+    .await
+    .expect("应 Ok");
+    assert_eq!(mock.search_post_count(), 2, "补探第 2 页仍空必须停止，绝不发第 3 次");
+    assert_eq!(out.business_requests, 2);
+    assert!(out.rows.is_empty());
+    assert!(!out.last_page_explicit_empty, "第 2 页 has_more:true + items:[] → 未确认空");
+    assert_eq!(out.abort_exit_code, None);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn first_page_unconfirmed_empty_probe_page2_explicit_false() {
+    let _lock = ENV_LOCK.lock().await;
+    let mock = spawn_search_mock(|seq, _body| {
+        if seq == 0 {
+            (200, page_body(Vec::new(), json!(true)), vec![])
+        } else {
+            (200, page_body(Vec::new(), json!(false)), vec![])
+        }
+    });
+    let _guard = install_env(&mock.base_url);
+    let (mut s, home) = mock_session("probe-p2-explicit");
+
+    let out = search_notes_with_opts(
+        &mut s,
+        "咖啡",
+        10,
+        &SearchFilterOpts::default(),
+        &default_local(),
+    )
+    .await
+    .expect("应 Ok");
+    assert_eq!(mock.search_post_count(), 2);
+    assert!(out.rows.is_empty());
+    assert!(out.last_page_explicit_empty, "第 2 页 has_more:false + items:[] → 显式空");
+    assert!(!out.saw_non_note_or_empty_items);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn first_page_empty_items_missing_has_more_also_probes_page2_once() {
+    let _lock = ENV_LOCK.lock().await;
+    let page1 = json!({"success": true, "code": 0, "data": {"items": []}}).to_string();
+    let page2 = json!({"success": true, "code": 0, "data": {"items": []}}).to_string();
+    let mock = spawn_search_mock(move |seq, _body| {
+        if seq == 0 {
+            (200, page1.clone(), vec![])
+        } else {
+            (200, page2.clone(), vec![])
+        }
+    });
+    let _guard = install_env(&mock.base_url);
+    let (mut s, home) = mock_session("probe-missing-hm");
+
+    let out = search_notes_with_opts(
+        &mut s,
+        "咖啡",
+        10,
+        &SearchFilterOpts::default(),
+        &default_local(),
+    )
+    .await
+    .expect("应 Ok");
+    assert_eq!(mock.search_post_count(), 2, "has_more 缺失同样属于未确认空包，补探 1 次后停止");
+    assert!(out.rows.is_empty());
+    assert!(!out.last_page_explicit_empty);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn is_explicit_empty_search_truth_table() {
+    use xhs_cli::api::search::is_explicit_empty_search;
+    // has_more:false + items:[] → true
+    assert!(is_explicit_empty_search(&json!({"data": {"has_more": false, "items": []}})));
+    // items 缺失 / null + has_more:0 / "false" → true
+    assert!(is_explicit_empty_search(&json!({"data": {"has_more": 0}})));
+    assert!(is_explicit_empty_search(&json!({"data": {"has_more": "false", "items": null}})));
+    assert!(is_explicit_empty_search(&json!({"data": {"has_more": "0"}})));
+    assert!(is_explicit_empty_search(&json!({"data": {"has_more": false, "items": []}})));
+    // items:[] + has_more:true → false；has_more 缺失 → false；has_more:1 / "true" → false
+    assert!(!is_explicit_empty_search(&json!({"data": {"has_more": true, "items": []}})));
+    assert!(!is_explicit_empty_search(&json!({"data": {"items": []}})));
+    assert!(!is_explicit_empty_search(&json!({"data": {"has_more": 1, "items": []}})));
+    assert!(!is_explicit_empty_search(&json!({"data": {"has_more": "true", "items": []}})));
+    assert!(!is_explicit_empty_search(&json!({"data": {"has_more": null, "items": []}})));
+    // items 非空（含非笔记卡）→ false
+    assert!(!is_explicit_empty_search(&json!({"data": {"has_more": false, "items": [{"type": "live"}]}})));
+    // items 非数组（数字/对象）→ false
+    assert!(!is_explicit_empty_search(&json!({"data": {"has_more": false, "items": 0}})));
+    assert!(!is_explicit_empty_search(&json!({"data": {"has_more": false, "items": {}}})));
+    // data 非对象 / 缺失 / 根非对象 → false
+    assert!(!is_explicit_empty_search(&json!({"data": null, "has_more": false})));
+    assert!(!is_explicit_empty_search(&json!({"data": [], "has_more": false})));
+    assert!(!is_explicit_empty_search(&json!({"data": "x"})));
+    assert!(!is_explicit_empty_search(&json!({"has_more": false, "items": []})));
+    assert!(!is_explicit_empty_search(&json!([])));
+}
+
+#[tokio::test]
+async fn search_notes_with_budget_respects_max_requests_3() {
+    use xhs_cli::api::search::search_notes_with_budget;
+    let _lock = ENV_LOCK.lock().await;
+    let mock = spawn_search_mock(|seq, _body| {
+        (200, page_body(full_page(&format!("b{seq}"), 5), json!(true)), vec![])
+    });
+    let _guard = install_env(&mock.base_url);
+    let (mut s, home) = mock_session("budget-3");
+
+    let out = search_notes_with_budget(
+        &mut s,
+        "咖啡",
+        100,
+        &SearchFilterOpts::default(),
+        &default_local(),
+        3,
+    )
+    .await
+    .expect("应 Ok");
+    assert_eq!(mock.search_post_count(), 3, "max_requests=3 且一直 has_more:true 必须恰好 3 次 POST");
+    assert_eq!(out.business_requests, 3);
+    assert_eq!(out.pages_fetched, 3);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn search_notes_with_budget_max_requests_1_forbids_probe() {
+    use xhs_cli::api::search::search_notes_with_budget;
+    let _lock = ENV_LOCK.lock().await;
+    let mock = spawn_search_mock(|_seq, _body| {
+        (200, page_body(Vec::new(), json!(true)), vec![])
+    });
+    let _guard = install_env(&mock.base_url);
+    let (mut s, home) = mock_session("budget-1-no-probe");
+
+    let out = search_notes_with_budget(
+        &mut s,
+        "咖啡",
+        100,
+        &SearchFilterOpts::default(),
+        &default_local(),
+        1,
+    )
+    .await
+    .expect("应 Ok");
+    assert_eq!(mock.search_post_count(), 1, "预算耗尽时不得再补探第 2 页");
+    assert_eq!(out.business_requests, 1);
+    assert!(!out.last_page_explicit_empty);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 // ---------- 常量与纯函数 ----------
 
 #[test]
@@ -620,7 +875,9 @@ async fn empty_items_page_marks_last_page_explicit_empty_and_stops() {
     .await
     .expect("应 Ok");
     assert_eq!(mock.search_post_count(), 2, "上一页 raw_items 非空才允许再翻一页");
-    assert!(outcome.last_page_explicit_empty, "raw_len==0 必须标记");
+    // Spec §73.1 契约修订：last_page_explicit_empty 改为记录 is_explicit_empty_search 判定值，
+    // 第 2 页 items:[] 但 has_more:true 属于「未确认空包」，应为 false（原为 true）。
+    assert!(!outcome.last_page_explicit_empty, "has_more:true 未确认零结果，不应标记显式空");
     assert!(!outcome.saw_non_note_or_empty_items, "raw_len==0 不算「非笔记/空 items」");
     assert_eq!(outcome.rows.len(), 20);
     let _ = std::fs::remove_dir_all(&home);

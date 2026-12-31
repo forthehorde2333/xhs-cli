@@ -128,12 +128,15 @@ pub fn map_search_items(v: &Value) -> Vec<SearchRow> {
         if publish_time_text.is_empty()
             && let Some(corner) = card.get("corner_tag_info").and_then(Value::as_array)
         {
+            // M-2 / Spec §64.4：只取 type == "publish_time" 且 trim 非空、<= 16 字的首个角标。
             publish_time_text = corner
                 .iter()
-                .find(|c| c.get("type").and_then(Value::as_str) == Some("publish_time"))
-                .and_then(|c| c.get("text"))
-                .map(|t| text_of(Some(t)))
-                .unwrap_or_default();
+                .filter(|c| c.get("type").and_then(Value::as_str) == Some("publish_time"))
+                .filter_map(|c| c.get("text").and_then(Value::as_str))
+                .map(str::trim)
+                .find(|t| !t.is_empty() && t.chars().count() <= 16)
+                .unwrap_or("")
+                .to_string();
         }
         if publish_time_text.is_empty() && publish_time > 0 {
             publish_time_text = format_ms_ymd(publish_time);
@@ -307,7 +310,7 @@ pub struct SearchPagesOutcome {
     /// 是为了让旧入口 [`search_notes_typed`] 能原样向上抛、让 MCP 的 `record_result`
     /// 收到 `Err(RiskBlocked)` 触发熔断。
     pub abort_error: Option<crate::error::ApiError>,
-    /// 最后一页 `data.items` 显式为空数组（真零结果信号）。
+    /// 最近一次成功业务响应页是否被平台明确确认为零结果（`is_explicit_empty_search` 判定值）。
     pub last_page_explicit_empty: bool,
     /// 出现过「原始页非空但过滤后为空」（非笔记卡片）的页。
     pub saw_non_note_or_empty_items: bool,
@@ -325,6 +328,28 @@ pub(crate) fn row_user_id(row: &SearchRow) -> Option<String> {
         None
     } else {
         Some(row.user_id.clone())
+    }
+}
+
+/// 仅当 data.has_more 明确为 false（布尔 false、整数 0 或字符串 "false"/"0"）且原始 items 为数组空或缺失时，
+/// 才认定平台明确确认「服务端零结果」；若 has_more 为 true 或缺失，即便 items 为空也不视为确认零结果。
+pub fn is_explicit_empty_search(v: &serde_json::Value) -> bool {
+    let Some(data) = v.get("data").and_then(|d| d.as_object()) else {
+        return false;
+    };
+    let items_empty = match data.get("items") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Array(a)) => a.is_empty(),
+        _ => false, // items 不是数组（异常结构）时保守视为未确认空
+    };
+    if !items_empty {
+        return false;
+    }
+    match data.get("has_more") {
+        Some(serde_json::Value::Bool(b)) => !*b,
+        Some(serde_json::Value::Number(n)) => n.as_i64() == Some(0),
+        Some(serde_json::Value::String(s)) => matches!(s.as_str(), "false" | "0"),
+        _ => false,
     }
 }
 
@@ -413,6 +438,27 @@ pub async fn search_notes_with_opts(
     opts: &SearchFilterOpts,
     local: &LocalFilterOpts,
 ) -> Result<SearchPagesOutcome, crate::error::ApiError> {
+    search_notes_with_budget(
+        s,
+        keyword,
+        count,
+        opts,
+        local,
+        MAX_TOTAL_SEARCH_REQUESTS,
+    )
+    .await
+}
+
+/// 带单次关键词请求预算的搜索入口（Spec §73.1 与跨关键词总请求 ≤30 约束）。
+pub async fn search_notes_with_budget(
+    s: &mut crate::session::Session,
+    keyword: &str,
+    count: usize,
+    opts: &SearchFilterOpts,
+    local: &LocalFilterOpts,
+    max_requests: u32,
+) -> Result<SearchPagesOutcome, crate::error::ApiError> {
+    let budget = max_requests.min(MAX_TOTAL_SEARCH_REQUESTS);
     let mut out = SearchPagesOutcome::default();
     if count == 0 {
         return Ok(out);
@@ -424,11 +470,13 @@ pub async fn search_notes_with_opts(
     let mut page: u32 = 1;
     let mut has_more = true;
     let mut prev_raw_non_empty = true;
+    // Spec §73.1：首页空数组未获平台明确零结果确认时，允许补发第 2 页一次。
+    let mut probe_next_page = false;
     while out.rows.len() < count
         && page <= MAX_SEARCH_PAGES
-        && out.business_requests < MAX_TOTAL_SEARCH_REQUESTS
-        && has_more
-        && prev_raw_non_empty
+        && out.business_requests < budget
+        && (has_more || probe_next_page)
+        && (prev_raw_non_empty || probe_next_page)
     {
         if page > 1 {
             let gap = search_page_gap_ms();
@@ -504,9 +552,9 @@ pub async fn search_notes_with_opts(
             ));
             return Ok(out);
         }
-        if raw_len == 0 {
-            out.last_page_explicit_empty = true;
-        } else if raw_items.is_empty() {
+        // Spec §73.1：记录最近一次成功业务响应页的显式零结果判定（非空页自然为 false）。
+        out.last_page_explicit_empty = is_explicit_empty_search(&v);
+        if raw_len > 0 && raw_items.is_empty() {
             out.saw_non_note_or_empty_items = true;
         }
         let page_rows = map_search_items(&serde_json::json!({"data": {"items": raw_items.clone()}}));
@@ -544,6 +592,18 @@ pub async fn search_notes_with_opts(
         if out.rows.len() >= count {
             out.rows.truncate(count);
             break;
+        }
+        probe_next_page = first_page
+            && raw_len == 0
+            && items_is_array
+            && !out.last_page_explicit_empty
+            && out.business_requests < budget
+            && page < MAX_SEARCH_PAGES;
+        if probe_next_page {
+            // 覆盖 parse_search_has_more(..., 0) 对空页的 false 结果，强制进入第 2 页补探；
+            // 下一次循环会先走 page > 1 的正常页间延迟。第 2 页仍空时 probe_next_page 为 false，循环停止。
+            has_more = true;
+            prev_raw_non_empty = true;
         }
         page += 1;
     }
