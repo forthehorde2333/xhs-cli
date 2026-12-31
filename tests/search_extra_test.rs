@@ -754,3 +754,22 @@ fn search_filter_opts_default_is_hand_written_not_derived() {
     assert_eq!(manual.sort, "general");
     assert_eq!(manual.note_type, 1);
 }
+
+#[test]
+fn parse_search_sort_accepts_canonical_values_idempotently() {
+    use xhs_cli::search_extra::parse_search_sort;
+    assert_eq!(parse_search_sort("time_descending").unwrap(), "time_descending");
+    assert_eq!(parse_search_sort("popularity_descending").unwrap(), "popularity_descending");
+    assert_eq!(parse_search_sort("comment_descending").unwrap(), "comment_descending");
+    assert_eq!(parse_search_sort("collect_descending").unwrap(), "collect_descending");
+    assert_eq!(parse_search_sort("latest").unwrap(), "time_descending");
+    assert!(parse_search_sort("bogus_sort").is_err());
+}
+
+#[test]
+fn validate_geo_json_str_checks_lat_lng_ranges() {
+    assert!(xhs_cli::search_extra::validate_geo_json_str(r#"{"latitude":31.23,"longitude":121.47}"#).is_ok());
+    assert!(xhs_cli::search_extra::validate_geo_json_str(r#"{"latitude":91.0,"longitude":121.47}"#).is_err());
+    assert!(xhs_cli::search_extra::validate_geo_json_str(r#"{"latitude":31.0,"longitude":-181.0}"#).is_err());
+    assert!(xhs_cli::search_extra::validate_geo_json_str("not json").is_err());
+}

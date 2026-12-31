@@ -183,6 +183,27 @@ fn is_deleted_format_char(c: char) -> bool {
 /// `--location city/nearby` 缺经纬度时的固定报错文案（Spec §73.2 L4338，逐字保留）。
 const LOCATION_GEO_REQUIRED_ERR: &str = "错误：--location city/nearby（同城/附近筛选）需要地理位置经纬度上下文（geo），否则会返回未按距离过滤的结果。请添加 --lat <纬度> --lng <经度>（例如 --lat 31.23 --lng 121.47），或去掉 --location 参数";
 
+/// 校验经纬度 JSON 字符串（供 CLI 参数预检与集成测试直接调用）。
+///
+/// 要求解析为 JSON 对象，含数值型 `latitude`/`longitude`、均为有限值，且纬度在 `-90.0..=90.0`、
+/// 经度在 `-180.0..=180.0` 范围内。
+pub fn validate_geo_json_str(geo: &str) -> Result<(), String> {
+    let v: serde_json::Value = serde_json::from_str(geo)
+        .map_err(|e| format!("geo 不是合法 JSON：{e}"))?;
+    let obj = v.as_object().ok_or_else(|| "geo 必须是 JSON 对象".to_string())?;
+    let lat = obj.get("latitude").and_then(|x| x.as_f64())
+        .ok_or_else(|| "geo.latitude 必须是数值".to_string())?;
+    let lng = obj.get("longitude").and_then(|x| x.as_f64())
+        .ok_or_else(|| "geo.longitude 必须是数值".to_string())?;
+    if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+        return Err(format!("geo.latitude 超出合法范围 [-90, 90]：{lat}"));
+    }
+    if !lng.is_finite() || !(-180.0..=180.0).contains(&lng) {
+        return Err(format!("geo.longitude 超出合法范围 [-180, 180]：{lng}"));
+    }
+    Ok(())
+}
+
 /// `--lat`/`--lng` 未配合 `--location city/nearby` 时的固定报错文案（Spec §73.2 L4334）。
 const GEO_WITHOUT_LOCATION_ERR: &str = "错误：--lat/--lng 经纬度定位参数需配合 --location city（同城）或 --location nearby（附近）一起使用";
 
@@ -193,10 +214,10 @@ const GEO_PAIR_ERR: &str = "错误：--lat 与 --lng 必须同时成对提供";
 pub fn parse_search_sort(raw: &str) -> Result<String, String> {
     let v = match raw {
         "general" | "综合" | "0" => "general",
-        "latest" | "最新" | "1" => "time_descending",
-        "liked" | "popular" | "最多点赞" | "2" => "popularity_descending",
-        "comments" | "最多评论" | "3" => "comment_descending",
-        "collected" | "最多收藏" | "4" => "collect_descending",
+        "time_descending" | "latest" | "最新" | "1" => "time_descending",
+        "popularity_descending" | "liked" | "popular" | "最多点赞" | "2" => "popularity_descending",
+        "comment_descending" | "comments" | "最多评论" | "3" => "comment_descending",
+        "collect_descending" | "collected" | "最多收藏" | "4" => "collect_descending",
         other => {
             return Err(format!(
                 "--sort 非法值 {other:?}：合法值为 general/综合/0、latest/最新/1、liked(popular)/最多点赞/2、comments/最多评论/3、collected/最多收藏/4"
@@ -453,10 +474,6 @@ pub(crate) fn search_page_gap_ms() -> u64 {
 ///
 /// `XHS_SEARCH_KEYWORD_GAP_MS` 已设置 → 解析出的非负整数（解析失败或 `"0"` → 0）；
 /// 未设置 → `rand::random_range(1500..=2500)`（docs/research「多关键词 ≥1.5s」）。
-///
-/// 消费者是 Task 6 的多关键词循环（`cmd_search_with_opts`），本批暂无调用点；
-/// 签名按规格先行落地，故显式允许 dead_code，接线后删除该属性。
-#[allow(dead_code)]
 pub(crate) fn search_keyword_gap_ms() -> u64 {
     env_gap_ms("XHS_SEARCH_KEYWORD_GAP_MS").unwrap_or_else(|| rand::random_range(1500..=2500))
 }
