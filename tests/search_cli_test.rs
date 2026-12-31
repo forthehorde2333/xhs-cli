@@ -916,3 +916,140 @@ fn fix2_suggests_strict_fallback_dedup_cap10_and_terminal_sanitize() {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// ===================== Task 8 Wave-3 测试 =====================
+
+fn page_with(items: Vec<Value>, has_more: bool) -> (u16, String) {
+    (200, json!({"code": 0, "success": true, "data": {"items": items, "has_more": has_more}}).to_string())
+}
+
+fn cards_for(prefix: &str, count: usize) -> Vec<Value> {
+    (0..count)
+        .map(|i| card(&format!("{prefix}-{i}"), &format!("{prefix} 标题 {i}"), 10 + i as i64))
+        .collect()
+}
+
+#[test]
+fn multi_keyword_each_gets_own_count_target() {
+    let mock = spawn_mock(|_seq, _, body| {
+        let v: Value = serde_json::from_str(body).unwrap_or_default();
+        match v.get("keyword").and_then(Value::as_str).unwrap_or("") {
+            "露营" => page_with(cards_for("lu", 20), false),
+            "咖啡" => page_with(cards_for("co", 20), false),
+            _ => ok_page(vec![]),
+        }
+    });
+    let home = tmp_home("t8-each-count");
+    let _g = TempDirGuard(home.clone());
+    let out = run_search(&home, &mock, &["露营", "20", "--keyword", "咖啡", "--json"]);
+    assert_eq!(code_of(&out), 0, "stderr={} stdout={}", stderr_of(&out), stdout_of(&out));
+    let kws = mock.search_keywords();
+    assert!(kws.contains(&"露营".to_string()), "kws={kws:?}");
+    assert!(kws.contains(&"咖啡".to_string()), "第一词拿满 20 条后第二词仍须发请求: kws={kws:?}");
+    let v: Value = serde_json::from_str(stdout_of(&out).trim()).unwrap();
+    let items = v["items"].as_array().expect("items 数组");
+    assert!(items.len() >= 35, "两词各 20 条应得 >=35 条，实际 {}: {v}", items.len());
+    assert_eq!(v["requested_keywords"], json!(["露营", "咖啡"]));
+    assert_eq!(v["skipped_keywords"], json!([]));
+    let snap: Value = serde_json::from_str(&std::fs::read_to_string(home.join("bin/last_search.json")).unwrap()).unwrap();
+    let q = snap["query"].as_str().unwrap_or("");
+    assert!(q.contains("露营") && q.contains("咖啡"), "快照 query 应含两词: {snap}");
+}
+
+#[test]
+fn budget_exhaustion_reports_skipped_keywords() {
+    let mock = spawn_mock(|_seq, _, body| {
+        let v: Value = serde_json::from_str(body).unwrap_or_default();
+        let kw = v.get("keyword").and_then(Value::as_str).unwrap_or("kw").to_string();
+        let page = v.get("page").and_then(Value::as_u64).unwrap_or(1);
+        let items: Vec<Value> = (0..10)
+            .map(|i| card(&format!("{kw}-p{page}-{i}"), "标题", 10))
+            .collect();
+        page_with(items, true)
+    });
+    let home = tmp_home("t8-budget-skip");
+    let _g = TempDirGuard(home.clone());
+    let out = run_search(
+        &home,
+        &mock,
+        &["k1", "200", "--keyword", "k2", "--keyword", "k3", "--keyword", "k4", "--keyword", "k5", "--json"],
+    );
+    assert_eq!(code_of(&out), 0, "已有结果时预算耗尽仍应退 0: stderr={} stdout={}", stderr_of(&out), stdout_of(&out));
+    assert!(mock.search_count() <= 30, "总 POST 不得超 30，实际 {}", mock.search_count());
+    let v: Value = serde_json::from_str(stdout_of(&out).trim()).unwrap();
+    let skipped: Vec<String> = v["skipped_keywords"]
+        .as_array()
+        .expect("skipped_keywords 数组")
+        .iter()
+        .filter_map(|x| x.as_str().map(str::to_string))
+        .collect();
+    assert!(!skipped.is_empty(), "预算耗尽应有 skipped_keywords: {v}");
+    assert!(skipped.contains(&"k5".to_string()), "至少应含最后一词 k5: {skipped:?}");
+    let warnings = v["warnings"].as_array().expect("warnings 数组");
+    assert!(
+        warnings.iter().any(|w| w.as_str().unwrap_or("").contains("未执行")),
+        "warnings 应提示未执行: {warnings:?}"
+    );
+    assert_eq!(v["requested_keywords"].as_array().unwrap().len(), 5);
+    let snap: Value = serde_json::from_str(&std::fs::read_to_string(home.join("bin/last_search.json")).unwrap()).unwrap();
+    let q = snap["query"].as_str().unwrap_or("");
+    for s in &skipped {
+        assert!(!q.contains(s.as_str()), "快照 query 不得含未执行词 {s}: {q}");
+    }
+}
+
+#[test]
+fn multi_keyword_unconfirmed_empty_not_masked() {
+    let mock = spawn_mock(|_seq, _, body| {
+        let v: Value = serde_json::from_str(body).unwrap_or_default();
+        match v.get("keyword").and_then(Value::as_str).unwrap_or("") {
+            "词甲" => page_with(vec![], true),
+            _ => page_with(vec![], false),
+        }
+    });
+    let home = tmp_home("t8-unconfirmed");
+    let _g = TempDirGuard(home.clone());
+    let out = run_search(&home, &mock, &["词甲", "--keyword", "词乙", "--json"]);
+    assert_eq!(code_of(&out), 4, "stderr={} stdout={}", stderr_of(&out), stdout_of(&out));
+    let v: Value = serde_json::from_str(stdout_of(&out).trim()).unwrap();
+    assert_eq!(v["unconfirmed_empty"], true, "前一词未确认空包不得被后一词显式空掩盖: {v}");
+    assert_eq!(v["filtered_empty"], false, "{v}");
+    assert_eq!(mock.sug_count(), 0, "未确认空包绝不发 suggests");
+}
+
+#[test]
+fn json_precheck_failure_emits_json_stdout_with_exit_2() {
+    let mock = spawn_mock(|_, _, _| ok_page(vec![card("n1", "t", 1)]));
+    let home = tmp_home("t8-precheck-json");
+    let _g = TempDirGuard(home.clone());
+    let out = run_search(&home, &mock, &["https://www.xiaohongshu.com/explore/abc", "--json"]);
+    assert_eq!(code_of(&out), 2, "stderr={}", stderr_of(&out));
+    let v: Value = serde_json::from_str(&stdout_of(&out).trim()).expect("--json 预检失败 stdout 必须是合法 JSON");
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(mock.search_count(), 0);
+
+    let out2 = run_search(
+        &home,
+        &mock,
+        &["k1", "--keyword", "k2", "--keyword", "k3", "--keyword", "k4", "--keyword", "k5", "--keyword", "k6", "--json"],
+    );
+    assert_eq!(code_of(&out2), 2, "stderr={}", stderr_of(&out2));
+    let v2: Value = serde_json::from_str(&stdout_of(&out2).trim()).expect("6 个关键词预检失败 stdout 必须是合法 JSON");
+    assert_eq!(v2["ok"], false, "{v2}");
+    assert_eq!(mock.search_count(), 0);
+}
+
+#[test]
+fn zero_result_suggests_parses_string_items() {
+    let mock = spawn_mock_with_sug(
+        |_, _, _| page_with(vec![], false),
+        |_| (200, r#"{"code":0,"success":true,"data":{"sug_items":["手冲甲","手冲乙"]}}"#.to_string()),
+    );
+    let home = tmp_home("t8-sug-string");
+    let _g = TempDirGuard(home.clone());
+    let out = run_search_with_env(&home, &mock, &["手冲", "--json"], &[("XHS_SUGGEST_GAP_MS", "0")]);
+    assert_eq!(code_of(&out), 4, "stderr={}", stderr_of(&out));
+    let v: Value = serde_json::from_str(stdout_of(&out).trim()).unwrap();
+    let sugg = v["suggests"].as_array().expect("suggests 数组");
+    assert!(sugg.iter().any(|s| s == "手冲甲"), "字符串元素应被解析: {v}");
+}

@@ -34,7 +34,7 @@ use crate::api::search::{
 };
 use crate::output::{emit_stdout, write_search_csv, write_search_jsonl};
 use crate::search_extra::{
-    LocalFilterOpts, clean_and_validate_keywords, clean_search_keyword, search_keyword_gap_ms,
+    LocalFilterOpts, clean_and_validate_keywords, search_keyword_gap_ms,
 };
 
 /// `search` 命令完整参数（Spec §28.4 / Task 6）。`format` 允许 `text`/`csv`/`jsonl`。
@@ -92,6 +92,17 @@ fn search_precheck_opts(raw_keywords: &[String], opts: &SearchCommandOpts) -> Re
     if opts.count > 200 {
         return Err(format!("条数必须在 0..=200 之间，收到: {}", opts.count));
     }
+    if !(0..=2).contains(&opts.filters.note_type) {
+        return Err(format!("--type 非法值：{}（只支持 0/1/2）", opts.filters.note_type));
+    }
+    if let Some(ml) = opts.local.min_likes {
+        if ml < 0 {
+            return Err("--min-likes 必须是非负整数".to_string());
+        }
+    }
+    if let Some(g) = &opts.filters.geo {
+        crate::search_extra::validate_geo_json_str(g)?;
+    }
     let (keywords, warnings) = clean_and_validate_keywords(raw_keywords)?;
     Ok((keywords, warnings, fmt))
 }
@@ -125,27 +136,7 @@ fn url_encode_component(s: &str) -> String {
 async fn fetch_search_suggests(session: &mut crate::session::Session, keyword: &str) -> (Vec<String>, Option<i32>) {
     let api = format!("/api/sns/web/v1/sug/recommend?keyword={}", url_encode_component(keyword));
     match crate::http::get_api_typed(session, &api).await {
-        Ok(v) => {
-            let mut seen = std::collections::HashSet::new();
-            let mut out = Vec::new();
-            if let Some(arr) = v.pointer("/data/sug_items").and_then(serde_json::Value::as_array) {
-                for it in arr {
-                    let text = it
-                        .get("text")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    if !text.is_empty() && seen.insert(text.clone()) {
-                        out.push(text);
-                        if out.len() >= 10 {
-                            break;
-                        }
-                    }
-                }
-            }
-            (out, None)
-        }
+        Ok(v) => (extract_suggests(&v), None),
         Err(e) => {
             let code = crate::error::exit_code_of(&e);
             if code == 5 || code == 3 {
@@ -230,6 +221,8 @@ fn search_empty_envelope_with_warnings(
     suggests: &[String],
     msg: &str,
     warnings: Vec<String>,
+    requested_keywords: &[String],
+    skipped_keywords: &[String],
 ) -> serde_json::Value {
     serde_json::json!({
         "ok": false,
@@ -241,6 +234,8 @@ fn search_empty_envelope_with_warnings(
         "suggests": suggests,
         "msg": msg,
         "warnings": warnings,
+        "requested_keywords": requested_keywords,
+        "skipped_keywords": skipped_keywords,
     })
 }
 
@@ -249,10 +244,18 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
     let t0 = now_ms();
     let json = opts.json || opts.compact;
     let raw_keywords: Vec<String> = opts.keywords.clone();
-    let (keywords, clean_warnings, format) = match search_precheck_opts(&raw_keywords, &opts) {
+    let mut opts = opts;
+    let pre_res = crate::search_extra::parse_search_sort(&opts.filters.sort).and_then(|s| {
+        opts.filters.sort = s;
+        search_precheck_opts(&raw_keywords, &opts)
+    });
+    let (keywords, clean_warnings, format) = match pre_res {
         Ok(x) => x,
         Err(e) => {
             eprintln!("{e}");
+            if json {
+                emit_search_json(&serde_json::json!({"ok": false, "msg": e}));
+            }
             return 2;
         }
     };
@@ -290,7 +293,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
     if opts.count == 0 {
         let msg = "条数为 0，未发起搜索请求";
         if json {
-            emit_search_json(&search_empty_envelope_with_warnings(false, false, &[], msg, clean_warnings.clone()));
+            emit_search_json(&search_empty_envelope_with_warnings(false, false, &[], msg, clean_warnings.clone(), &keywords, &[]));
         } else {
             eprintln!("{msg}");
             emit_stdout(&format!("[零结果 {}ms] 「{}」没搜到 —— {msg}", now_ms() - t0, keywords.join(",")));
@@ -321,11 +324,14 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
     let mut abort_code: Option<i32> = None;
     let mut abort_err_msg: Option<String> = None;
     let mut last_outcome = crate::api::search::SearchPagesOutcome::default();
-    let multi = keywords.len() > 1;
+    let all_requested: Vec<String> = keywords.clone();
+    let mut executed_keywords: Vec<String> = Vec::new();
+    let mut agg_all_pages_explicit_empty = true;
+    let mut agg_any_page_received = false;
+    let multi = all_requested.len() > 1;
 
     for (ki, kw) in keywords.iter().enumerate() {
         if total_business_requests >= MAX_TOTAL_SEARCH_REQUESTS {
-            warnings.push("已达到本次搜索总请求安全阈值，停止后续关键词".to_string());
             break;
         }
         if ki > 0 {
@@ -334,18 +340,16 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
                 tokio::time::sleep(Duration::from_millis(gap)).await;
             }
         }
-        let remaining = opts.count.saturating_sub(all_rows.len());
-        if remaining == 0 {
-            break;
-        }
         let remaining_budget = MAX_TOTAL_SEARCH_REQUESTS.saturating_sub(total_business_requests);
         if remaining_budget == 0 {
-            warnings.push("已达到本次搜索总请求安全阈值，停止后续关键词".to_string());
             break;
         }
-        match search_notes_with_budget(&mut session, kw, remaining, &opts.filters, &opts.local, remaining_budget).await {
+        match search_notes_with_budget(&mut session, kw, opts.count, &opts.filters, &opts.local, remaining_budget).await {
             Ok(mut out) => {
                 total_business_requests = total_business_requests.saturating_add(out.business_requests);
+                if out.business_requests > 0 && !executed_keywords.contains(kw) {
+                    executed_keywords.push(kw.clone());
+                }
                 for w in &out.warnings {
                     warnings.push(w.clone());
                 }
@@ -357,12 +361,11 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
                         row.source_keyword = kw.clone();
                     }
                     all_rows.push(row);
-                    if all_rows.len() >= opts.count {
-                        break;
-                    }
                 }
                 let code = out.abort_exit_code.unwrap_or(1);
                 let interrupted = out.abort_error.is_some() || out.abort_exit_code.is_some();
+                agg_all_pages_explicit_empty &= out.all_pages_explicit_empty;
+                agg_any_page_received |= out.any_page_received;
                 if interrupted && code != 1 {
                     any_abort = true;
                     abort_code = out.abort_exit_code.or(Some(1));
@@ -406,9 +409,16 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
                 if all_rows.is_empty() {
                     let brief = format_api_error_brief(&e);
                     if json {
+                        let skipped_kw: Vec<String> = all_requested
+                            .iter()
+                            .filter(|k| !executed_keywords.contains(k))
+                            .cloned()
+                            .collect();
                         emit_search_json(&serde_json::json!({
                             "ok": false, "msg": brief, "exit_code": code, "partial": false,
                             "items": [], "count": 0, "dir": serde_json::Value::Null, "warnings": warnings,
+                            "requested_keywords": all_requested,
+                            "skipped_keywords": skipped_kw,
                         }));
                     }
                     return code;
@@ -422,7 +432,30 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
         }
     }
 
-    let query_label = if keywords.len() == 1 { keywords[0].clone() } else { keywords.join(",") };
+    let skipped_keywords: Vec<String> = all_requested
+        .iter()
+        .filter(|kw| !executed_keywords.contains(kw))
+        .cloned()
+        .collect();
+    if !skipped_keywords.is_empty() {
+        warnings.push(format!(
+            "未执行搜索的关键词：{}（已达单次搜索总请求预算 30 次或因前序请求中止）",
+            skipped_keywords.join("、")
+        ));
+    }
+    if !json {
+        // clean_warnings 已在 build_session 前逐条打过 stderr，这里只补打后续新增的 warning。
+        for w in warnings.iter().skip(clean_warnings.len()) {
+            eprintln!("[warn] {w}");
+        }
+    }
+    let query_label = if executed_keywords.is_empty() {
+        String::new()
+    } else if executed_keywords.len() == 1 {
+        executed_keywords[0].clone()
+    } else {
+        executed_keywords.join(",")
+    };
 
     // 仅整体成功（exit 0）写非空 last_search.json；非 0 路径只合并已抓 token 到 xsec_index，快照 items 保持空。
     let persist_partial_tokens_only = |all_rows: &[SearchRow]| {
@@ -443,7 +476,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
         persist_partial_tokens_only(&all_rows);
         let msg = abort_err_msg.unwrap_or_else(|| "部分关键词搜索失败（普通错误），已保留成功结果".to_string());
         let dir_info = if !all_rows.is_empty() {
-            match resolve_search_out_dir(&home_root, &keywords, opts.out.as_deref()) {
+            match resolve_search_out_dir(&home_root, &executed_keywords, opts.out.as_deref()) {
                 Ok((dir, hint)) => {
                     if let Some(h) = hint { eprintln!("{h}"); }
                     if let Err(e) = write_search_feed_files(&dir, &all_rows, &format) {
@@ -467,8 +500,10 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
                 "count": all_rows.len(),
                 "items": all_rows,
                 "dir": dir_info.as_ref().map(|d| d.to_string_lossy().into_owned()),
-                "keyword": keywords.first().cloned().unwrap_or_default(),
-                "keywords": keywords,
+                "keyword": executed_keywords.first().cloned().unwrap_or_default(),
+                "keywords": executed_keywords,
+                "requested_keywords": all_requested,
+                "skipped_keywords": skipped_keywords,
                 "warnings": warnings,
                 "exit_code": 1,
                 "msg": msg,
@@ -486,7 +521,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
         let exit_code = abort_code.unwrap_or(1);
         let partial = !all_rows.is_empty();
         let dir_info = if partial {
-            match resolve_search_out_dir(&home_root, &keywords, opts.out.as_deref())
+            match resolve_search_out_dir(&home_root, &executed_keywords, opts.out.as_deref())
                 .and_then(|(dir, hint)| write_search_feed_files(&dir, &all_rows, &format).map(|()| (dir, hint)))
             {
                 Ok((dir, hint)) => {
@@ -511,8 +546,10 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
                 "count": all_rows.len(),
                 "items": all_rows,
                 "dir": dir_str,
-                "keyword": keywords.first().cloned().unwrap_or_default(),
-                "keywords": keywords,
+                "keyword": executed_keywords.first().cloned().unwrap_or_default(),
+                "keywords": executed_keywords,
+                "requested_keywords": all_requested,
+                "skipped_keywords": skipped_keywords,
                 "warnings": warnings,
                 "exit_code": exit_code,
                 "msg": abort_err_msg.unwrap_or_else(|| "搜索中途异常中断，已保留部分结果".to_string()),
@@ -532,13 +569,15 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
         }
         let local_active = opts.local.min_likes.is_some() || !opts.local.exclude.is_empty();
         let filtered_empty = local_active && last_outcome.saw_note_candidates;
-        // 未确认空包：从未收到显式 items=[] 或从未确认 has_more=false，且不是本地筛光。
-        let unconfirmed_empty = !filtered_empty
-            && !(last_outcome.last_page_explicit_empty && last_outcome.last_page_has_more_explicit_false);
+        // 跨关键词聚合：只有所有已收到页都显式 items=[] 且 has_more=false，才视为平台确认零结果。
+        let server_confirmed_empty = agg_any_page_received
+            && agg_all_pages_explicit_empty
+            && last_outcome.last_page_explicit_empty;
+        let unconfirmed_empty = !filtered_empty && !server_confirmed_empty;
         if filtered_empty {
             let msg = "本次搜索有原始结果，但被本地过滤条件（--min-likes/--exclude）筛光了，建议放宽条件";
             if json {
-                emit_search_json(&search_empty_envelope_with_warnings(true, false, &[], msg, warnings.clone()));
+                emit_search_json(&search_empty_envelope_with_warnings(true, false, &[], msg, warnings.clone(), &all_requested, &skipped_keywords));
             } else {
                 println!("{msg}");
             }
@@ -548,7 +587,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
             let stderr_msg = "搜索接口返回空数据但未返回明确结束标记（has_more 未确认为 false），可能是平台临时降级或搜索上下文未就绪；建议稍后原词重试，或检查筛选条件";
             eprintln!("{stderr_msg}");
             if json {
-                emit_search_json(&search_empty_envelope_with_warnings(false, true, &[], "搜索接口未确认结果为空（可能为临时降级空包），建议稍后原词重试", warnings.clone()));
+                emit_search_json(&search_empty_envelope_with_warnings(false, true, &[], "搜索接口未确认结果为空（可能为临时降级空包），建议稍后原词重试", warnings.clone(), &all_requested, &skipped_keywords));
             } else {
                 println!("{stderr_msg}");
             }
@@ -562,7 +601,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
         if sug_gap_ms > 0 {
             tokio::time::sleep(Duration::from_millis(sug_gap_ms)).await;
         }
-        let (suggests, sug_risk) = fetch_search_suggests(&mut session, &keywords[0]).await;
+        let (suggests, sug_risk) = fetch_search_suggests(&mut session, all_requested.first().map(String::as_str).unwrap_or("")).await;
         let exit_code = sug_risk.unwrap_or(4);
         let msg = if sug_risk.is_some() {
             if exit_code == 3 { "零结果且获取联想词时登录失效，请重新登录".to_string() } else { "零结果且获取联想词时触发风控，请稍后重试".to_string() }
@@ -570,7 +609,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
             "零结果，可参考联想词重新搜索".to_string()
         };
         if json {
-            emit_search_json(&search_empty_envelope_with_warnings(false, false, &suggests, &msg, warnings.clone()));
+            emit_search_json(&search_empty_envelope_with_warnings(false, false, &suggests, &msg, warnings.clone(), &all_requested, &skipped_keywords));
         } else if !suggests.is_empty() {
             println!("换个相近的词试试：{}", suggests.join("、"));
         } else {
@@ -580,7 +619,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
     }
 
     // 正常有结果落盘。
-    let (dir, hint) = match resolve_search_out_dir(&home_root, &keywords, opts.out.as_deref()) {
+    let (dir, hint) = match resolve_search_out_dir(&home_root, &executed_keywords, opts.out.as_deref()) {
         Ok(x) => x,
         Err(e) => {
             if json {
@@ -605,8 +644,10 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
     if json {
         emit_search_json(&serde_json::json!({
             "ok": true,
-            "keyword": keywords.first().cloned().unwrap_or_default(),
-            "keywords": keywords,
+            "keyword": executed_keywords.first().cloned().unwrap_or_default(),
+            "keywords": executed_keywords,
+            "requested_keywords": all_requested,
+            "skipped_keywords": skipped_keywords,
             "count": all_rows.len(),
             "items": all_rows,
             "dir": dir.to_string_lossy(),
@@ -619,11 +660,8 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
 }
 
 fn persist_search_cache(home_root: &Path, rows: &[SearchRow], query_label: &str, tag: &str) {
-    if let Err(e) = crate::token_index::save_search_tokens_for_account(home_root, rows, tag, "pc_search") {
-        eprintln!("[warn] 更新 xsec_token 索引失败: {e}");
-    }
-    if let Err(e) = crate::token_index::save_last_search_with_tokens(home_root, rows, query_label, tag) {
-        eprintln!("[warn] 更新 last_search.json 序号快照失败（不影响本次结果）: {e}");
+    if let Err(e) = crate::token_index::save_search_results_and_snapshot(home_root, rows, query_label, tag) {
+        eprintln!("[warn] 保存搜索缓存与快照失败: {e}");
     }
 }
 
@@ -649,11 +687,10 @@ fn print_search_text_summary(dir: &Path, rows: &[SearchRow], multi: bool, t0: u6
 
 /// 旧 3 参数入口薄包装：保留原签名，委托 `cmd_search_with_opts`。
 pub async fn cmd_search(env: Option<&str>, keyword: &str, count: usize) -> i32 {
-    let (cleaned, _changed) = clean_search_keyword(keyword);
     cmd_search_with_opts(
         env,
         SearchCommandOpts {
-            keywords: vec![cleaned],
+            keywords: vec![keyword.to_string()],
             count,
             ..Default::default()
         },
