@@ -14,12 +14,14 @@ use tokio::sync::Mutex;
 
 use crate::api::feed::{get_note_typed, parse_note_url};
 use crate::api::search::search_notes_typed;
-use crate::config::resolve_home;
+use crate::config::{read_cookies, resolve_home, resolve_paths};
 use crate::error::{ApiError, ErrorKind};
 use crate::output::url_of;
 use crate::search_extra::{clean_and_validate_keywords, clean_search_keyword};
 use crate::session::{Session, bootstrap_typed, build_session};
-use crate::token_index::lookup_token;
+use crate::token_index::{
+    account_tag_of_cookies, build_note_feed_url, load_index, select_cached_token,
+};
 
 pub const DEFAULT_MAX_REQUESTS: usize = 100;
 pub const HARD_MAX_REQUESTS: usize = 500;
@@ -159,7 +161,7 @@ fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "keyword": {"type": "string", "maxLength": 100},
+                    "keyword": {"type": "string", "maxLength": 50},
                     "count": {"type": "integer", "minimum": 1, "maximum": 20, "default": 10}
                 },
                 "required": ["keyword"],
@@ -192,15 +194,13 @@ fn validate_tool_args(name: &str, args: &Value) -> Result<Value, String> {
             if kw.chars().count() > 100 {
                 return Err("参数 keyword 长度不能超过 100 字符".to_string());
             }
+            // 原始载荷防超长闸门（100）；清洗后有效关键词上限 50 由 clean_and_validate_keywords 拦截。
             // Spec §70.4 / §70.5：清洗后为空、超 50 字或 URL 误输均在此本地预检拦截，
             // 先于 run_mcp_io 的 before_request（扣预算）与 real_call_tool 的 ensure_session（联网）。
             let raw_kw = kw.to_string();
             let (cleaned_list, warnings) = clean_and_validate_keywords(std::slice::from_ref(&raw_kw))
                 .map_err(|e| e.to_string())?;
             let cleaned = cleaned_list.into_iter().next().unwrap_or_default();
-            if cleaned.is_empty() || cleaned.chars().count() > 50 {
-                return Err(format!("参数 keyword 清洗后为空或超过 50 字符（当前 {} 字符）", cleaned.chars().count()));
-            }
             for w in warnings {
                 eprintln!("warn: {w}");
             }
@@ -278,7 +278,8 @@ where
                                 Ok(norm_args) => {
                                     // 本地预检必须先于 before_request：缺 token 等纯本地失败不占预算、不推进限速。
                                     let precheck = if name == "read_note_basic" {
-                                        resolve_read_url(&home_root, &norm_args).map(|_| ())
+                                        let tag = current_account_tag_from_disk(&home_root);
+                                        resolve_read_url(&home_root, &norm_args, &tag).map(|_| ())
                                     } else {
                                         Ok(())
                                     };
@@ -332,30 +333,62 @@ fn business_err(msg: impl Into<String>) -> ApiError {
     ApiError { kind: ErrorKind::Business, code: None, message: msg.into(), verify_type: None, verify_uuid: None }
 }
 
-fn resolve_read_url(home_root: &std::path::Path, args: &Value) -> Result<(String, String), ApiError> {
+/// 本地磁盘 cookies 的账号 tag（只读本地文件，0 网络），供 bootstrap 前的本地预检使用。
+fn current_account_tag_from_disk(home_root: &std::path::Path) -> String {
+    let home_str = home_root.to_string_lossy().to_string();
+    let cookie_path = resolve_paths(Some(&home_str)).cookie;
+    match read_cookies(&cookie_path) {
+        Ok(cookies) => account_tag_of_cookies(&cookies),
+        Err(_) => String::new(),
+    }
+}
+
+fn resolve_read_url(home_root: &std::path::Path, args: &Value, current_tag: &str) -> Result<(String, String), ApiError> {
     let raw = args.get("url_or_id").and_then(|v| v.as_str()).unwrap_or("").trim();
     let explicit_token = args.get("xsec_token").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
+    let index = load_index(home_root);
     if raw.contains("http") {
         let parsed = parse_note_url(raw);
         if parsed.note_id.is_empty() {
             return Err(business_err("无法从链接解析 note_id"));
         }
-        let token = explicit_token
-            .map(|s| s.to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| if parsed.xsec_token.is_empty() { lookup_token(home_root, &parsed.note_id) } else { Some(parsed.xsec_token) });
-        let Some(token) = token.filter(|s| !s.is_empty()) else {
+        let cached = if explicit_token.is_none() && parsed.xsec_token.is_empty() {
+            select_cached_token(&index, &parsed.note_id, current_tag)
+        } else {
+            None
+        };
+        let (token, source) = if let Some(t) = explicit_token {
+            (t.to_string(), parsed.xsec_source.clone())
+        } else if !parsed.xsec_token.is_empty() {
+            (parsed.xsec_token.clone(), parsed.xsec_source.clone())
+        } else if let Some((t, s)) = cached {
+            (t, s)
+        } else {
             return Err(business_err("链接缺少 xsec_token，请补充 xsec_token 参数后重试（未发起网络请求）"));
         };
-        let url = url_of(&parsed.note_id, &token);
+        if token.is_empty() {
+            return Err(business_err("链接缺少 xsec_token，请补充 xsec_token 参数后重试（未发起网络请求）"));
+        }
+        let url = build_note_feed_url(&parsed.note_id, &token, &source);
         return Ok((parsed.note_id, url));
     }
     let note_id = raw.to_string();
-    let token = explicit_token.map(|s| s.to_string()).or_else(|| lookup_token(home_root, &note_id));
-    let Some(token) = token.filter(|s| !s.is_empty()) else {
+    let cached = if explicit_token.is_none() {
+        select_cached_token(&index, &note_id, current_tag)
+    } else {
+        None
+    };
+    let (token, source) = if let Some(t) = explicit_token {
+        (t.to_string(), String::new())
+    } else if let Some((t, s)) = cached {
+        (t, s)
+    } else {
         return Err(business_err("纯 note_id 缺少 xsec_token：请传入完整笔记链接或补充 xsec_token（未发起网络请求）"));
     };
-    Ok((note_id.clone(), url_of(&note_id, &token)))
+    if token.is_empty() {
+        return Err(business_err("纯 note_id 缺少 xsec_token：请传入完整笔记链接或补充 xsec_token（未发起网络请求）"));
+    }
+    Ok((note_id.clone(), build_note_feed_url(&note_id, &token, &source)))
 }
 
 /// 首次使用时在限速与熔断保护下初始化会话：bootstrap 预检不占工具预算，但受 min_interval 与 record_result 约束。
@@ -393,7 +426,8 @@ async fn real_call_tool(
     let home_root = resolve_home(env);
     // 本地预检必须先于 Session 初始化与 bootstrap：纯 note_id 无 token 时 0 网络请求。
     let pre_resolved_url = if name == "read_note_basic" {
-        Some(resolve_read_url(&home_root, args)?.1)
+        let tag = current_account_tag_from_disk(&home_root);
+        Some(resolve_read_url(&home_root, args, &tag)?.1)
     } else {
         None
     };

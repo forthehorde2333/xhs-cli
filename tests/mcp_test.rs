@@ -537,6 +537,163 @@ async fn ensure_session_throttles_bootstrap_and_keeps_budget() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+// ---- Task 7：MCP keyword schema 50 上限与 read_note_basic xsec_source / 账号隔离缓存 ----
+
+#[test]
+fn mcp_keyword_schema_max_length_is_50() {
+    let rows = run_lines_sync_for_tools_list();
+    assert_eq!(rows.len(), 1);
+    let tools = rows[0]["result"]["tools"].as_array().expect("tools 数组");
+    assert_eq!(tools.len(), 2, "只暴露 2 个只读工具");
+    let search = tools.iter().find(|t| t["name"] == "search_notes").expect("存在 search_notes");
+    assert_eq!(search["inputSchema"]["properties"]["keyword"]["maxLength"], json!(50), "keyword.maxLength 必须为 50");
+}
+
+fn run_lines_sync_for_tools_list() -> Vec<Value> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        run_lines(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n",
+            McpGuard::new(10, Duration::ZERO),
+            Arc::new(StdMutex::new(Vec::new())),
+            |_, _, _| Ok(json!({})),
+        ).await
+    })
+}
+
+/// 支持 feed 的本地 mock：捕获完整请求 body，/feed 返回最小合法 note_card。
+fn spawn_feed_mock() -> (String, String, BodyLog, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let log: BodyLog = Arc::new(StdMutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let l2 = log.clone();
+    let s2 = stop.clone();
+    let handle = std::thread::spawn(move || {
+        while !s2.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    use std::io::{Read, Write};
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                raw.extend_from_slice(&buf[..n]);
+                                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let headers = String::from_utf8_lossy(&raw[..pos]).to_string();
+                                    let cl = headers.lines()
+                                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                                        .unwrap_or(0);
+                                    if raw.len() >= pos + 4 + cl { break; }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    let path = text.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
+                    let body_req = text.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+                    l2.lock().unwrap().push((path.clone(), body_req));
+                    let (reason, body) = if path.contains("/api/sec/v1/ds") {
+                        ("OK", "function getdss() { return '1783929625569'; };".to_string())
+                    } else if path.contains("/api/sns/web/v2/user/me") {
+                        ("OK", json!({"success":true,"data":{"user_id":"mock-user-1"}}).to_string())
+                    } else if path.contains("/api/sns/web/v1/feed") {
+                        ("OK", json!({"success":true,"code":0,"data":{"items":[{"note_card":{"title":"Mock标题","desc":"Mock正文","interact_info":{}}}]}}).to_string())
+                    } else {
+                        ("OK", json!({"success":true,"data":{"items":[],"has_more":false}}).to_string())
+                    };
+                    let resp = format!("HTTP/1.1 200 {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+    });
+    (format!("http://{addr}"), format!("http://{addr}/api/sec/v1/ds"), log, stop, handle)
+}
+
+fn run_read_note_subprocess(home: &std::path::Path, target: &Value) -> (Vec<Value>, Vec<(String, String)>) {
+    let (base, ds_url, log, stop, srv) = spawn_feed_mock();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_xhs-cli"))
+        .args(["mcp"])
+        .env("XHS_HOME", home)
+        .env("XHS_EDITH_BASE_URL_OVERRIDE", &base)
+        .env("XHS_DS_BASE_URL_OVERRIDE", &ds_url)
+        .env("XHS_SEARCH_PAGE_GAP_MS", "0")
+        .env("XHS_SEARCH_KEYWORD_GAP_MS", "0")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn().unwrap();
+    {
+        use std::io::Write;
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{}", call_line(1, "read_note_basic", target.clone())).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = srv.join();
+    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let entries = log.lock().unwrap().clone();
+    let rows: Vec<Value> = String::from_utf8(out.stdout).unwrap().lines()
+        .map(|l| serde_json::from_str(l).expect("stdout 全为 JSON")).collect();
+    (rows, entries)
+}
+
+#[test]
+fn mcp_read_note_preserves_xsec_source_from_url() {
+    let home = tmp_home("read-xsec-source");
+    let cookies_json = json!({"cookies":[{"name":"a1","value":"test-a1-value"},{"name":"gid","value":"test-gid-value"},{"name":"web_session","value":"test-ws-value"}]}).to_string();
+    std::fs::write(home.join("bin").join("cookies.json"), cookies_json).unwrap();
+    let url = "https://www.xiaohongshu.com/explore/noteFeed1?xsec_token=TOK123&xsec_source=pc_feed";
+    let (rows, log) = run_read_note_subprocess(&home, &json!({"url_or_id": url}));
+    let _ = std::fs::remove_dir_all(&home);
+    assert_eq!(rows.len(), 1, "应有 1 行 JSON-RPC 响应: {rows:?}");
+    assert_eq!(rows[0]["result"]["isError"], false, "read_note_basic 应成功: {rows:?}");
+    let feed_bodies: Vec<&str> = log.iter()
+        .filter(|(p, _)| p.contains("/api/sns/web/v1/feed"))
+        .map(|(_, b)| b.as_str())
+        .collect();
+    assert_eq!(feed_bodies.len(), 1, "应恰好 1 次 feed 请求，实际 log={log:?}");
+    let body: Value = serde_json::from_str(feed_bodies[0]).expect("feed body 为 JSON");
+    assert_eq!(body["xsec_token"], json!("TOK123"), "feed body: {body}");
+    assert_eq!(body["xsec_source"], json!("pc_feed"), "URL 自带 xsec_source=pc_feed 不得被洗成 pc_search，feed body: {body}");
+}
+
+#[test]
+fn mcp_read_note_scopes_cached_token_and_uses_its_source() {
+    let home = tmp_home("read-cached-scope");
+    let cookies_json = json!({"cookies":[{"name":"a1","value":"test-a1-value"},{"name":"gid","value":"test-gid-value"},{"name":"web_session","value":"test-ws-value"}]}).to_string();
+    std::fs::write(home.join("bin").join("cookies.json"), cookies_json).unwrap();
+    let cookies = xhs_cli::config::read_cookies(&home.join("bin").join("cookies.json")).unwrap();
+    let tag = xhs_cli::token_index::account_tag_of_cookies(&cookies);
+    xhs_cli::token_index::save_single_token_with_meta(&home, "noteX", "CACHED_TOK_1", "pc_feed", &tag).unwrap();
+
+    // 1) 无 token 链接 + 同账号缓存 → 采用缓存 token 且 source=pc_feed
+    let url = "https://www.xiaohongshu.com/explore/noteX";
+    let (rows1, log1) = run_read_note_subprocess(&home, &json!({"url_or_id": url}));
+    assert_eq!(rows1[0]["result"]["isError"], false, "同账号缓存应读取成功: {rows1:?}");
+    let feed1: Vec<&str> = log1.iter().filter(|(p, _)| p.contains("/api/sns/web/v1/feed")).map(|(_, b)| b.as_str()).collect();
+    assert_eq!(feed1.len(), 1, "log1={log1:?}");
+    let body1: Value = serde_json::from_str(feed1[0]).unwrap();
+    assert_eq!(body1["xsec_token"], json!("CACHED_TOK_1"), "应使用缓存 token: {body1}");
+    assert_eq!(body1["xsec_source"], json!("pc_feed"), "应使用缓存 source: {body1}");
+
+    // 2) account_tag 改成别的账号 → 不再使用该缓存 token（无 token 链接本地失败，0 次 feed）
+    xhs_cli::token_index::save_single_token_with_meta(&home, "noteX", "OTHER_ACCT_TOK", "pc_feed", "deadbeef").unwrap();
+    let (rows2, log2) = run_read_note_subprocess(&home, &json!({"url_or_id": url}));
+    let _ = std::fs::remove_dir_all(&home);
+    assert_eq!(rows2[0]["result"]["isError"], true, "不同账号缓存不得被采用: {rows2:?}");
+    let feed_count2 = log2.iter().filter(|(p, _)| p.contains("/api/sns/web/v1/feed")).count();
+    assert_eq!(feed_count2, 0, "不同账号缓存被拒绝时不应发起 feed 请求: {log2:?}");
+}
 // ---- Spec §70.4 / §70.5：MCP search_notes 关键词清洗与 50 字上限 0 网络预检 ----
 
 type BodyLog = Arc<StdMutex<Vec<(String, String)>>>;
