@@ -1,3 +1,4 @@
+static UPLOAD_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
@@ -362,8 +363,7 @@ fn make_upload_session(port: u16, tag: &str) -> Session {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn upload_one_image_error_includes_first_300_chars_of_response_body() {
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _lock = UPLOAD_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let long_body = "错".repeat(500);
     let (url, _events) = spawn_upload_reject_mock(long_body.clone());
     unsafe {
@@ -398,8 +398,7 @@ async fn upload_one_image_error_includes_first_300_chars_of_response_body() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn upload_one_image_redacts_xml_credentials() {
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _lock = UPLOAD_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let xml_body = "<Error><Signature>sigLEAK123456</Signature><SecurityToken>tokLEAK987</SecurityToken></Error>";
     // 自建合并 mock：DS 请求返回 getdss 脚本，permit 返回凭证，PUT 返回含 XML 凭证的 403。
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
