@@ -739,6 +739,564 @@ fn search_row(id: &str, share: &str, title: &str) -> xhs_cli::api::SearchRow {
     }
 }
 
+// ==================== Wave 6 / Task 11 新增测试 ====================
+
+use xhs_cli::cli::{FetchedNoteOutcome, write_note_artifacts};
+use xhs_cli::error::{ApiError, ErrorKind};
+
+fn w6_api_err(kind: ErrorKind, msg: &str) -> ApiError {
+    ApiError { kind, code: None, message: msg.to_string(), verify_type: None, verify_uuid: None }
+}
+
+fn w6_note() -> xhs_cli::api::Note {
+    xhs_cli::api::Note {
+        title: "测试标题".into(), desc: "测试正文".into(), user: "作者甲".into(), ip: "浙江".into(),
+        r#type: "normal".into(), liked: 12, collected: 3, comments: 5, images: vec![],
+        tags: vec![], image_hd_urls: vec![],
+    }
+}
+
+fn w6_comment() -> xhs_cli::api::Comment {
+    xhs_cli::api::Comment {
+        content: "评论内容".into(), likes: 2, ip: "上海".into(), user: "评论者".into(),
+        sub: vec![xhs_cli::api::SubComment {
+            content: "子评论".into(), likes: 0, user: "子评论者".into(), id: "s1".into(),
+            user_id: "user-sub-123".into(), reply_to_id: String::new(), reply_to_user: String::new(),
+        }],
+        id: "c1".into(), user_id: "user-root-456".into(), create_time_ms: 0, is_top: false,
+    }
+}
+
+#[test]
+fn write_note_artifacts_writes_exact_five_keys_and_warnings_section() {
+    let home = tmp_home("w6-artifacts");
+    let dir = home.join("note");
+    let note = w6_note();
+    let comments = vec![w6_comment()];
+    let big = vec![("/tmp/a.webp".to_string(), 2048u64)];
+    let (p_json, p_md) = write_note_artifacts(&dir, "68abc123", &note, &comments, &big, &[]).expect("write ok");
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p_json).unwrap()).unwrap();
+    let keys: std::collections::BTreeSet<&str> = v.as_object().unwrap().keys().map(|s| s.as_str()).collect();
+    let expect_keys: std::collections::BTreeSet<&str> = ["note", "comments", "note_id", "fetched_at_ms", "account_tag"].into_iter().collect();
+    assert_eq!(keys, expect_keys, "note.json 顶层严格 5 键: {v}");
+    assert_eq!(v["note_id"], "68abc123");
+    assert!(v["fetched_at_ms"].as_u64().unwrap() > 0);
+    assert!(v["account_tag"].is_string());
+    let md = std::fs::read_to_string(&p_md).unwrap();
+    assert_eq!(md, xhs_cli::output::note_to_markdown(&note, &comments, 1, &big), "warnings 为空时逐字一致");
+
+    let warns = vec!["第 2 张图片未保存".to_string(), "评论请求被截断".to_string()];
+    let (_, p_md2) = write_note_artifacts(&dir, "68abc123", &note, &comments, &big, &warns).expect("write2 ok");
+    let md2 = std::fs::read_to_string(&p_md2).unwrap();
+    assert!(md2.starts_with(&md), "前缀正文不变: {md2}");
+    assert!(md2.contains("\n\n## 抓取警告\n- 第 2 张图片未保存\n- 评论请求被截断"), "warnings 段落格式: {md2}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fetched_note_outcome_fields_compile_and_fatal_error_type() {
+    let outcome = FetchedNoteOutcome {
+        note: w6_note(),
+        comments: vec![w6_comment()],
+        big: vec![],
+        warnings: vec!["w".to_string()],
+        fatal_error: Some(w6_api_err(ErrorKind::RiskBlocked, "风控")),
+        note_id: "68abc123".to_string(),
+    };
+    assert_eq!(outcome.note_id, "68abc123");
+    assert_eq!(xhs_cli::error::exit_code_of(outcome.fatal_error.as_ref().unwrap()), 5);
+}
+
+fn run_fetch_env(home: &Path, args: &[&str], mock_url: &str, extra_env: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xhs-cli"));
+    cmd.arg("fetch");
+    cmd.args(args);
+    cmd.env("XHS_HOME", home);
+    cmd.env("USERPROFILE", home);
+    cmd.env("HOME", home);
+    cmd.env_remove("XHS_EDITH_BASE_URL_OVERRIDE");
+    cmd.env("XHS_EDITH_BASE_URL_OVERRIDE", mock_url);
+    cmd.env("XHS_DS_BASE_URL_OVERRIDE", format!("{mock_url}/api/sec/v1/ds?appId=xhs-pc-web"));
+    cmd.env("XHS_FETCH_NOTE_GAP_MS", "0");
+    cmd.env("XHS_COMMENT_DELAY_MS", "0");
+    cmd.env("XHS_PAGE_DELAY_MS", "0");
+    for (k, v) in extra_env { cmd.env(k, v); }
+    cmd.output().expect("run fetch")
+}
+
+struct RawMock {
+    base_url: String,
+    requests: Arc<Mutex<Vec<(String, String)>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for RawMock {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() { let _ = h.join(); }
+    }
+}
+fn spawn_raw_mock<F>(handler: F) -> RawMock
+where F: Fn(&str, &str, &str) -> (u16, Vec<(String, String)>, String) + Send + Sync + 'static {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let r2 = requests.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let s2 = stop.clone();
+    let handle = std::thread::spawn(move || {
+        while !s2.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                raw.extend_from_slice(&buf[..n]);
+                                let s = String::from_utf8_lossy(&raw);
+                                if let Some(pos) = s.find("\r\n\r\n") {
+                                    let cl = s.lines().find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        if k.eq_ignore_ascii_case("content-length") { v.trim().parse::<usize>().ok() } else { None }
+                                    }).unwrap_or(0);
+                                    if raw.len() >= pos + 4 + cl { break; }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    let first = text.lines().next().unwrap_or("").to_string();
+                    let parts: Vec<&str> = first.split_whitespace().collect();
+                    let method = parts.first().copied().unwrap_or("").to_string();
+                    let path = parts.get(1).copied().unwrap_or("").to_string();
+                    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                    r2.lock().unwrap().push((method.clone(), path.clone()));
+                    let (status, headers, body) = if path.starts_with("/api/sec/v1/ds") { (200, Vec::new(), "function getdss(){return '1700000000000';}".to_string()) } else { handler(&method, &path, &body) };
+                    let reason = match status { 200 => "OK", 302 => "Found", 461 => "Precondition Required", _ => "Error" };
+                    let mut resp = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+                    for (k, v) in headers { resp.push_str(&format!("{k}: {v}\r\n")); }
+                    resp.push_str(&format!("\r\n{body}"));
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+    });
+    RawMock { base_url: format!("http://{addr}"), requests, stop, handle: Some(handle) }
+}
+
+fn w6_feed_body(id: &str) -> String {
+    feed_ok_json(id, &format!("{id} 的标题"), &[])
+}
+
+#[test]
+fn fetch_note_comment_461_saves_artifacts_then_exits_5() {
+    let home = tmp_home("w6-comment-461");
+    write_valid_cookies(&home);
+    let out_dir = home.join("out");
+    let mock = spawn_raw_mock(|_m, path, _b| {
+        if path.starts_with("/api/sns/web/v2/user/me") {
+            (200, vec![], user_me_body())
+        } else if path.starts_with("/api/sns/web/v1/feed") {
+            (200, vec![], w6_feed_body("68abc123"))
+        } else if path.starts_with("/api/sns/web/v2/comment/page") {
+            (461, vec![("verifytype".into(), "60".into())], "{\"success\":false,\"code\":300012}".into())
+        } else {
+            (200, vec![], "{\"success\":true,\"data\":{}}".into())
+        }
+    });
+    let out = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/68abc123?xsec_token=ABxyz", "--all-comments", "--out", out_dir.to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(out.status.code(), Some(5), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let nj = out_dir.join("note.json");
+    let md = out_dir.join("笔记.md");
+    assert!(nj.is_file(), "评论 461 也必须先落盘 note.json");
+    assert!(md.is_file(), "评论 461 也必须先落盘 笔记.md");
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(nj).unwrap()).unwrap();
+    assert_eq!(v["note"]["title"], "68abc123 的标题");
+    let md_text = std::fs::read_to_string(md).unwrap();
+    assert!(md_text.contains("68abc123 的标题"), "笔记.md 含正文标题: {md_text}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("已保存") || String::from_utf8_lossy(&out.stderr).contains("保存"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fetch_note_json_single_success_and_risk_stdout_contract() {
+    let home = tmp_home("w6-json-single");
+    write_valid_cookies(&home);
+    let out_dir = home.join("out-ok");
+    let mock = spawn_raw_mock(|_m, path, _b| {
+        if path.starts_with("/api/sns/web/v2/user/me") { (200, vec![], user_me_body()) }
+        else if path.starts_with("/api/sns/web/v1/feed") { (200, vec![], w6_feed_body("68abc123")) }
+        else if path.starts_with("/api/sns/web/v2/comment/page") { (200, vec![], comment_empty_body()) }
+        else { (200, vec![], "{\"success\":true,\"data\":{}}".into()) }
+    });
+    let out = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/68abc123?xsec_token=ABxyz", "--comments", "--json", "--out", out_dir.to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("stdout 只输出单个 JSON 对象: {stdout}");
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["note_id"], "68abc123");
+    assert_eq!(v["note"]["title"], "68abc123 的标题");
+    assert!(v["saved_dir"].as_str().unwrap().contains("out-ok"));
+    assert!(v["note_json"].as_str().unwrap().ends_with("note.json"));
+    assert!(v.get("obsidian_md").is_none(), "未传 --obsidian 时不得出现 obsidian_md");
+    assert!(v.get("exit_code").is_none());
+
+    // 单目标正文已拿、评论阶段风控：先落盘再退 5，stdout JSON 含 partial:true 与 saved_dir。
+    let out_dir2 = home.join("out-risk");
+    let mock2 = spawn_raw_mock(|_m, path, _b| {
+        if path.starts_with("/api/sns/web/v2/user/me") { (200, vec![], user_me_body()) }
+        else if path.starts_with("/api/sns/web/v1/feed") { (200, vec![], w6_feed_body("68abc123")) }
+        else if path.starts_with("/api/sns/web/v2/comment/page") { (200, vec![], "{\"success\":false,\"code\":300011}".into()) }
+        else { (200, vec![], "{\"success\":true,\"data\":{}}".into()) }
+    });
+    let out2 = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/68abc123?xsec_token=ABxyz", "--all-comments", "--json", "--redact", "--out", out_dir2.to_str().unwrap()], &mock2.base_url, &[]);
+    assert_eq!(out2.status.code(), Some(5), "stderr={}", String::from_utf8_lossy(&out2.stderr));
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    let v2: serde_json::Value = serde_json::from_str(stdout2.trim()).expect("风控时 stdout 也是单个 JSON: {stdout2}");
+    assert_eq!(v2["ok"], false);
+    assert_eq!(v2["partial"], true);
+    assert_eq!(v2["exit_code"], 5);
+    assert_eq!(v2["note_id"], "68abc123");
+    assert!(v2["saved_dir"].as_str().unwrap().contains("out-risk"));
+    assert!(v2["warnings"].is_array());
+    assert!(out_dir2.join("note.json").is_file());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fetch_note_json_detail_risk_without_partial_has_empty_saved_dir() {
+    let home = tmp_home("w6-json-bodyrisk");
+    write_valid_cookies(&home);
+    let out_dir = home.join("out-bodyrisk");
+    let mock = spawn_raw_mock(|_m, path, _b| {
+        if path.starts_with("/api/sns/web/v2/user/me") { (200, vec![], user_me_body()) }
+        else if path.starts_with("/api/sns/web/v1/feed") { (461, vec![], "{\"success\":false,\"code\":300012}".into()) }
+        else { (200, vec![], "{\"success\":true,\"data\":{}}".into()) }
+    });
+    let out = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/68abc123?xsec_token=ABxyz", "--json", "--out", out_dir.to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(out.status.code(), Some(5));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("stdout JSON: {stdout}");
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["partial"], false);
+    assert_eq!(v["saved_dir"], "");
+    assert_eq!(v["exit_code"], 5);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fetch_all_comments_respects_budget_and_replies_max_roots() {
+    let home = tmp_home("w6-budget");
+    write_valid_cookies(&home);
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter2 = counter.clone();
+    let mock = spawn_raw_mock(move |_m, path, _b| {
+        if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/api/sns/web/v1/feed") { return (200, vec![], w6_feed_body("68abc123")); }
+        if path.starts_with("/api/sns/web/v2/comment/sub/page") {
+            let body = serde_json::json!({"success": true, "data": {"has_more": false, "comments": [{"id": "s1", "content": "子", "user_info": {"nickname": "u", "user_id": "u-sub"}}]}}).to_string();
+            return (200, vec![], body);
+        }
+        if path.starts_with("/api/sns/web/v2/comment/page") {
+            let n = counter2.fetch_add(1, Ordering::SeqCst) + 1;
+            let rows: Vec<_> = (0..5).map(|i| {
+                let k = (n - 1) * 5 + i;
+                serde_json::json!({"id": format!("r{k}"), "content": format!("根{k}"), "like_count": 10 - i, "sub_comment_has_more": true, "sub_comment_cursor": "", "user_info": {"nickname": "a", "user_id": format!("user-{k}")}})
+            }).collect();
+            let body = serde_json::json!({"success": true, "data": {"has_more": true, "cursor": format!("cursor-{n}"), "comments": rows}}).to_string();
+            return (200, vec![], body);
+        }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    // --all-comments：max_total_requests=40 或 max_pages=20 封顶，不请求 sub/page。
+    let dir1 = home.join("all-c");
+    let out = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/68abc123?xsec_token=T", "--all-comments", "--json", "--out", dir1.to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    {
+        let reqs = mock.requests.lock().unwrap();
+        let pages = reqs.iter().filter(|(_, p)| p.starts_with("/api/sns/web/v2/comment/page")).count();
+        let subs = reqs.iter().filter(|(_, p)| p.starts_with("/api/sns/web/v2/comment/sub/page")).count();
+        assert!(pages <= 20, "--all-comments 一级评论页数 <= 20，实际 {pages}");
+        assert_eq!(subs, 0, "--all-comments 绝不请求 sub/page");
+    }
+    mock.requests.lock().unwrap().clear();
+    // --replies 默认只展开前 3 条根评论（每根 <=3 页子评论）
+    let dir2 = home.join("replies");
+    let out2 = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/68abc123?xsec_token=T", "--replies", "--out", dir2.to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(out2.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out2.stderr));
+    {
+        let reqs = mock.requests.lock().unwrap();
+        let subs = reqs.iter().filter(|(_, p)| p.starts_with("/api/sns/web/v2/comment/sub/page")).count();
+        assert!(subs > 0 && subs <= 9, "--replies 默认前 3 根 × 最多 3 页 = <=9 个子评论请求，实际 {subs}; reqs={reqs:?}; stderr={}; out={}", String::from_utf8_lossy(&out2.stderr), String::from_utf8_lossy(&out2.stdout));
+    }
+    {
+        let reqs = mock.requests.lock().unwrap();
+        let pages = reqs.iter().filter(|(_, p)| p.starts_with("/api/sns/web/v2/comment/page")).count();
+        assert_eq!(pages, 20, "--all-comments 首页后 has_more 恒 true 应拉满 20 页上限，实际 {pages}");
+    }
+    let v_out1: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).expect("--all-comments --json stdout 为合法 JSON");
+    assert_eq!(v_out1["truncated_by_budget"], true, "预算截断时 --json stdout 顶层布尔键为 true: {v_out1}");
+    let md1 = std::fs::read_to_string(dir1.join("笔记.md")).unwrap();
+    assert!(md1.contains("truncated_by_budget: true"), "--all-comments 达预算须标注 truncated_by_budget: true: {md1}");
+    mock.requests.lock().unwrap().clear();
+    let dir3 = home.join("only-max-roots");
+    let out3 = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/68abc123?xsec_token=T", "--max-roots", "2", "--out", dir3.to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(out3.status.code(), Some(0));
+    {
+        let reqs = mock.requests.lock().unwrap();
+        let c_pages = reqs.iter().filter(|(_, p)| p.starts_with("/api/sns/web/v2/comment/page")).count();
+        assert_eq!(c_pages, 0, "单独 --max-roots 不得隐含拉评论，实际 {c_pages}");
+    }
+    mock.requests.lock().unwrap().clear();
+    let dir4 = home.join("mr1");
+    let out4 = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/68abc123?xsec_token=T", "--replies", "--max-roots", "1", "--out", dir4.to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(out4.status.code(), Some(0));
+    {
+        let reqs = mock.requests.lock().unwrap();
+        let subs = reqs.iter().filter(|(_, p)| p.starts_with("/api/sns/web/v2/comment/sub/page")).count();
+        assert_eq!(subs, 1, "--replies --max-roots 1 且子页 has_more=false 时只发 1 个子评论请求，实际 {subs}");
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fetch_max_roots_invalid_or_out_of_range_exits_2_zero_network() {
+    let home = tmp_home("w6-max-roots-precheck");
+    write_valid_cookies(&home);
+    let mock = spawn_routed_mock();
+    for bad in ["0", "21", "3abc", "-1", "+3", " 3", "abc", ""] {
+        let out = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/68abc123?xsec_token=T", "--replies", "--max-roots", bad], &mock.base_url, &[]);
+        assert_eq!(out.status.code(), Some(2), "--max-roots {bad:?} 应退 2: stderr={}", String::from_utf8_lossy(&out.stderr));
+    }
+    // fetch 下单独传 --max-roots 不隐含 --replies（合法时正常执行且 mode 由其它 flag 决定）
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(mock.conns.load(Ordering::SeqCst), 0, "非法 --max-roots 必须 0 连接");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fetch_dir_full_comments_over_10_picks_exits_2_zero_network() {
+    let home = tmp_home("w6-dir-full10");
+    write_valid_cookies(&home);
+    let dir = home.join("feeds");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rows: Vec<_> = (1..=11).map(|i| search_row(&format!("note{i}"), "tok", "t")).collect();
+    std::fs::write(dir.join("feeds.json"), serde_json::to_string(&rows).unwrap()).unwrap();
+    let mock = spawn_routed_mock();
+    let picks = "1,2,3,4,5,6,7,8,9,10,11";
+    let out = run_fetch_env(&home, &[dir.to_str().unwrap(), "--picks", picks, "--full-comments"], &mock.base_url, &[]);
+    assert_eq!(out.status.code(), Some(2), "--full-comments 11 篇应退 2");
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(mock.conns.load(Ordering::SeqCst), 0);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fetch_dir_default_first_page_only_and_dir_json() {
+    let home = tmp_home("w6-dir-default");
+    write_valid_cookies(&home);
+    let dir = home.join("feeds");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rows = vec![search_row("noteA", "tokA", "甲"), search_row("noteB", "tokB", "乙")];
+    std::fs::write(dir.join("feeds.json"), serde_json::to_string(&rows).unwrap()).unwrap();
+    let mock = spawn_raw_mock(|_m, path, body| {
+        if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/api/sns/web/v1/feed") {
+            let id = source_note_id(body);
+            return (200, vec![], w6_feed_body(&id));
+        }
+        if path.starts_with("/api/sns/web/v2/comment/page") {
+            return (200, vec![], "{\"success\":true,\"data\":{\"has_more\":true,\"cursor\":\"next\",\"comments\":[{\"id\":\"c1\",\"content\":\"c\",\"user_info\":{\"nickname\":\"u\",\"user_id\":\"u1\"},\"sub_comment_has_more\":true,\"sub_comment_cursor\":\"s1\"}]}}".into());
+        }
+        if path.starts_with("/api/sns/web/v2/comment/sub/page") {
+            return (200, vec![], "{\"success\":true,\"data\":{\"has_more\":true,\"comments\":[]}}".into());
+        }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    let out = run_fetch_env(&home, &[dir.to_str().unwrap(), "--picks", "1,2", "--json"], &mock.base_url, &[]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("目录 --json stdout 应为 JSON: {stdout}");
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["count"], 2);
+    assert_eq!(v["total"], 2);
+    assert_eq!(v["partial"], false);
+    assert_eq!(v["items"].as_array().unwrap().len(), 2);
+    {
+        let reqs = mock.requests.lock().unwrap();
+        let pages = reqs.iter().filter(|(_, p)| p.starts_with("/api/sns/web/v2/comment/page")).count();
+        let subs = reqs.iter().filter(|(_, p)| p.starts_with("/api/sns/web/v2/comment/sub/page")).count();
+        assert_eq!(pages, 2, "目录默认每篇恰 1 个评论请求，共 2 次，实际 {pages}");
+        assert_eq!(subs, 0, "目录默认 0 个 sub/page 请求，实际 {subs}");
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fetch_html_fallback_parses_initial_state_and_redirect_login_risk() {
+    let home = tmp_home("w6-html");
+    write_valid_cookies(&home);
+    let initial = r#"<html><script>window.__INITIAL_STATE__ = {"note":{"noteDetailMap":{"68abc123":{"note":{"noteId":"68abc123","title":"HTML标题","desc":"HTML正文描述","type":"normal","user":{"nickname":"HTML作者"},"interactInfo":{"likedCount":"7","collectedCount":"2","commentCount":"0"},"imageList":[]}}}}};</script></html>"#;
+    let mock = spawn_raw_mock(|_m, path, _b| {
+        if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/explore/loginnote123") { return (302, vec![("Location".to_string(), "/login?redirect=x".to_string())], String::new()); }
+        if path.starts_with("/explore/risknote123") { return (302, vec![("Location".to_string(), "https://edith.xiaohongshu.com/captcha?verifyuuid=1".to_string())], String::new()); }
+        if path.starts_with("/explore/badhtml123") { return (200, vec![], "<html>no state</html>".into()); }
+        if path.starts_with("/explore/riskbody123") { return (200, vec![], "<html>captcha verifytype=60 verifyuuid=abc</html>".into()); }
+        if path.starts_with("/explore/") { return (200, vec![], initial.to_string()); }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    // 不带 --html 且 URL 无 token 仍退 1 且 0 新请求（无 token 预检先拦）。
+    let no_html = run_fetch_env(&home, &["--note", "68abc123", "--out", home.join("nh").to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(no_html.status.code(), Some(1));
+    // 带 --html 解析 __INITIAL_STATE__ 出 Note。
+    let ok_dir = home.join("html-ok");
+    let ok = run_fetch_env(&home, &["--note", "68abc123", "--html", "--out", ok_dir.to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(ok.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&ok.stderr));
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(ok_dir.join("note.json")).unwrap()).unwrap();
+    assert_eq!(v["note"]["title"], "HTML标题");
+    assert_eq!(v["note"]["desc"], "HTML正文描述");
+    // 302 跳 /login -> 退 3。
+    let login = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/loginnote123?xsec_token=T", "--html", "--out", home.join("hl").to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(login.status.code(), Some(3), "stderr={}", String::from_utf8_lossy(&login.stderr));
+    // 302 跳 captcha -> 退 5。
+    let risk = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/risknote123?xsec_token=T", "--html", "--out", home.join("hr").to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(risk.status.code(), Some(5), "stderr={}", String::from_utf8_lossy(&risk.stderr));
+    // 其它解析失败 -> 退 1。
+    let bad = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/badhtml123?xsec_token=T", "--html", "--out", home.join("hb").to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(bad.status.code(), Some(1), "stderr={}", String::from_utf8_lossy(&bad.stderr));
+    let riskbody = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/riskbody123?xsec_token=T", "--html", "--out", home.join("hrb").to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(riskbody.status.code(), Some(5), "正文含 captcha/verifytype 应退 5，stderr={}", String::from_utf8_lossy(&riskbody.stderr));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+
+#[test]
+fn fetch_note_multi_json_partial_and_exit_codes_contract() {
+    let home = tmp_home("w6-json-multi");
+    write_valid_cookies(&home);
+    let mock = spawn_raw_mock(|_m, path, body| {
+        if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/api/sns/web/v1/feed") {
+            let id = source_note_id(body);
+            if id == "bad1" {
+                return (200, vec![], "{\"success\":false,\"code\":404001,\"msg\":\"note not found\"}".into());
+            }
+            return (200, vec![], w6_feed_body(&id));
+        }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    let out_dir = home.join("multi");
+    let out = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/good1?xsec_token=T1", "--note", "https://www.xiaohongshu.com/explore/bad1?xsec_token=T2", "--json", "--out", out_dir.to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(out.status.code(), Some(1), "部分成功部分普通失败应退 1: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("多目标 --json stdout 合法: {stdout}");
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["count"], 1);
+    assert_eq!(v["total"], 2);
+    assert_eq!(v["partial"], true);
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    assert_eq!(v["failures"].as_array().unwrap().len(), 1);
+    assert_eq!(v["failures"][0]["note_id"], "bad1");
+
+    // 两个都普通失败 -> ok:false count:0 partial:false 退 1
+    let out2_dir = home.join("multi2");
+    // 再让 mock 对特定 ID 返回普通失败（改用一个对不存在 feed 返回失败的新 mock）
+    let mock_all_bad = spawn_raw_mock(|_m, path, _b| {
+        if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/api/sns/web/v1/feed") { return (200, vec![], "{\"success\":false,\"code\":404001,\"msg\":\"not found\"}".into()); }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    let _ = out2_dir;
+    let out2 = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/bad1?xsec_token=T1", "--note", "https://www.xiaohongshu.com/explore/bad2?xsec_token=T2", "--json", "--out", home.join("multi2").to_str().unwrap()], &mock_all_bad.base_url, &[]);
+    assert_eq!(out2.status.code(), Some(1));
+    let v2: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&out2.stdout).trim()).unwrap();
+    assert_eq!(v2["ok"], false);
+    assert_eq!(v2["count"], 0);
+    assert_eq!(v2["partial"], false, "全失败且普通错误时 partial:false: {v2}");
+    assert_eq!(v2["total"], 2);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fetch_precheck_conflicts_exit_2_zero_network() {
+    let home = tmp_home("w6-precheck-all");
+    write_valid_cookies(&home);
+    let dir = home.join("feeds");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rows = vec![search_row("noteA", "tokA", "甲")];
+    std::fs::write(dir.join("feeds.json"), serde_json::to_string(&rows).unwrap()).unwrap();
+    let mock = spawn_routed_mock();
+    // --note 与 <目录> 混用
+    let a = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/68abc123?xsec_token=T", dir.to_str().unwrap(), "--picks", "1"], &mock.base_url, &[]);
+    assert_eq!(a.status.code(), Some(2));
+    // --note 与 --picks 混用
+    let b = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/68abc123?xsec_token=T", "--picks", "1"], &mock.base_url, &[]);
+    assert_eq!(b.status.code(), Some(2));
+    // 多目标 --token
+    let c = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/68abc123?xsec_token=T", "--note", "https://www.xiaohongshu.com/explore/68abc124?xsec_token=T2", "--token", "T3"], &mock.base_url, &[]);
+    assert_eq!(c.status.code(), Some(2));
+    // 目录模式 --token
+    let d = run_fetch_env(&home, &[dir.to_str().unwrap(), "--picks", "1", "--token", "T"], &mock.base_url, &[]);
+    assert_eq!(d.status.code(), Some(2));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(mock.conns.load(Ordering::SeqCst), 0, "全部参数预检失败必须 0 连接");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fetch_replies_explicit_max_roots_uses_up_to_5_sub_pages() {
+    let home = tmp_home("w6-mr5");
+    write_valid_cookies(&home);
+    let mock = spawn_raw_mock(|_m, path, _b| {
+        if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/api/sns/web/v1/feed") { return (200, vec![], w6_feed_body("68abc123")); }
+        if path.starts_with("/api/sns/web/v2/comment/sub/page") {
+            // 子评论游标用请求里的 cursor 值后缀递推，保证每页 cursor 前进且 has_more 恒 true
+            let cur_idx = if let Some(pos) = path.find("cursor=") { path[pos + 7..].split('&').next().unwrap_or("") } else { "" };
+            let n: usize = cur_idx.trim_start_matches("c").parse::<usize>().unwrap_or(0);
+            let next = format!("c{}", n + 1);
+            let body = serde_json::json!({"success": true, "data": {"has_more": true, "cursor": next, "comments": [{"id": format!("s{n}"), "content": "子", "user_info": {"nickname": "u", "user_id": "uid"}}]}}).to_string();
+            return (200, vec![], body);
+        }
+        if path.starts_with("/api/sns/web/v2/comment/page") {
+            let body = serde_json::json!({"success": true, "data": {"has_more": false, "comments": [
+                {"id": "r0", "content": "根0", "sub_comment_has_more": true, "sub_comment_cursor": "c0", "user_info": {"nickname": "u"}},
+                {"id": "r1", "content": "根1", "sub_comment_has_more": true, "sub_comment_cursor": "c0", "user_info": {"nickname": "u"}}
+            ]}}).to_string();
+            return (200, vec![], body);
+        }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    // 默认 --replies（不带 --max-roots）：每根最多 3 页，共 2 根 = 6 个 sub 请求
+    let out = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/68abc123?xsec_token=T", "--replies", "--out", home.join("d1").to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(out.status.code(), Some(0));
+    {
+        let reqs = mock.requests.lock().unwrap();
+        let subs = reqs.iter().filter(|(_, p)| p.starts_with("/api/sns/web/v2/comment/sub/page")).count();
+        assert_eq!(subs, 6, "默认每根最多 3 页 × 2 根 = 6 个子请求，实际 {subs}");
+    }
+    // 传 --max-roots 1：单根最多 5 页 = 5 个 sub 请求
+    mock.requests.lock().unwrap().clear();
+    let out2 = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/68abc123?xsec_token=T", "--replies", "--max-roots", "1", "--out", home.join("d2").to_str().unwrap()], &mock.base_url, &[]);
+    assert_eq!(out2.status.code(), Some(0));
+    {
+        let reqs = mock.requests.lock().unwrap();
+        let subs = reqs.iter().filter(|(_, p)| p.starts_with("/api/sns/web/v2/comment/sub/page")).count();
+        assert_eq!(subs, 5, "传 --max-roots 后单根最多 5 页，实际 {subs}");
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[test]
 fn fetch_note_multi_targets_share_one_parent_dir() {
     let home = tmp_home("multi-parent");

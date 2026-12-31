@@ -174,12 +174,21 @@ async fn cmd_search_args(env: Option<&str>, rest: &[String]) -> i32 {
 
 async fn cmd_fetch_unified(env: Option<&str>, rest: &[String]) -> i32 {
     let Some(p) = parse_or_report(rest, &xhs_cli::cli_args::FETCH_SPEC, false) else { return 2; };
+    let _ = cmd_fetch_with_opts; // 保留 Task 10 薄包装引用（目录模式改走带 flags 兄弟函数）。
     // Spec §21 参数语义层：拒绝 obsidian/summary/live-photos/video/fields 等本批未接线 flag，
     // 避免 FETCH_SPEC 扩写后这些 flag 能通过 parse_args 却被静默忽略（Ruling-6）。
     if let Err(e) = xhs_cli::semantic_args::validate_semantic_args("fetch", &p) {
         eprintln!("{e}");
         return 2;
     }
+    // --max-roots 严格纯 ASCII 数字且 1..=20（0 网络预检，在 build_session 前拒绝）。
+    let max_roots_parsed = match p.value("max-roots") {
+        Some(raw) => match xhs_cli::cli::parse_max_roots_value(raw) {
+            Ok(n) => Some(n),
+            Err(e) => { eprintln!("{e}"); return 2; }
+        },
+        None => None,
+    };
     if !p.values_of("note").is_empty() {
         if !p.positionals.is_empty() || p.value("picks").is_some() {
             eprintln!("参数冲突：--note 模式不能与 <目录> 或 --picks 混用");
@@ -189,14 +198,27 @@ async fn cmd_fetch_unified(env: Option<&str>, rest: &[String]) -> i32 {
             eprintln!("--token 仅在单个 --note 时可用");
             return 2;
         }
+        if p.flag("full-comments") && p.values_of("note").len() > 10 {
+            eprintln!("批量全量评论一次最多 10 篇，请减少选号数量或分批执行");
+            return 2;
+        }
         return cmd_fetch_note(
             env,
             FetchNoteOptions {
                 targets: p.values_of("note").to_vec(),
                 token: p.value("token").map(str::to_string),
-                comments: p.flag("comments"),
+                comments: p.flag("comments") || p.flag("comment-images"),
                 images: p.flag("images"),
                 out_dir: p.value("out").map(std::path::PathBuf::from),
+                all_comments: p.flag("all-comments"),
+                replies: p.flag("replies"),
+                full_comments: p.flag("full-comments"),
+                html: p.flag("html"),
+                redact: p.flag("redact"),
+                json: p.flag("json"),
+                obsidian: p.flag("obsidian"),
+                video: p.flag("video"),
+                max_roots: p.value("max-roots").map(str::to_string),
             },
         ).await;
     }
@@ -204,10 +226,26 @@ async fn cmd_fetch_unified(env: Option<&str>, rest: &[String]) -> i32 {
         eprintln!("用法: xhs-cli fetch <目录> --picks 1,3,5");
         return 2;
     }
-    // Spec §23.3 L2473：目录模式必须带 --images 才下图。
-    // cmd_fetch 旧签名保留（内部委托 images=true）以保护既有风控用例，
-    // 目录模式改走兄弟函数 cmd_fetch_with_opts 按 --images 条件化。
-    cmd_fetch_with_opts(env, &p.positionals[0], p.value("picks").unwrap_or(""), p.flag("images")).await
+    if p.value("token").is_some() {
+        eprintln!("--token 仅在单个 --note 时可用，目录模式请使用链接内 token 或本地索引");
+        return 2;
+    }
+    if p.flag("comment-images") {
+        eprintln!("[warn] --comment-images 已自动启用第 1 页评论拉取");
+    }
+    // Spec §23.3 L2473：目录模式必须带 --images 才下图；默认评论模式 FirstPageTolerant，
+    // 只有显式 --full-comments 才走 AllStrict（选中 >10 在 build_session 前退 2）。
+    let dir_flags = xhs_cli::cli::FetchDirFlags {
+        comments: p.flag("comments") || p.flag("comment-images"),
+        all_comments: p.flag("all-comments"),
+        replies: p.flag("replies"),
+        full_comments: p.flag("full-comments"),
+        max_roots: max_roots_parsed,
+        redact: p.flag("redact"),
+        json: p.flag("json"),
+        html: p.flag("html"),
+    };
+    xhs_cli::cli::cmd_fetch_dir_with_flags(env, &p.positionals[0], p.value("picks").unwrap_or(""), p.flag("images"), &dir_flags).await
 }
 
 async fn cmd_doctor_args(env: Option<&str>, rest: &[String]) -> i32 {
