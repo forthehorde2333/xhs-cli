@@ -201,7 +201,12 @@ async fn cmd_fetch_unified(env: Option<&str>, rest: &[String]) -> i32 {
         },
         None => None,
     };
+    let dir_arg = p.value("dir").map(str::trim).filter(|s| !s.is_empty());
     if !p.values_of("note").is_empty() {
+        if dir_arg.is_some() {
+            eprintln!("--dir 仅用于 --picks 目录挑选模式，指定 --note 输出位置请用 --out");
+            return 2;
+        }
         if !p.positionals.is_empty() || p.value("picks").is_some() {
             eprintln!("参数冲突：--note 模式不能与 <目录> 或 --picks 混用");
             return 2;
@@ -221,6 +226,7 @@ async fn cmd_fetch_unified(env: Option<&str>, rest: &[String]) -> i32 {
                 token: p.value("token").map(str::to_string),
                 comments: p.flag("comments") || p.flag("comment-images"),
                 images: p.flag("images"),
+                comment_images: p.flag("comment-images"),
                 out_dir: p.value("out").map(std::path::PathBuf::from),
                 all_comments: p.flag("all-comments"),
                 replies: p.flag("replies"),
@@ -235,9 +241,33 @@ async fn cmd_fetch_unified(env: Option<&str>, rest: &[String]) -> i32 {
             },
         ).await;
     }
-    if p.positionals.len() != 1 {
-        eprintln!("用法: xhs-cli fetch <目录> --picks 1,3,5");
+    // Spec §55.2 --dir 四分支（全部 0 网络预检）
+    if !p.positionals.is_empty() && dir_arg.is_some() {
+        eprintln!("位置参数目录与 --dir 参数不能同时传入，请只保留一种写法");
         return 2;
+    }
+    let target_dir_owned: String;
+    if p.positionals.is_empty() {
+        let Some(d) = dir_arg else {
+            eprintln!("用法: xhs-cli fetch <目录> --picks 1,3,5 （或 xhs-cli fetch --dir <目录> --picks 1,3,5）");
+            return 2;
+        };
+        target_dir_owned = d.to_string();
+    } else if p.positionals.len() == 1 {
+        target_dir_owned = p.positionals[0].clone();
+    } else {
+        eprintln!("用法: xhs-cli fetch <目录> --picks 1,3,5 （或 xhs-cli fetch --dir <目录> --picks 1,3,5）");
+        return 2;
+    }
+    // --dir 指向不存在/是文件/缺 feeds.json 时在 build_session 前退 1（0 网络）
+    let target_dir_path = std::path::Path::new(&target_dir_owned);
+    if !target_dir_path.is_dir() {
+        eprintln!("读 feeds.json 失败 {}: 目录不存在或不是目录 ({})", target_dir_path.join("feeds.json").display(), target_dir_path.display());
+        return 1;
+    }
+    if !target_dir_path.join("feeds.json").is_file() {
+        eprintln!("目录缺少 feeds.json: {}", target_dir_path.join("feeds.json").display());
+        return 1;
     }
     if p.value("token").is_some() {
         eprintln!("--token 仅在单个 --note 时可用，目录模式请使用链接内 token 或本地索引");
@@ -250,6 +280,7 @@ async fn cmd_fetch_unified(env: Option<&str>, rest: &[String]) -> i32 {
     // 只有显式 --full-comments 才走 AllStrict（选中 >10 在 build_session 前退 2）。
     let dir_flags = xhs_cli::cli::FetchDirFlags {
         comments: p.flag("comments") || p.flag("comment-images"),
+        comment_images: p.flag("comment-images"),
         all_comments: p.flag("all-comments"),
         replies: p.flag("replies"),
         full_comments: p.flag("full-comments"),
@@ -258,7 +289,7 @@ async fn cmd_fetch_unified(env: Option<&str>, rest: &[String]) -> i32 {
         json: p.flag("json"),
         html: p.flag("html"),
     };
-    xhs_cli::cli::cmd_fetch_dir_with_flags(env, &p.positionals[0], p.value("picks").unwrap_or(""), p.flag("images"), &dir_flags).await
+    xhs_cli::cli::cmd_fetch_dir_with_flags(env, &target_dir_owned, p.value("picks").unwrap_or(""), p.flag("images"), &dir_flags).await
 }
 
 async fn cmd_doctor_args(env: Option<&str>, rest: &[String]) -> i32 {

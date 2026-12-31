@@ -30,7 +30,7 @@ fn to_pretty_one_space<T: Serialize + ?Sized>(v: &T) -> Result<String, String> {
 }
 
 use crate::api::search::{
-    MAX_TOTAL_SEARCH_REQUESTS, SearchFilterOpts, search_notes_with_opts,
+    MAX_TOTAL_SEARCH_REQUESTS, SearchFilterOpts, search_notes_with_budget,
 };
 use crate::output::{emit_stdout, write_search_csv, write_search_jsonl};
 use crate::search_extra::{
@@ -224,7 +224,13 @@ fn emit_search_json(obj: &serde_json::Value) {
     emit_stdout(&obj.to_string());
 }
 
-fn search_empty_envelope(filtered: bool, unconfirmed: bool, suggests: &[String], msg: &str) -> serde_json::Value {
+fn search_empty_envelope_with_warnings(
+    filtered: bool,
+    unconfirmed: bool,
+    suggests: &[String],
+    msg: &str,
+    warnings: Vec<String>,
+) -> serde_json::Value {
     serde_json::json!({
         "ok": false,
         "filtered_empty": filtered,
@@ -234,6 +240,7 @@ fn search_empty_envelope(filtered: bool, unconfirmed: bool, suggests: &[String],
         "dir": serde_json::Value::Null,
         "suggests": suggests,
         "msg": msg,
+        "warnings": warnings,
     })
 }
 
@@ -283,7 +290,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
     if opts.count == 0 {
         let msg = "条数为 0，未发起搜索请求";
         if json {
-            emit_search_json(&search_empty_envelope(false, false, &[], msg));
+            emit_search_json(&search_empty_envelope_with_warnings(false, false, &[], msg, clean_warnings.clone()));
         } else {
             eprintln!("{msg}");
             emit_stdout(&format!("[零结果 {}ms] 「{}」没搜到 —— {msg}", now_ms() - t0, keywords.join(",")));
@@ -331,7 +338,12 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
         if remaining == 0 {
             break;
         }
-        match search_notes_with_opts(&mut session, kw, remaining, &opts.filters, &opts.local).await {
+        let remaining_budget = MAX_TOTAL_SEARCH_REQUESTS.saturating_sub(total_business_requests);
+        if remaining_budget == 0 {
+            warnings.push("已达到本次搜索总请求安全阈值，停止后续关键词".to_string());
+            break;
+        }
+        match search_notes_with_budget(&mut session, kw, remaining, &opts.filters, &opts.local, remaining_budget).await {
             Ok(mut out) => {
                 total_business_requests = total_business_requests.saturating_add(out.business_requests);
                 for w in &out.warnings {
@@ -526,7 +538,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
         if filtered_empty {
             let msg = "本次搜索有原始结果，但被本地过滤条件（--min-likes/--exclude）筛光了，建议放宽条件";
             if json {
-                emit_search_json(&search_empty_envelope(true, false, &[], msg));
+                emit_search_json(&search_empty_envelope_with_warnings(true, false, &[], msg, warnings.clone()));
             } else {
                 println!("{msg}");
             }
@@ -536,7 +548,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
             let stderr_msg = "搜索接口返回空数据但未返回明确结束标记（has_more 未确认为 false），可能是平台临时降级或搜索上下文未就绪；建议稍后原词重试，或检查筛选条件";
             eprintln!("{stderr_msg}");
             if json {
-                emit_search_json(&search_empty_envelope(false, true, &[], "搜索接口未确认结果为空（可能为临时降级空包），建议稍后原词重试"));
+                emit_search_json(&search_empty_envelope_with_warnings(false, true, &[], "搜索接口未确认结果为空（可能为临时降级空包），建议稍后原词重试", warnings.clone()));
             } else {
                 println!("{stderr_msg}");
             }
@@ -558,7 +570,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
             "零结果，可参考联想词重新搜索".to_string()
         };
         if json {
-            emit_search_json(&search_empty_envelope(false, false, &suggests, &msg));
+            emit_search_json(&search_empty_envelope_with_warnings(false, false, &suggests, &msg, warnings.clone()));
         } else if !suggests.is_empty() {
             println!("换个相近的词试试：{}", suggests.join("、"));
         } else {
@@ -688,19 +700,24 @@ fn report_readonly_error(e: &crate::error::ApiError, json: bool) -> i32 {
 
 fn extract_suggests(v: &serde_json::Value) -> Vec<String> {
     let data = v.get("data");
-    let arr = data.and_then(|d| d.get("sug_items")).and_then(|x| x.as_array())
-        .or_else(|| data.and_then(|d| d.get("sugs")).and_then(|x| x.as_array()))
-        .or_else(|| data.and_then(|d| d.get("items")).and_then(|x| x.as_array()));
+    let arr = match data.and_then(|d| d.get("sug_items")) {
+        // Spec §39.2：sug_items 键存在（即便为 [] 或非数组）时视为权威字段，绝不回退 sugs/items 掩盖空结果。
+        Some(val) => val.as_array(),
+        None => data.and_then(|d| d.get("sugs")).and_then(|x| x.as_array())
+            .or_else(|| data.and_then(|d| d.get("items")).and_then(|x| x.as_array())),
+    };
     let Some(arr) = arr else { return Vec::new() };
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for item in arr {
-        let text = match item {
-            serde_json::Value::String(s) => s.trim().to_string(),
+        if out.len() >= 10 { break; }
+        let raw_text = match item {
+            serde_json::Value::String(s) => s.as_str(),
             serde_json::Value::Object(_) => item.get("text").or_else(|| item.get("name"))
-                .and_then(|t| t.as_str()).map(str::trim).unwrap_or("").to_string(),
-            _ => String::new(),
+                .and_then(|t| t.as_str()).unwrap_or(""),
+            _ => "",
         };
+        let text = crate::sanitize::sanitize_single_line(raw_text).trim().to_string();
         if !text.is_empty() && seen.insert(text.clone()) {
             out.push(text);
         }
@@ -773,7 +790,10 @@ pub async fn cmd_topics(env: Option<&str>, keyword: &str, json: bool) -> i32 {
             let topics = crate::creator::map_topic_candidates(&v);
             if json {
                 let items: Vec<serde_json::Value> = topics.iter().map(|t| {
-                    let mut item = crate::creator::topic_entity_json(t);
+                    let mut clean_topic = t.clone();
+                    clean_topic.name = crate::sanitize::sanitize_single_line(&t.name);
+                    clean_topic.id = crate::sanitize::sanitize_single_line(&t.id);
+                    let mut item = crate::creator::topic_entity_json(&clean_topic);
                     if t.view_num != 0 {
                         item["view_num"] = serde_json::json!(t.view_num);
                     }
@@ -791,7 +811,7 @@ pub async fn cmd_topics(env: Option<&str>, keyword: &str, json: bool) -> i32 {
                 println!("未找到匹配的平台话题候选（可缩短关键词重试，或直接用 search 搜索相关笔记）");
             } else {
                 for (i, t) in topics.iter().enumerate() {
-                    println!("{}. {} (id: {})", i + 1, t.name, t.id);
+                    println!("{}. {} (id: {})", i + 1, crate::sanitize::sanitize_single_line(&t.name), crate::sanitize::sanitize_single_line(&t.id));
                 }
             }
             0
@@ -1586,8 +1606,15 @@ fn card_from_html_value(n: &serde_json::Value) -> Option<Note> {
     let imgs: Vec<serde_json::Value> = n.get("imageList").or_else(|| n.get("image_list")).and_then(|x| x.as_array()).map(|arr| {
         arr.iter().map(|im| {
             if let Some(s) = im.as_str() { return serde_json::json!({"url_default": s}); }
-            let url = im.get("urlDefault").or_else(|| im.get("url_default")).or_else(|| im.get("url")).cloned().unwrap_or(serde_json::Value::String(String::new()));
-            serde_json::json!({"url_default": url})
+            if let Some(obj) = im.as_object() {
+                let mut m = obj.clone();
+                if !m.contains_key("url_default") {
+                    let url = m.get("urlDefault").or_else(|| m.get("url")).cloned().unwrap_or(serde_json::Value::String(String::new()));
+                    m.insert("url_default".to_string(), url);
+                }
+                return serde_json::Value::Object(m);
+            }
+            im.clone()
         }).collect()
     }).unwrap_or_default();
     let tags: Vec<serde_json::Value> = n.get("tagList").or_else(|| n.get("tag_list")).and_then(|x| x.as_array()).map(|arr| {
@@ -1812,8 +1839,8 @@ async fn get_note_via_html(
         }
         return Err(business_err(format!("HTML 兜底返回未预期的重定向（状态码 {}）", raw.status)));
     }
-    if raw.status == 461 || raw.status == 471 {
-        return Err(risk_err_html("HTML 页面返回风控状态码 461/471".to_string(), &raw.headers));
+    if matches!(raw.status, 461 | 471 | 429 | 406) {
+        return Err(risk_err_html(format!("HTML 页面返回风控状态码 {}", raw.status), &raw.headers));
     }
     if !(200..300).contains(&raw.status) {
         return Err(business_err(format!("HTML 请求失败 HTTP {}", raw.status)));
@@ -1955,6 +1982,8 @@ pub async fn cmd_fetch_with_opts(env: Option<&str>, dir: &str, picks: &str, imag
 #[derive(Debug, Clone, Default)]
 pub struct FetchDirFlags {
     pub comments: bool,
+    /// 下载评论晒图并写 comment_images_manifest.json（隐含开启第 1 页评论）。
+    pub comment_images: bool,
     pub all_comments: bool,
     pub replies: bool,
     pub full_comments: bool,
@@ -2081,6 +2110,12 @@ pub async fn cmd_fetch_dir_with_flags(env: Option<&str>, dir: &str, picks: &str,
         return code;
     }
     let account_tag = crate::token_index::current_account_tag(&session);
+    let comment_img_client = if flags.comment_images {
+        match build_image_client() {
+            Ok(c) => Some(c),
+            Err(e) => { eprintln!("{e}"); return 1; }
+        }
+    } else { None };
     let img_client = if images {
         match build_image_client() {
             Ok(c) => Some(c),
@@ -2143,8 +2178,24 @@ pub async fn cmd_fetch_dir_with_flags(env: Option<&str>, dir: &str, picks: &str,
                         Err(e) => eprintln!("[warn] {e}（不影响本篇正文）"),
                     }
                 }
-                if let Err(e) = crate::token_index::save_single_token(&session.home.root, &outcome.note_id, &row.share) {
-                    eprintln!("[warn] 更新 xsec_token 索引失败: {e}");
+                if flags.comment_images && let Some(cic) = &comment_img_client {
+                        match download_comment_images(cic, &ua, &sub_dir, &outcome.note_id, &outcome.comments).await {
+                            Ok(rep) => {
+                                if rep.total_collected > MAX_COMMENT_IMAGES_PER_NOTE {
+                                    eprintln!("[warn] 评论图片已达单次上限 {MAX_COMMENT_IMAGES_PER_NOTE} 张，其余仅保留链接");
+                                }
+                                if rep.failed > 0 {
+                                    eprintln!("[warn] 有 {} 张评论图片未保存", rep.failed);
+                                }
+                            }
+                            Err(e) => eprintln!("[warn] 评论图片处理失败（不影响本篇正文）: {e}"),
+                        }
+                }
+                if !row.share.trim().is_empty() {
+                    let eff_source = row_source.as_deref().unwrap_or("pc_search");
+                    if let Err(e) = crate::token_index::save_single_token_with_meta(&session.home.root, &outcome.note_id, &row.share, eff_source, &account_tag) {
+                        eprintln!("[warn] 更新 xsec_token 索引失败: {e}");
+                    }
                 }
             }
             Err(e) => {
@@ -2290,6 +2341,8 @@ pub struct FetchNoteOptions {
     pub token: Option<String>,
     pub comments: bool,
     pub images: bool,
+    /// 下载评论晒图并写 comment_images_manifest.json（隐含开启第 1 页评论）。
+    pub comment_images: bool,
     pub out_dir: Option<std::path::PathBuf>,
     pub all_comments: bool,
     pub replies: bool,
@@ -2357,7 +2410,7 @@ fn write_note_artifacts_with_tag(
         "comments": comments,
         "note_id": note_id,
         "fetched_at_ms": fetched_at_ms,
-        "account_tag": account_tag,
+        "account_tag": if account_tag.trim().is_empty() { "default" } else { account_tag },
     }))?;
     let json_path = dir.join("note.json");
     write_file_atomic(&json_path, &note_json)?;
@@ -2411,35 +2464,50 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
         eprintln!("批量全量评论一次最多 10 篇");
         return 2;
     }
-    let plan = comment_plan_for_flags(opts.comments, opts.all_comments, opts.replies, full_comments, max_roots, false);
+    let plan = comment_plan_for_flags(opts.comments || opts.comment_images, opts.all_comments, opts.replies, full_comments, max_roots, opts.comment_images);
+    if opts.comment_images {
+        eprintln!("[warn] --comment-images 已自动启用第 1 页评论拉取");
+    }
     let home_root = resolve_home(env);
+    // 当前账号 tag：build_session 前纯本地由 cookies.json 推导（0 网络）。
+    let current_tag = crate::config::read_cookies(&home_root.join("bin").join("cookies.json"))
+        .ok()
+        .map(|cs| crate::token_index::account_tag_of_cookies(&cs))
+        .unwrap_or_default();
     // resolved: (note_id, xsec_token, xsec_source)。--html 模式允许无 token。
     let default_source = if opts.html { "pc_feed" } else { "pc_search" };
     let mut resolved: Vec<(String, String, String)> = Vec::with_capacity(opts.targets.len());
     let single_target = opts.targets.len() == 1;
     for target in &opts.targets {
         let trimmed = target.trim();
-        // Spec §4.2 L101：只有 ^[1-9][0-9]?$ 且 1..=50 才是短序号；51..=99、0、051 按裸 note_id（note:99 由 expand_note_target 处理）。
+        // Spec §4.2 L101：只有 ^[1-9][0-9]?$ 且 1..=50 才是短序号；51..=99、0、051 按裸 note_id。
         let tb = trimmed.as_bytes();
         let is_short_ordinal = !tb.is_empty() && tb.len() <= 2 && tb.iter().all(|b| b.is_ascii_digit()) && tb[0] != b'0'
             && trimmed.parse::<u32>().map(|n| (1..=50).contains(&n)).unwrap_or(false);
+        let explicit = if single_target { opts.token.as_deref() } else { None };
+
         if is_short_ordinal {
-            let explicit_tok = if single_target { opts.token.as_deref() } else { None };
-            let xsec_source = opts.source.as_deref().map(str::to_string)
-                .unwrap_or_else(|| default_source.to_string());
+            let mut source: String = opts.source.as_deref().map(str::to_string).unwrap_or_else(|| default_source.to_string());
             match crate::note_target::expand_note_target(trimmed, &home_root) {
                 Ok(expanded) => {
-                    // token 优先级：显式 --token（单目标）> 快照条目原始 token > 24h 内新鲜缓存 > 索引条目。
-                    // 注意：expand_ordinal 在快照 token 为空时会回退非 fresh 的 lookup_token，因此这里直接读快照原始 xsec_token，
-                    // 避免过期索引 token 绕过 lookup_token_fresh(24h) 检查（修审查 M-1）。
+                    // 优先级：显式 --token > 快照条目非空 token > 同账号缓存（select_cached_token 同源 source）。
                     let ord_idx = trimmed.parse::<usize>().unwrap_or(0).saturating_sub(1);
-                    let snap_tok = crate::token_index::read_last_search(&home_root)
-                        .and_then(|s| s.items.into_iter().nth(ord_idx)).map(|it| it.xsec_token);
-                    let tok = explicit_tok.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
-                        .or_else(|| snap_tok.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
-                        .or_else(|| crate::token_index::lookup_token_fresh(&home_root, &expanded.note_id, 24 * 3600 * 1000))
-                        .or_else(|| crate::token_index::lookup_token_entry(&home_root, &expanded.note_id).map(|e| e.xsec_token))
-                        .unwrap_or_default();
+                    let snap_item = crate::token_index::read_last_search(&home_root).and_then(|s| s.items.into_iter().nth(ord_idx));
+                    let snap_tok = snap_item.as_ref().map(|it| it.xsec_token.trim().to_string()).filter(|s| !s.is_empty());
+                    let cached_pair = lookup_cached_token_for_account(&home_root, &expanded.note_id, &current_tag);
+
+                    let (tok, picked_source) = if let Some(ex) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+                        // 显式 --token：target 非 URL，source 默认 default_source
+                        (ex.to_string(), None)
+                    } else if let Some(st) = snap_tok {
+                        let ss = snap_item.as_ref().map(|it| it.xsec_source.trim()).filter(|s| !s.is_empty()).unwrap_or("pc_search");
+                        (st, Some(ss.to_string()))
+                    } else if let Some((ct, cs)) = cached_pair {
+                        (ct, Some(cs))
+                    } else {
+                        (String::new(), None)
+                    };
+                    if opts.source.is_none() && let Some(ps) = picked_source { source = ps; }
                     if tok.is_empty() && !opts.html {
                         let msg = format!("序号 {trimmed}（note_id {}）缺少 xsec_token（可添加 --html 尝试网页兜底）", expanded.note_id);
                         eprintln!("{msg}");
@@ -2448,7 +2516,7 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
                         }
                         return 1;
                     }
-                    resolved.push((expanded.note_id, tok, xsec_source));
+                    resolved.push((expanded.note_id, tok, source));
                     continue;
                 }
                 Err(msg) => {
@@ -2460,46 +2528,86 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
                 }
             }
         }
-        let cache_key = if looks_like_http_url(trimmed) { parse_note_url(trimmed).note_id } else { trimmed.to_string() };
-        let cached = lookup_cached_token(&home_root, &cache_key);
-        let explicit = if opts.targets.len() == 1 { opts.token.as_deref() } else { None };
-        let url_source = if looks_like_http_url(trimmed) { query_xsec_source(trimmed) } else { None };
-        // Spec §12.1：显式 --source 最高优先；否则 URL 自带 source；再按模式缺省（非 --html 保持旧行为 pc_search，--html 兜底为 pc_feed）。
-        // 注意：纯 note_id 传 --token 时也按 §12.1 默认 pc_search（pc_feed 绝不串进非 HTML 的 /feed 请求）。
-        let xsec_source = opts.source.as_deref().map(str::to_string)
-            .or(url_source)
-            .unwrap_or_else(|| default_source.to_string());
-        if opts.html {
-            if looks_like_http_url(trimmed) {
-                let parsed = parse_note_url(trimmed);
-                if !is_valid_bare_note_id(&parsed.note_id) {
-                    eprintln!("笔记 URL 中的 note_id 非法: {trimmed}");
-                    return 2;
+
+        // 非短序号：先经 expand_note_target 支持 note:<id> 前缀与 App 分享文案抽 URL（纯本地 0 网络）。
+        let expanded = match crate::note_target::expand_note_target(trimmed, &home_root) {
+            Ok(e) => e,
+            Err(msg) => {
+                // xhslink.com / rednote.com / 非法 ID 或非法字符：非法目标退 2（0 网络）。
+                eprintln!("{msg}");
+                if opts.json {
+                    emit_stdout(&serde_json::json!({"ok": false, "partial": false, "saved_dir": "", "error": msg, "exit_code": 2, "warnings": []}).to_string());
                 }
-                let tok = if !parsed.xsec_token.is_empty() { parsed.xsec_token }
-                    else if let Some(ex) = explicit.filter(|s| !s.trim().is_empty()) { ex.trim().to_string() }
-                    else { cached.unwrap_or_default() };
-                resolved.push((parsed.note_id, tok, xsec_source));
-            } else if is_valid_bare_note_id(trimmed) {
-                let tok = explicit.filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string()).or(cached).unwrap_or_default();
-                resolved.push((trimmed.to_string(), tok, xsec_source));
-            } else {
-                eprintln!("非法 note_id（仅允许 1..=32 位 ASCII 字母数字）: {target:?}");
                 return 2;
             }
+        };
+        let clean_url: Option<&str> = extract_http_url(trimmed);
+        let is_note_prefix = trimmed.len() >= 5 && trimmed.as_bytes()[..5].eq_ignore_ascii_case(b"note:");
+        // 选择交给 resolve_note_target 的目标形式：URL（含从分享文案抽出的干净 URL）优先；note: 前缀或普通裸 ID 走裸 ID。
+        let target_form: String = match clean_url {
+            Some(u) => u.to_string(),
+            None if is_note_prefix => expanded.note_id.clone(),
+            None => trimmed.to_string(),
+        };
+        let cache_key = expanded.note_id.clone();
+        let cached_pair = lookup_cached_token_for_account(&home_root, &cache_key, &current_tag);
+        let cached_tok = cached_pair.as_ref().map(|(t, _)| t.as_str());
+        let url_source = clean_url.and_then(query_xsec_source).filter(|s| !s.is_empty());
+
+        let (note_id_out, token_out, token_origin_source): (String, String, Option<String>) = if opts.html {
+            if let Some(u) = &clean_url {
+                let parsed = parse_note_url(u);
+                if !is_valid_bare_note_id(&parsed.note_id) {
+                    eprintln!("笔记 URL 中的 note_id 非法: {u}");
+                    return 2;
+                }
+                if !parsed.xsec_token.trim().is_empty() {
+                    (parsed.note_id, parsed.xsec_token.trim().to_string(), url_source.clone())
+                } else if let Some(ex) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+                    (parsed.note_id, ex.to_string(), url_source.clone())
+                } else if let Some((ct, cs)) = cached_pair.clone() {
+                    (parsed.note_id, ct, Some(cs))
+                } else {
+                    (parsed.note_id, String::new(), url_source.clone())
+                }
+            } else {
+                let t = explicit.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+                    .or_else(|| cached_pair.as_ref().map(|(t, _)| t.clone()))
+                    .unwrap_or_default();
+                let cs = if explicit.map(str::trim).filter(|s| !s.is_empty()).is_none() { cached_pair.as_ref().map(|(_, s)| s.clone()) } else { None };
+                (expanded.note_id.clone(), t, cs)
+            }
         } else {
-            match resolve_note_target(target, explicit, cached.as_deref()) {
-                Ok(pair) => resolved.push((pair.0, pair.1, xsec_source)),
+            match resolve_note_target(&target_form, explicit, cached_tok) {
+                Ok((nid, tok)) => {
+                    // 判定 token 来源以决定同源 xsec_source：① URL xsec_token；② 显式 --token；③ 缓存条目 source。
+                    let url_tok = clean_url.map(|u| parse_note_url(u).xsec_token).filter(|t| !t.trim().is_empty());
+                    if url_tok.as_deref().is_some_and(|ut| ut.trim() == tok) {
+                        (nid, tok, Some(url_source.clone().unwrap_or_else(|| "pc_search".to_string())))
+                    } else if explicit.map(str::trim).filter(|s| !s.is_empty()).is_some_and(|ex| ex == tok) {
+                        let src = if clean_url.is_some() { url_source.clone().unwrap_or_else(|| "pc_search".to_string()) } else { "pc_search".to_string() };
+                        (nid, tok, Some(src))
+                    } else {
+                        // 来自缓存：必须用缓存条目的 source
+                        let cs = cached_pair.as_ref().map(|(_, s)| s.clone()).unwrap_or_else(|| "pc_search".to_string());
+                        (nid, tok, Some(cs))
+                    }
+                }
                 Err(msg) => {
                     if msg.starts_with("非法") || msg.starts_with("笔记 URL 中的 note_id 非法") {
                         eprintln!("{msg}");
                         return 2;
                     }
                     eprintln!("{msg}（可添加 --html 尝试网页兜底）");
+                    if opts.json {
+                        emit_stdout(&serde_json::json!({"ok": false, "partial": false, "saved_dir": "", "error": msg, "exit_code": 1, "warnings": []}).to_string());
+                    }
                     return 1;
                 }
             }
-        }
+        };
+        let xsec_source = opts.source.clone().or(token_origin_source).unwrap_or_else(|| default_source.to_string());
+        resolved.push((note_id_out, token_out, xsec_source));
     }
 
     let mut session = match build_session(env) {
@@ -2516,7 +2624,7 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
         return code;
     }
     let account_tag = crate::token_index::current_account_tag(&session);
-    let img_client = if opts.images {
+    let img_client = if opts.images || opts.comment_images {
         match build_image_client() {
             Ok(c) => Some(c),
             Err(e) => { eprintln!("{e}"); return 1; }
@@ -2590,7 +2698,20 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
                         Err(e) => eprintln!("[warn] {e}（不影响本篇正文）"),
                     }
                 }
-                if let Err(e) = crate::token_index::save_single_token(&session.home.root, note_id, token) {
+                if opts.comment_images && let Some(cic) = &img_client {
+                        match download_comment_images(cic, &ua, &dir, note_id, &outcome.comments).await {
+                            Ok(rep) => {
+                                if rep.total_collected > MAX_COMMENT_IMAGES_PER_NOTE {
+                                    eprintln!("[warn] 评论图片已达单次上限 {MAX_COMMENT_IMAGES_PER_NOTE} 张，其余仅保留链接");
+                                }
+                                if rep.failed > 0 {
+                                    eprintln!("[warn] 有 {} 张评论图片未保存", rep.failed);
+                                }
+                            }
+                            Err(e) => eprintln!("[warn] 评论图片处理失败（不影响本篇正文）: {e}"),
+                        }
+                }
+                if !token.trim().is_empty() && let Err(e) = crate::token_index::save_single_token_with_meta(&session.home.root, note_id, token, xsec_source, &account_tag) {
                     eprintln!("[warn] 更新 xsec_token 索引失败: {e}");
                 }
                 for w in &outcome.warnings {
@@ -2692,22 +2813,123 @@ fn write_images_manifest(
     Ok(path)
 }
 
-fn format_api_error_brief(e: &crate::error::ApiError) -> String {
-    let mut s = e.message.clone();
-    if let Some(vt) = &e.verify_type {
-        s.push_str(&format!(" verify_type={vt}"));
+pub const MAX_COMMENT_IMAGES_PER_NOTE: usize = 30;
+
+/// 评论图片下载汇总统计（供调用方 stderr 汇总提示）。
+#[derive(Debug, Clone, Default)]
+pub struct CommentImagesReport {
+    pub downloaded: usize,
+    pub failed: usize,
+    pub total_entries: usize,
+    /// 收集到的图片 URL 总数（含超过 30 张上限未下载、仅保留链接的部分）。
+    pub total_collected: usize,
+}
+
+/// §57.3 评论晒图下载与清单（顺序下载，并发 1 ≤ 上限 2）：
+/// - 收集一级评论及其 sub 楼中楼的 images（展平后 comment_index 从 1 连续编号，image_index 在该评论内从 1 编号）；
+/// - 最多下载前 30 张；超出 30 张的链接仍写入清单（saved:false、path:null）由 total_collected 告知调用方打一次提示；
+/// - 文件名 <note_id>-c<comment_index:02>-<image_index:02>.<魔数扩展名>，体积须 >= IMAGE_MIN_BYTES（1KB）且魔数合法；
+/// - 写 JSON 数组 comment_images_manifest.json：comment_index / comment_id / image_index / path（成功绝对路径，失败 null）/ url（脱敏）/ saved；
+/// - 单张失败只记 saved:false 并累计 failed，返回统计由调用方 stderr 汇总 warning，绝不向上抛错改变退出码。
+pub async fn download_comment_images(
+    client: &wreq::Client,
+    user_agent: &str,
+    dir: &Path,
+    note_id: &str,
+    comments: &[Comment],
+) -> Result<CommentImagesReport, String> {
+    // 展平评论（一级评论与其 sub 依次排列），comment_index 从 1 连续编号。
+    let mut flat: Vec<(usize, String, usize, String)> = Vec::new();
+    let mut comment_index = 0usize;
+    for c in comments {
+        comment_index += 1;
+        for (ii, u) in c.images.iter().enumerate() {
+            if u.trim().is_empty() { continue; }
+            flat.push((comment_index, c.id.clone(), ii + 1, u.trim().to_string()));
+        }
+        for s in &c.sub {
+            comment_index += 1;
+            for (ii, u) in s.images.iter().enumerate() {
+                if u.trim().is_empty() { continue; }
+                flat.push((comment_index, s.id.clone(), ii + 1, u.trim().to_string()));
+            }
+        }
     }
-    if let Some(vu) = &e.verify_uuid {
-        s.push_str(&format!(" verify_uuid={vu}"));
+
+    let mut out = CommentImagesReport { total_collected: flat.len(), ..Default::default() };
+    let mut entries: Vec<serde_json::Value> = Vec::with_capacity(flat.len());
+    if !flat.is_empty() {
+        let cdir = dir.join("comment_images");
+        std::fs::create_dir_all(&cdir).map_err(|e| format!("创建 comment_images 目录失败: {e}"))?;
+        let safe_id = safe_note_id_for_file(note_id);
+        for (idx, (cidx, cid, iidx, url)) in flat.iter().enumerate() {
+            let mut saved_path: Option<String> = None;
+            if idx < MAX_COMMENT_IMAGES_PER_NOTE {
+                // 顺序下载（并发 1 ≤ 上限 2）；复用正文图片的 fetch_image（同一 client + Referer + UA）。
+                match fetch_image(client, url, user_agent).await {
+                    Ok(bytes) if bytes.len() >= IMAGE_MIN_BYTES => {
+                        if let Some(ext) = image_format(&bytes) {
+                            let dest = cdir.join(format!("{safe_id}-c{cidx:02}-{iidx:02}.{ext}"));
+                            if std::fs::write(&dest, &bytes).is_ok() {
+                                saved_path = Some(to_clean_abs_path(&dest).to_string_lossy().to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if saved_path.is_some() {
+                out.downloaded += 1;
+            } else {
+                out.failed += 1;
+            }
+            entries.push(serde_json::json!({
+                "comment_index": cidx,
+                "comment_id": cid,
+                "image_index": iidx,
+                "path": saved_path,
+                "url": crate::http::redact_url(url),
+                "saved": saved_path.is_some(),
+            }));
+        }
+    }
+    out.total_entries = entries.len();
+    if !entries.is_empty() {
+        let text = to_pretty_one_space(&serde_json::Value::Array(entries))?;
+        write_file_atomic(&dir.join("comment_images_manifest.json"), &text)?;
+    }
+    Ok(out)
+}
+
+pub fn format_api_error_brief(e: &crate::error::ApiError) -> String {
+    // Standards-I4：清洗 e.message（去 ANSI/Bidi/控制符/换行），去掉 verify_uuid 长 token 拼接，仅保留 verify_type。
+    let mut s = crate::sanitize::sanitize_single_line(&e.message);
+    if let Some(vt) = &e.verify_type {
+        let clean_vt = crate::sanitize::sanitize_single_line(vt);
+        s.push_str(&format!(" verify_type={}", clean_vt.trim()));
     }
     s
 }
 
-fn lookup_cached_token(home_root: &Path, note_id: &str) -> Option<String> {
+/// 按当前账号 tag 过滤本地索引缓存，返回 (token, 缓存条目同源 source)。
+fn lookup_cached_token_for_account(home_root: &Path, note_id: &str, current_tag: &str) -> Option<(String, String)> {
     if !is_valid_bare_note_id(note_id) {
         return None;
     }
-    crate::token_index::lookup_token(home_root, note_id)
+    let map = crate::token_index::load_index(home_root);
+    crate::token_index::select_cached_token(&map, note_id, current_tag)
+}
+
+/// 提取含分享文案在内的 http(s) URL 子串（从 http/https 起至第一个空白字符）。
+fn extract_http_url(raw: &str) -> Option<&str> {
+    let lower = raw.to_ascii_lowercase();
+    let start = match (lower.find("https://"), lower.find("http://")) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    Some(raw[start..].split_whitespace().next().unwrap_or(""))
 }
 
 /// 收集缺件清单：源码文件、cookies.json 及必需 cookie（a1 / web_session / gid）。

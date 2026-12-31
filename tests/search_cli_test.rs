@@ -763,3 +763,156 @@ fn search_ruling5_json_stderr_and_stdout_contract() {
         assert!(stderr_of(&out_bad).contains("条数必须"), "{bad} 的 stderr={}", stderr_of(&out_bad));
     }
 }
+
+
+// ===================== Wave Fix-2 测试 =====================
+
+#[test]
+fn fix2_search_multi_keyword_total_requests_hard_capped_30() {
+    // 前 4 个关键词各在第 7 页停（各花 6 次请求，累计 24 次 < 30，共 48 行 < 200），
+    // 第 5 个关键词持续 has_more:true：旧代码会继续发 10 页（总 34 > 30），新代码只发剩余 6 次（总 30）。
+    let mock = spawn_mock(|_seq, _, body| {
+        let bv: Value = serde_json::from_str(body).unwrap_or_default();
+        let kw = bv.get("keyword").and_then(Value::as_str).unwrap_or("kw").to_string();
+        let page = bv.get("page").and_then(Value::as_u64).unwrap_or(1);
+        let items: Vec<Value> = (0..2).map(|i| {
+            card(&format!("{kw}-p{page}-{i}"), "标题", 10)
+        }).collect();
+        let has_more = if kw == "词五" { true } else { page < 7 };
+        (200, json!({"code": 0, "success": true, "data": {"items": items, "has_more": has_more}}).to_string())
+    });
+    let home = tmp_home("multi-budget-30");
+    let _g = TempDirGuard(home.clone());
+    let out = run_search_with_env(
+        &home,
+        &mock,
+        &["词一", "200", "--keyword", "词二", "--keyword", "词三", "--keyword", "词四", "--keyword", "词五", "--json"],
+        &[],
+    );
+    let code = code_of(&out);
+    assert!(code == 0 || code == 1 || code == 4, "预算耗尽应优雅停止: code={code}, stderr={}", stderr_of(&out));
+    let searches = mock.search_count();
+    assert_eq!(searches, 30, "前 4 词累计 24 次后，第 5 词最多只能再发 6 次，总请求硬上限 30，实际 {searches}");
+}
+
+#[test]
+fn fix2_search_json_envelope_always_includes_warnings_array() {
+    // 1) 真零结果退 4 --json（关键词带零宽字符触发清洗 warning）
+    let mock = spawn_mock(|_, _, _| (200, json!({"code": 0, "success": true, "data": {"items": [], "has_more": false}}).to_string()));
+    let home = tmp_home("env-warn-4");
+    let _g = TempDirGuard(home.clone());
+    let out = run_search_with_env(&home, &mock, &["咖啡\u{200B}", "--json"], &[]);
+    assert_eq!(code_of(&out), 4, "stderr={}", stderr_of(&out));
+    let v: Value = serde_json::from_str(stdout_of(&out).trim()).unwrap();
+    let warns = v.get("warnings").and_then(Value::as_array).expect("退 4 信封必须含 warnings 数组键");
+    assert!(warns.iter().any(|w| w.as_str().unwrap_or("").contains("已清理") || w.as_str().unwrap_or("").contains("不可见")), "清洗提示应合并进 warnings: {v}");
+
+    // 2) 显式确认空包时 warnings 至少为 []（无清洗提示的关键词）
+    let mock2 = spawn_mock(|_, _, _| (200, json!({"code": 0, "success": true, "data": {"items": [], "has_more": false}}).to_string()));
+    let home2 = tmp_home("env-warn-4-empty");
+    let _g2 = TempDirGuard(home2.clone());
+    let out2 = run_search_with_env(&home2, &mock2, &["纯空词", "--json"], &[]);
+    assert_eq!(code_of(&out2), 4, "stderr={}", stderr_of(&out2));
+    let v2: Value = serde_json::from_str(stdout_of(&out2).trim()).unwrap();
+    assert!(v2.get("warnings").and_then(Value::as_array).is_some(), "退 4 无警告时也必须含 warnings: []: {v2}");
+
+    // 3) count == 0 短路信封同样含 warnings 键
+    let home3 = tmp_home("env-warn-count0");
+    let _g3 = TempDirGuard(home3.clone());
+    let out3 = run_search_with_env(&home3, &mock2, &["词", "0", "--json"], &[]);
+    assert_eq!(code_of(&out3), 4);
+    let v3: Value = serde_json::from_str(stdout_of(&out3).trim()).unwrap();
+    assert!(v3.get("warnings").and_then(Value::as_array).is_some(), "count==0 空信封也需 warnings 键: {v3}");
+}
+
+fn run_suggests_local(home: &Path, mock_url: &str, args: &[&str]) -> Output {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_xhs-cli"));
+    cmd.arg("suggests").args(args)
+        .env("XHS_HOME", home)
+        .env("USERPROFILE", home)
+        .env("HOME", home)
+        .env("XHS_EDITH_BASE_URL_OVERRIDE", mock_url)
+        .env("XHS_DS_BASE_URL_OVERRIDE", format!("{mock_url}/api/sec/v1/ds"))
+        .env("XHS_SUGGEST_GAP_MS", "0");
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).output().unwrap()
+}
+
+#[test]
+fn fix2_suggests_strict_fallback_dedup_cap10_and_terminal_sanitize() {
+    // 在独立小端口起一个只响应 sug/recommend 的 mock
+    fn one_sug_server(body: String) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let b2 = Arc::clone(&bodies);
+        thread::spawn(move || {
+            for stream in listener.incoming().take(4) {
+                let Ok(mut s) = stream else { break };
+                s.set_read_timeout(Some(Duration::from_secs(3))).ok();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&buf[..n]);
+                            if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).to_string();
+                let line = text.lines().next().unwrap_or("").to_string();
+                let req_path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                b2.lock().unwrap().push(line);
+                let payload = if req_path.contains("/ds") || req_path.starts_with("/ds") { "function getdss(){return '1700000000000';}".to_string() } else { body.clone() };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+        (format!("http://{addr}"), bodies)
+    }
+
+    let home = tmp_home("sug-tight");
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    // 沿用 tmp_home 已写入的合法 cookies.json
+
+    // ① sug_items 存在但为空数组：不回退 sugs，返回空列表
+    let (url1, _b1) = one_sug_server(r#"{"code":0,"success":true,"data":{"sug_items":[],"sugs":["不应出现的回退词"]}}"#.to_string());
+    let out1 = run_suggests_local(&home, &url1, &["咖啡"]);
+    assert_eq!(code_of(&out1), 0, "stderr={}", stderr_of(&out1));
+    assert!(stdout_of(&out1).trim().is_empty(), "sug_items=[] 为空时不应回退 sugs: {}", stdout_of(&out1));
+
+    // ② sug_items 不存在时回退 sugs：去空、去重、最多 10 条、清洗 ANSI/Bidi/换行
+    let items = serde_json::json!([
+        "词01", "词01", "  ", "", "词02\u{1b}[31m红\u{1b}[0m", "词03\u{202e}逆", "词04", "词05", "词06",
+        "词07", "词08", "词09", "词10", "词11", "词12", "词13"
+    ]);
+    let body2 = json!({"code": 0, "success": true, "data": {"sugs": items}}).to_string();
+    let (url2, _b2) = one_sug_server(body2);
+    let out2 = run_suggests_local(&home, &url2, &["咖啡"]);
+    assert_eq!(code_of(&out2), 0, "stderr={}", stderr_of(&out2));
+    let out2_stdout = stdout_of(&out2);
+    let lines: Vec<&str> = out2_stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    assert_eq!(lines.len(), 10, "最多取前 10 条非空去重联想词: {lines:?}");
+    assert_eq!(lines[0], "词01");
+    assert_eq!(lines[1], "词02红");
+    assert_eq!(lines[2], "词03逆");
+    assert!(lines.iter().all(|l| !l.contains('\u{1b}') && !l.contains('\u{202e}')), "输出不得含控制符/Bidi: {lines:?}");
+
+    // ③ JSON 模式同样最多 10 条
+    let body3 = json!({"code": 0, "success": true, "data": {"items": items}}).to_string();
+    let (url3, _b3) = one_sug_server(body3);
+    let out3 = run_suggests_local(&home, &url3, &["咖啡", "--json"]);
+    assert_eq!(code_of(&out3), 0);
+    let v: Value = serde_json::from_str(stdout_of(&out3).trim()).unwrap();
+    assert_eq!(v["items"].as_array().unwrap().len(), 10, "JSON 模式也最多 10 条: {v}");
+
+    let _ = std::fs::remove_dir_all(&home);
+}

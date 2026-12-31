@@ -32,16 +32,17 @@ pub fn url_of(id: &str, share: &str) -> String {
 
 /// 搜索清单一行（宽度与 JS padStart 对齐）。
 pub fn row_line(i: usize, r: &SearchRow) -> String {
+    let clean_title = crate::sanitize::sanitize_single_line(&r.title);
     format!(
         "[{i}] 收藏 {:>4} · 赞 {:>4} · 评 {:>3} · 图 {:>2} | {}",
         r.collected,
         r.liked,
         r.comments,
         r.images,
-        if r.title.is_empty() {
+        if clean_title.is_empty() {
             "(无标题)"
         } else {
-            &r.title
+            clean_title.as_str()
         }
     )
 }
