@@ -286,7 +286,7 @@ async fn cmd_mcp_args(env: Option<&str>, rest: &[String]) -> i32 {
     xhs_cli::mcp::cmd_mcp(env, max).await
 }
 
-/// 写命令第 1 位置参数序号/URL 展开：纯 1..=99 非 0 开头数字严格按短序号处理（1..=50 有效，越界即 Err），
+/// 写命令第 1 位置参数序号/URL 展开：严格委托 expand_note_target（仅 1..=50 短序号展开，51..=99 等按裸 note_id，
 /// 其余（裸 note_id / note: 前缀 / URL）委托 `expand_note_target`；失败打 stderr、按需输出 JSON 并返回退 2（0 网络）。
 fn expand_write_target_or_err(raw: &str, env: Option<&str>, json_out: bool) -> Result<String, i32> {
     let home = xhs_cli::config::resolve_home(env);
