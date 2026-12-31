@@ -273,3 +273,13 @@ fn emit_stdout_is_callable_and_does_not_panic() {
     let f: fn(&str) = emit_stdout;
     f("emit_stdout 第二行");
 }
+
+#[test]
+fn url_of_percent_encodes_share_token() {
+    let u = xhs_cli::output::url_of("68abc", "tok&xsec_source=evil#frag=1");
+    let parsed = xhs_cli::api::parse_note_url(&u);
+    assert_eq!(parsed.xsec_token, "tok&xsec_source=evil#frag=1");
+    assert_eq!(parsed.note_id, "68abc");
+    assert_eq!(parsed.xsec_source, "pc_search", "不得被 share 中注入的 xsec_source 覆盖");
+    assert_eq!(xhs_cli::output::url_of("abc", "tok123"), "https://www.xiaohongshu.com/explore/abc?xsec_token=tok123");
+}

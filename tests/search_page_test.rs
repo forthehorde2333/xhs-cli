@@ -450,10 +450,10 @@ fn is_explicit_empty_search_truth_table() {
     use xhs_cli::api::search::is_explicit_empty_search;
     // has_more:false + items:[] → true
     assert!(is_explicit_empty_search(&json!({"data": {"has_more": false, "items": []}})));
-    // items 缺失 / null + has_more:0 / "false" → true
-    assert!(is_explicit_empty_search(&json!({"data": {"has_more": 0}})));
-    assert!(is_explicit_empty_search(&json!({"data": {"has_more": "false", "items": null}})));
-    assert!(is_explicit_empty_search(&json!({"data": {"has_more": "0"}})));
+    // items 缺失 / null + has_more:0 / "false" → false（Ruling-P3：仅 items 为空数组才算）
+    assert!(!is_explicit_empty_search(&json!({"data": {"has_more": 0}})));
+    assert!(!is_explicit_empty_search(&json!({"data": {"has_more": "false", "items": null}})));
+    assert!(!is_explicit_empty_search(&json!({"data": {"has_more": "0"}})));
     assert!(is_explicit_empty_search(&json!({"data": {"has_more": false, "items": []}})));
     // items:[] + has_more:true → false；has_more 缺失 → false；has_more:1 / "true" → false
     assert!(!is_explicit_empty_search(&json!({"data": {"has_more": true, "items": []}})));
@@ -763,7 +763,7 @@ async fn paging_reuses_one_search_id_and_one_session_id_across_pages() {
     assert_eq!(outcome.abort_exit_code, None);
     assert!(outcome.warnings.is_empty());
     assert!(!outcome.last_page_explicit_empty);
-    assert!(!outcome.saw_non_note_or_empty_items);
+    assert!(outcome.saw_non_note_or_empty_items, "saw_non_note_or_empty_items 在原始 items 非空（raw_len>0）时即置 true");
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -878,7 +878,7 @@ async fn empty_items_page_marks_last_page_explicit_empty_and_stops() {
     // Spec §73.1 契约修订：last_page_explicit_empty 改为记录 is_explicit_empty_search 判定值，
     // 第 2 页 items:[] 但 has_more:true 属于「未确认空包」，应为 false（原为 true）。
     assert!(!outcome.last_page_explicit_empty, "has_more:true 未确认零结果，不应标记显式空");
-    assert!(!outcome.saw_non_note_or_empty_items, "raw_len==0 不算「非笔记/空 items」");
+    assert!(outcome.saw_non_note_or_empty_items, "第 1 页 raw_len=5>0，按新语义应标记 saw_non_note_or_empty_items");
     assert_eq!(outcome.rows.len(), 20);
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -1565,4 +1565,102 @@ fn search_pages_outcome_default_is_all_empty() {
     assert!(o.abort_error.is_none(), "未中断时 abort_error 必须是 None");
     assert!(!o.last_page_explicit_empty);
     assert!(!o.saw_non_note_or_empty_items);
+}
+
+#[tokio::test]
+async fn explicit_empty_page_is_accepted_by_budget_search() {
+    let _lock = ENV_LOCK.lock().await;
+    let mock = spawn_search_mock(|_seq, _body| {
+        (
+            200,
+            r#"{"code":0,"success":true,"data":{"has_more":false,"items":[]}}"#.to_string(),
+            vec![],
+        )
+    });
+    let _guard = install_env(&mock.base_url);
+    let (mut s, home) = mock_session("explicit-empty-budget");
+
+    let out = search_notes_with_opts(
+        &mut s,
+        "咖啡",
+        20,
+        &SearchFilterOpts::default(),
+        &default_local(),
+    )
+    .await
+    .expect("显式空页应返回 Ok");
+
+    assert!(out.rows.is_empty());
+    assert!(out.abort_exit_code.is_none(), "显式空不得中断: {:?}", out.abort_exit_code);
+    assert!(out.all_pages_explicit_empty, "所有页均为显式空");
+    assert!(out.any_page_received, "已收到业务页响应");
+    assert!(out.last_page_explicit_empty, "最近页为显式空");
+    assert_eq!(mock.search_post_count(), 1, "显式空页不得触发第 2 页补探");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn page_primitive_rejects_non_array_items_with_business_error() {
+    let _lock = ENV_LOCK.lock().await;
+    let mock = spawn_search_mock(|_seq, _body| {
+        (
+            200,
+            r#"{"code":0,"success":true,"data":{"items":"bad","has_more":false}}"#.to_string(),
+            vec![],
+        )
+    });
+    let _guard = install_env(&mock.base_url);
+    let (mut s, home) = mock_session("page-non-array-items");
+
+    let err = search_notes_page_typed(
+        &mut s,
+        "咖啡",
+        1,
+        "sid",
+        "sess",
+        &SearchFilterOpts::default(),
+    )
+    .await
+    .expect_err("data.items 非数组必须返回 Err");
+
+    assert_eq!(xhs_cli::error::exit_code_of(&err), 1, "结构异常必须退 1: {err:?}");
+    assert_eq!(mock.search_post_count(), 1);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn saw_non_note_or_empty_items_tracks_raw_nonempty_and_note_candidates() {
+    let _lock = ENV_LOCK.lock().await;
+    let mock = spawn_search_mock(|_seq, _body| {
+        (
+            200,
+            json!({
+                "code": 0,
+                "success": true,
+                "data": {
+                    "has_more": false,
+                    "items": [{"model_type": "ad", "id": "ad1", "note_card": {}}]
+                }
+            })
+            .to_string(),
+            vec![],
+        )
+    });
+    let _guard = install_env(&mock.base_url);
+    let (mut s, home) = mock_session("ad-only-page");
+
+    let out = search_notes_with_opts(
+        &mut s,
+        "咖啡",
+        20,
+        &SearchFilterOpts::default(),
+        &default_local(),
+    )
+    .await
+    .expect("广告卡片页应返回 Ok");
+
+    assert!(out.saw_non_note_or_empty_items, "原始 items 非空应置 true");
+    assert!(!out.saw_note_candidates, "广告非有效笔记卡");
+    assert!(out.rows.is_empty());
+    let _ = std::fs::remove_dir_all(&home);
 }

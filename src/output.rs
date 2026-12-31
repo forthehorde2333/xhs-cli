@@ -27,7 +27,7 @@ pub fn safe_name(s: &str) -> String {
 
 /// 由 id + share 拼出笔记 URL。
 pub fn url_of(id: &str, share: &str) -> String {
-    format!("https://www.xiaohongshu.com/explore/{id}?xsec_token={share}")
+    format!("https://www.xiaohongshu.com/explore/{}?xsec_token={}", crate::token_index::percent_encode(id), crate::token_index::percent_encode(share))
 }
 
 /// 搜索清单一行（宽度与 JS padStart 对齐）。

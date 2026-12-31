@@ -105,9 +105,14 @@ pub fn map_search_items(v: &Value) -> Vec<SearchRow> {
     let Some(items) = items else {
         return Vec::new();
     };
+    map_card_rows(items.iter())
+}
+
+/// 直接遍历卡片迭代器映射，避免构造临时信封或克隆卡片数组。
+fn map_card_rows<'a>(cards: impl Iterator<Item = &'a Value>) -> Vec<SearchRow> {
     let empty = serde_json::Map::new();
-    let mut out = Vec::with_capacity(items.len());
-    for row in items {
+    let mut out = Vec::new();
+    for row in cards {
         let Some(row_obj) = row.as_object() else {
             continue;
         };
@@ -287,7 +292,7 @@ pub fn parse_search_has_more(v: &serde_json::Value, raw_items_len: usize) -> boo
 }
 
 /// 多页搜索的汇总结果（Task 6 消费）。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SearchPagesOutcome {
     /// 累计去重 + 本地过滤后的结果行。
     pub rows: Vec<SearchRow>,
@@ -320,6 +325,30 @@ pub struct SearchPagesOutcome {
     /// 搜索过程中是否出现过至少 1 条通过 `is_valid_note_search_item` 的有效笔记卡片
     ///（即使后来被 `--min-likes` / `--exclude` 本地过滤筛光，该标志仍为 true，供 `filtered_empty` 判定）。
     pub saw_note_candidates: bool,
+    /// 本次调用所有已收到的业务页是否全部为平台显式零结果（未收到任何页时为 true）。
+    pub all_pages_explicit_empty: bool,
+    /// 是否至少收到过 1 个进入正常处理的业务页响应。
+    pub any_page_received: bool,
+}
+
+impl Default for SearchPagesOutcome {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            partial: false,
+            pages_fetched: 0,
+            business_requests: 0,
+            warnings: Vec::new(),
+            abort_exit_code: None,
+            abort_error: None,
+            last_page_explicit_empty: false,
+            saw_non_note_or_empty_items: false,
+            last_page_has_more_explicit_false: false,
+            saw_note_candidates: false,
+            all_pages_explicit_empty: true,
+            any_page_received: false,
+        }
+    }
 }
 
 /// 读 `SearchRow` 的 `user_id`。
@@ -331,14 +360,13 @@ pub(crate) fn row_user_id(row: &SearchRow) -> Option<String> {
     }
 }
 
-/// 仅当 data.has_more 明确为 false（布尔 false、整数 0 或字符串 "false"/"0"）且原始 items 为数组空或缺失时，
+/// 仅当 data.has_more 明确为 false（布尔 false、整数 0 或字符串 "false"/"0"）且原始 items 为空数组时，
 /// 才认定平台明确确认「服务端零结果」；若 has_more 为 true 或缺失，即便 items 为空也不视为确认零结果。
 pub fn is_explicit_empty_search(v: &serde_json::Value) -> bool {
     let Some(data) = v.get("data").and_then(|d| d.as_object()) else {
         return false;
     };
     let items_empty = match data.get("items") {
-        None | Some(serde_json::Value::Null) => true,
         Some(serde_json::Value::Array(a)) => a.is_empty(),
         _ => false, // items 不是数组（异常结构）时保守视为未确认空
     };
@@ -423,6 +451,22 @@ pub async fn search_notes_page_typed(
     opts: &SearchFilterOpts,
 ) -> Result<(Vec<serde_json::Value>, bool), crate::error::ApiError> {
     let (v, has_more) = fetch_search_page(s, keyword, page, search_id, session_id, opts).await?;
+    if v
+        .get("data")
+        .and_then(|d| d.get("items"))
+        .and_then(Value::as_array)
+        .is_none()
+    {
+        return Err(crate::error::ApiError {
+            kind: ErrorKind::Business,
+            code: v.get("code").and_then(Value::as_i64),
+            message: format!(
+                "search: 第 {page} 页响应结构异常（data.items 缺失或不是数组，疑似平台搜索字段变更，未按零结果处理）"
+            ),
+            verify_type: None,
+            verify_uuid: None,
+        });
+    }
     Ok((filtered_items(&v), has_more))
 }
 
@@ -467,6 +511,12 @@ pub async fn search_notes_with_budget(
         int_to_base36(((now_ms() as u128) << 64) + (rand::random_range(0..0x7ffffffe_u64) as u128));
     let session_id = uuid_v4();
     let mut seen: HashSet<String> = HashSet::new();
+    let lowered_exclude: Vec<String> = local
+        .exclude
+        .iter()
+        .filter(|needle| !needle.is_empty())
+        .map(|needle| needle.to_lowercase())
+        .collect();
     let mut page: u32 = 1;
     let mut has_more = true;
     let mut prev_raw_non_empty = true;
@@ -509,6 +559,9 @@ pub async fn search_notes_with_budget(
         // 必须在自增**前**捕获：下面结构缺失分支要靠它判断「第 1 页 → 直接 Err」。
         let first_page = out.pages_fetched == 0;
         out.pages_fetched += 1;
+        out.any_page_received = true;
+        out.all_pages_explicit_empty =
+            out.all_pages_explicit_empty && is_explicit_empty_search(&v);
         has_more = more;
         out.last_page_has_more_explicit_false = is_has_more_explicit_false(&v);
         let raw_len = parse_search_raw_count(&v);
@@ -554,10 +607,10 @@ pub async fn search_notes_with_budget(
         }
         // Spec §73.1：记录最近一次成功业务响应页的显式零结果判定（非空页自然为 false）。
         out.last_page_explicit_empty = is_explicit_empty_search(&v);
-        if raw_len > 0 && raw_items.is_empty() {
+        if raw_len > 0 {
             out.saw_non_note_or_empty_items = true;
         }
-        let page_rows = map_search_items(&serde_json::json!({"data": {"items": raw_items.clone()}}));
+        let page_rows = map_card_rows(raw_items.iter());
         for (idx, row) in page_rows.into_iter().enumerate() {
             if row.id.is_empty() {
                 continue;
@@ -570,19 +623,19 @@ pub async fn search_notes_with_budget(
             {
                 continue;
             }
-            if !local.exclude.is_empty() {
+            if !lowered_exclude.is_empty() {
                 // 下标对齐由 `is_valid_note_search_item` 保证：它已剔除所有非对象元素，
-                // `map_search_items` 因此不会跳过任何一项。
+                // `map_card_rows` 因此不会跳过任何一项。
                 let desc = raw_items
                     .get(idx)
                     .and_then(|it| it.get("note_card"))
                     .and_then(|c| c.get("desc"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if local.exclude.iter().any(|needle| {
-                    !needle.is_empty()
-                        && (row.title.to_lowercase().contains(&needle.to_lowercase())
-                            || desc.to_lowercase().contains(&needle.to_lowercase()))
+                let desc_lower = desc.to_lowercase();
+                if lowered_exclude.iter().any(|needle| {
+                    row.title.to_lowercase().contains(needle)
+                        || desc_lower.contains(needle)
                 }) {
                     continue;
                 }
