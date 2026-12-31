@@ -58,43 +58,80 @@ fn is_sensitive_key(k: &str) -> bool {
 }
 
 fn redact_xml_secret_tags(raw: &str) -> String {
-    let tags = ["signature", "securitytoken", "accesskeyid", "sessiontoken"];
+    let tags = ["signature", "securitytoken", "accesskeyid", "sessiontoken", "credential"];
     let lower_all = raw.to_ascii_lowercase();
+    let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
     let mut pos = 0usize;
     while pos < raw.len() {
-        let mut found: Option<(usize, usize, usize)> = None; // (content_start, content_end, close_end)
+        let mut found: Option<(usize, usize, usize, bool)> = None; // (content_start, content_end, close_end, has_close_tag)
         let mut cursor = pos;
         while let Some(lt_rel) = raw[cursor..].find('<') {
             let lt = cursor + lt_rel;
             let name_start = lt + 1;
-            if name_start >= raw.len() || !raw.as_bytes()[name_start].is_ascii_alphabetic() {
-                cursor = name_start.min(raw.len());
+            if name_start >= bytes.len() || !bytes[name_start].is_ascii_alphabetic() {
+                cursor = name_start.min(bytes.len());
                 continue;
             }
-            let after_name = raw[name_start..].find(|c: char| c.is_whitespace() || c == '>')
-                .map(|d| name_start + d).unwrap_or(raw.len());
-            if raw.as_bytes().get(after_name) != Some(&b'>') { cursor = after_name; continue; }
+            let after_name = raw[name_start..]
+                .find(|c: char| c.is_whitespace() || c == '>')
+                .map(|d| name_start + d)
+                .unwrap_or(bytes.len());
             let tag_name = raw[name_start..after_name].to_ascii_lowercase();
             let local = tag_name.rsplit(':').next().unwrap_or("");
-            if tags.contains(&local) {
-                let close_tag = format!("</{tag_name}>");
-                if let Some(close_rel) = lower_all[after_name + 1..].find(&close_tag) {
-                    let close_start = after_name + 1 + close_rel;
-                    found = Some((after_name + 1, close_start, close_start + close_tag.len()));
+            if !tags.contains(&local) {
+                cursor = after_name + 1;
+                continue;
+            }
+            // 扫描开标签结束 '>'：允许任意属性，忽略单双引号内部的 '>'
+            let mut gt = after_name;
+            let mut quote_byte: u8 = 0;
+            while gt < bytes.len() {
+                let b = bytes[gt];
+                if quote_byte != 0 {
+                    if b == quote_byte {
+                        quote_byte = 0;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote_byte = b;
+                } else if b == b'>' {
                     break;
                 }
+                gt += 1;
             }
-            cursor = after_name + 1;
+            if gt >= bytes.len() || bytes[gt] != b'>' {
+                break;
+            }
+            // 自闭合标签无正文
+            let prev_non_ws = (after_name..gt).rev().find(|&idx| !bytes[idx].is_ascii_whitespace());
+            if prev_non_ws.map(|idx| bytes[idx] == b'/').unwrap_or(false) {
+                cursor = gt + 1;
+                continue;
+            }
+            let content_start = gt + 1;
+            let close_tag = format!("</{tag_name}>");
+            if let Some(close_rel) = lower_all[content_start..].find(&close_tag) {
+                let close_start = content_start + close_rel;
+                found = Some((content_start, close_start, close_start + close_tag.len(), true));
+            } else {
+                // 未闭合到 EOF：正文全部打码，不留残余明文
+                found = Some((content_start, bytes.len(), bytes.len(), false));
+            }
+            break;
         }
         match found {
-            Some((content_start, content_end, close_end)) => {
+            Some((content_start, content_end, close_end, has_close_tag)) => {
                 out.push_str(&raw[pos..content_start]);
                 out.push_str("***");
-                out.push_str(&raw[content_end..close_end]);
+                if has_close_tag {
+                    out.push_str(&raw[content_end..close_end]);
+                }
                 pos = close_end;
             }
-            None => { out.push_str(&raw[pos..]); break; }
+            None => {
+                out.push_str(&raw[pos..]);
+                break;
+            }
         }
     }
     out
@@ -106,6 +143,35 @@ pub fn sanitize_error_text(raw: &str) -> String {
     let secret_clean = redact_sensitive_values(&xml_clean);
     let line_clean = crate::sanitize::sanitize_single_line(&secret_clean);
     line_clean.trim().to_string()
+}
+
+/// 检测 chars[pos..] 是否像下一个 JSON 键的起点（如 ,"code": 或 ,\"code\":），用于未闭合值止损。
+fn is_next_json_key_boundary(chars: &[char], pos: usize) -> bool {
+    let n = chars.len();
+    if pos >= n || chars[pos] != ',' {
+        return false;
+    }
+    let bs_c = char::from(92);
+    let mut k = pos + 1;
+    while k < n && (chars[k].is_whitespace() || chars[k] == bs_c) {
+        k += 1;
+    }
+    if k >= n || chars[k] != '"' {
+        return false;
+    }
+    k += 1;
+    let key_start = k;
+    while k < n && chars[k] != '"' {
+        k += 1;
+    }
+    if k == key_start || k >= n {
+        return false;
+    }
+    k += 1;
+    while k < n && (chars[k].is_whitespace() || chars[k] == bs_c) {
+        k += 1;
+    }
+    k < n && chars[k] == ':'
 }
 
 fn is_val_term(c: char) -> bool {
@@ -193,23 +259,45 @@ fn redact_sensitive_values(input: &str) -> String {
 
         out.extend(chars[i..after_sep].iter());
         let p = after_sep;
-        // 转义引号起始
+        // 转义引号起始：\"...\"，闭合符前连续反斜杠按奇偶判定（\\ 对跳过，奇数个反斜杠时末位构成 \" 闭合）
         if p + 1 < n && chars[p] == bs_c && chars[p + 1] == '"' {
             out.push(bs_c);
             out.push('"');
             out.push_str("***");
             let mut k = p + 2;
-            while k + 1 < n {
-                if chars[k] == bs_c && chars[k + 1] == '"' {
+            let mut closed = false;
+            while k < n {
+                if is_next_json_key_boundary(&chars, k) {
+                    // 未闭合秘密在下一个 JSON 键前止损，不吞后续非敏感字段
+                    out.push(bs_c);
+                    out.push('"');
+                    i = k;
+                    closed = true;
                     break;
                 }
-                k += 1;
+                if chars[k] == bs_c {
+                    let mut run = 0usize;
+                    while k + run < n && chars[k + run] == bs_c {
+                        run += 1;
+                    }
+                    if k + run < n && chars[k + run] == '"' {
+                        if run % 2 == 1 {
+                            out.push(bs_c);
+                            out.push('"');
+                            i = k + run + 1;
+                            closed = true;
+                            break;
+                        }
+                        // 偶数个反斜杠为完整 \\ 对，后面的裸引号不属于 \" 闭合符
+                        k += run + 1;
+                    } else {
+                        k += run;
+                    }
+                } else {
+                    k += 1;
+                }
             }
-            if k + 1 < n {
-                out.push(bs_c);
-                out.push('"');
-                i = k + 2;
-            } else {
+            if !closed {
                 i = n;
             }
             continue;
@@ -219,19 +307,26 @@ fn redact_sensitive_values(input: &str) -> String {
             out.push('"');
             out.push_str("***");
             let mut k = p + 1;
+            let mut closed = false;
             while k < n {
+                if is_next_json_key_boundary(&chars, k) {
+                    out.push('"');
+                    i = k;
+                    closed = true;
+                    break;
+                }
                 if chars[k] == bs_c && k + 1 < n {
                     k += 2;
                 } else if chars[k] == '"' {
+                    out.push('"');
+                    i = k + 1;
+                    closed = true;
                     break;
                 } else {
                     k += 1;
                 }
             }
-            if k < n {
-                out.push('"');
-                i = k + 1;
-            } else {
+            if !closed {
                 i = n;
             }
             continue;

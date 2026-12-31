@@ -272,3 +272,49 @@ fn redact_before_truncating_200_never_leaks_cut_token() {
     let err = classify_response(500, &body, &[]).unwrap_err();
     assert!(!err.message.contains("SECRETTAIL"), "截断落在 token 中间时绝不能漏明文: {}", err.message);
 }
+
+#[test]
+fn redact_escaped_quote_backslash_parity_no_tail_leak() {
+    let bs = char::from(92).to_string();
+    let q = "\"";
+    // 转义引号起始（\"...\"），内部 2 个连续反斜杠 + 引号：反斜杠成对，\" 未闭合，TAIL 仍属秘密正文
+    let raw_even = format!("log={bs}{q}xsec_token{bs}{q}:{bs}{q}abc{bs}{bs}{q}TAIL_EVEN_SECRET{bs}{q}");
+    let s_even = xhs_cli::error::sanitize_error_text(&raw_even);
+    assert!(!s_even.contains("TAIL_EVEN_SECRET"), "偶数反斜杠后不得误判闭合泄漏尾部: {s_even}");
+
+    // 4 个连续反斜杠 + 引号：同理不能误判为 \" 闭合
+    let raw_4 = format!("log={bs}{q}xsec_token{bs}{q}:{bs}{q}abc{bs}{bs}{bs}{bs}{q}TAIL_4BS_SECRET{bs}{q}");
+    let s_4 = xhs_cli::error::sanitize_error_text(&raw_4);
+    assert!(!s_4.contains("TAIL_4BS_SECRET"), "4 个反斜杠后不得误判闭合: {s_4}");
+
+    // 普通引号起始的 JSON 值内 abc\\ 后接裸引号：\\ 为转义反斜杠对，引号确实闭合后续 JSON 值
+    // （构造合法 JSON 字符串验证不误吞后续字段，同时畸形未闭合值保留后续 code）
+    let raw_3 = format!("log={bs}{q}xsec_token{bs}{q}:{bs}{q}abc{bs}{bs}{bs}{q},\"code\":123");
+    let s_3 = xhs_cli::error::sanitize_error_text(&raw_3);
+    assert!(s_3.contains("123"), "闭合后后续 code 字段应保留: {s_3}");
+}
+
+#[test]
+fn redact_xml_attributes_unclosed_and_credential() {
+    let cases = [
+        ("<Signature attr=\"x\">sigSECRET99</Signature>", "sigSECRET99"),
+        ("<SecurityToken xmlns=\"ns\">tokSECRET88</SecurityToken>", "tokSECRET88"),
+        ("<Signature xml:lang=\"en\">sigAttr</Signature>", "sigAttr"),
+        ("<Signature attr=\"a>b\">sigGtAttrSECRET</Signature>", "sigGtAttrSECRET"),
+        ("<Signature>sigUNCLOSED999", "sigUNCLOSED999"),
+        ("<Credential>credSECRET77</Credential>", "credSECRET77"),
+        ("<Credential attr=\"v>1\">credAttrSECRET</Credential>", "credAttrSECRET"),
+    ];
+    for (input, secret) in cases {
+        let out = xhs_cli::error::sanitize_error_text(input);
+        assert!(!out.contains(secret), "XML 凭证泄漏 ({input}) => {out}");
+    }
+}
+
+#[test]
+fn redact_unclosed_quoted_value_preserves_following_fields() {
+    let direct = xhs_cli::error::sanitize_error_text("{\"token\":\"unclosedSECRET999,\"code\":123,\"success\":true}");
+    assert!(!direct.contains("unclosedSECRET999"), "未闭合秘密不得泄露: {direct}");
+    assert!(direct.contains("\"code\":123"), "后续 code 字段不得被吞: {direct}");
+    assert!(direct.contains("\"success\":true"), "后续 success 字段不得被吞: {direct}");
+}
