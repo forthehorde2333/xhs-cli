@@ -103,21 +103,20 @@ async fn cmd_search_args(env: Option<&str>, rest: &[String]) -> i32 {
         Some(raw) => match raw.parse::<usize>() {
             Ok(n) if n <= 200 => n,
             Ok(n) => {
-                let msg = format!("条数必须在 0..=200 之间，收到: {n}");
+                let msg = format!("条数必须是非负整数且不超过 200（条数必须在 0..=200 之间），收到: {n}");
                 if json_flag {
                     emit_json(&serde_json::json!({"ok": false, "msg": msg}));
-                } else {
-                    eprintln!("{msg}");
                 }
+                eprintln!("{msg}");
+                eprintln!("多余位置参数 \"{raw}\"：条数应在 0..=200 之间；多词关键词请加英文双引号（如 xhs-cli search \"咖啡 手冲\"），如需搜多个独立关键词请用 --keyword 词1 --keyword 词2");
                 return 2;
             }
             Err(_) => {
                 if json_flag {
                     emit_json(&serde_json::json!({"ok": false, "msg": format!("条数必须是非负整数，收到: {raw}")}));
-                } else {
-                    eprintln!("条数必须是非负整数，收到: {raw}");
-                    eprintln!("多余位置参数 \"{raw}\"：多词关键词请加英文双引号（如 xhs-cli search \"咖啡 手冲\"），如需搜多个独立关键词请用 --keyword 词1 --keyword 词2");
                 }
+                eprintln!("条数必须是非负整数，收到: {raw}");
+                eprintln!("多余位置参数 \"{raw}\"：多词关键词请加英文双引号（如 xhs-cli search \"咖啡 手冲\"），如需搜多个独立关键词请用 --keyword 词1 --keyword 词2");
                 return 2;
             }
         },
@@ -127,9 +126,7 @@ async fn cmd_search_args(env: Option<&str>, rest: &[String]) -> i32 {
     // 本地筛选参数（--min-likes / --exclude）：全部 0 网络预检。
     let mut min_likes: Option<i64> = None;
     if let Some(raw) = p.value("min-likes") {
-        let n = xhs_cli::api::num_str(raw);
-        let trimmed = raw.trim();
-        if n < 0 || !(trimmed.chars().next().is_some_and(|c| c.is_ascii_digit())) {
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
             let msg = format!("--min-likes 必须是非负整数，收到: {raw}");
             if json_flag {
                 emit_json(&serde_json::json!({"ok": false, "msg": msg}));
@@ -138,6 +135,15 @@ async fn cmd_search_args(env: Option<&str>, rest: &[String]) -> i32 {
             }
             return 2;
         }
+        let Ok(n) = raw.parse::<i64>() else {
+            let msg = format!("--min-likes 必须是非负整数，收到: {raw}");
+            if json_flag {
+                emit_json(&serde_json::json!({"ok": false, "msg": msg}));
+            } else {
+                eprintln!("{msg}");
+            }
+            return 2;
+        };
         min_likes = Some(n);
     }
     let mut exclude: Vec<String> = Vec::new();

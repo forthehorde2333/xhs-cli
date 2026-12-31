@@ -149,9 +149,9 @@ async fn fetch_search_suggests(session: &mut crate::session::Session, keyword: &
         }
         Err(e) => {
             let code = crate::error::exit_code_of(&e);
-            if code == 5 {
+            if code == 5 || code == 3 {
                 eprintln!("{}", format_api_error_brief(&e));
-                (Vec::new(), Some(5))
+                (Vec::new(), Some(code))
             } else {
                 eprintln!("[warn] 获取联想词失败（已忽略，仍按零结果处理）: {}", format_api_error_brief(&e));
                 (Vec::new(), None)
@@ -280,11 +280,6 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
         eprintln!("[warn] 清空 last_search.json 失败: {e}");
     }
 
-    if keywords.is_empty() {
-        eprintln!("关键词不能为空");
-        return 2;
-    }
-
     // count == 0 纯本地短路：不发任何搜索与 suggests 请求，退 4。
     if opts.count == 0 {
         let msg = "条数为 0，未发起搜索请求";
@@ -316,6 +311,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
     let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut total_business_requests: u32 = 0;
     let mut any_abort = false;
+    let mut had_biz_error = false;
     let mut abort_code: Option<i32> = None;
     let mut abort_err_msg: Option<String> = None;
     let mut last_outcome = crate::api::search::SearchPagesOutcome::default();
@@ -323,7 +319,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
 
     for (ki, kw) in keywords.iter().enumerate() {
         if total_business_requests >= MAX_TOTAL_SEARCH_REQUESTS {
-            warnings.push("已达到本次搜索总请求安全上限 30 次".to_string());
+            warnings.push("已达到本次搜索总请求安全阈值，停止后续关键词".to_string());
             break;
         }
         if ki > 0 {
@@ -354,8 +350,9 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
                         break;
                     }
                 }
+                let code = out.abort_exit_code.unwrap_or(1);
                 let interrupted = out.abort_error.is_some() || out.abort_exit_code.is_some();
-                if interrupted {
+                if interrupted && code != 1 {
                     any_abort = true;
                     abort_code = out.abort_exit_code.or(Some(1));
                     if let Some(e) = out.abort_error.as_ref() {
@@ -370,6 +367,14 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
                     if abort_code == Some(5) || abort_code == Some(3) {
                         break;
                     }
+                } else if interrupted {
+                    // 第 2 页起普通错误（code=1）：记 warning 与错误标记，继续下一关键词。
+                    had_biz_error = true;
+                    let brief = out.abort_error.as_ref().map(format_api_error_brief).unwrap_or_else(|| "部分页请求失败".to_string());
+                    warnings.push(format!("关键词「{kw}」搜索中途普通错误（已保留已抓结果并继续后续关键词）: {brief}"));
+                    if let Some(e) = out.abort_error.as_ref() {
+                        eprintln!("{}", format_api_error_brief(e));
+                    }
                 } else {
                     last_outcome.saw_note_candidates |= out.saw_note_candidates;
                     last_outcome.last_page_explicit_empty = out.last_page_explicit_empty;
@@ -378,9 +383,15 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
                 }
             }
             Err(e) => {
-                // 第 1 页即失败：若无任何已抓结果，直接按中断码退（绝不走零结果退 4 / suggests）。
                 let code = crate::error::exit_code_of(&e);
                 eprintln!("{}", format_api_error_brief(&e));
+                if code == 1 {
+                    // 普通 1 类错误不 break：记 warning 并继续下一关键词；最终统一退 1。
+                    had_biz_error = true;
+                    warnings.push(format!("关键词「{kw}」搜索失败（已跳过该关键词，继续后续关键词）: {}", format_api_error_brief(&e)));
+                    continue;
+                }
+                // 风控 5 / 登录失效 3：无已抓结果直接退对应码（开头已 clear_last_search），有已抓结果走部分结果收尾。
                 if all_rows.is_empty() {
                     let brief = format_api_error_brief(&e);
                     if json {
@@ -402,20 +413,74 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
 
     let query_label = if keywords.len() == 1 { keywords[0].clone() } else { keywords.join(",") };
 
+    // 仅整体成功（exit 0）写非空 last_search.json；非 0 路径只合并已抓 token 到 xsec_index，快照 items 保持空。
+    let persist_partial_tokens_only = |all_rows: &[SearchRow]| {
+        if let Err(e) = crate::token_index::save_search_tokens_for_account(&home_root, all_rows, &tag, "pc_search") {
+            eprintln!("[warn] 更新 xsec_token 索引失败: {e}");
+        }
+        if !tag.trim().is_empty() {
+            if let Err(e) = crate::token_index::save_last_search_with_tokens(&home_root, &[], &query_label, &tag) {
+                eprintln!("[warn] 更新空 last_search.json 快照失败（不影响本次结果）: {e}");
+            }
+        } else if let Err(e) = crate::token_index::clear_last_search(&home_root) {
+            eprintln!("[warn] 清空 last_search.json 快照失败: {e}");
+        }
+    };
+
+    // 普通错误累计（无 5/3 中断）：已抓 rows 照常落盘，整体退 1 且 ok:false，快照 items 为空。
+    if had_biz_error && !any_abort {
+        persist_partial_tokens_only(&all_rows);
+        let msg = abort_err_msg.unwrap_or_else(|| "部分关键词搜索失败（普通错误），已保留成功结果".to_string());
+        let dir_info = if !all_rows.is_empty() {
+            match resolve_search_out_dir(&home_root, &keywords, opts.out.as_deref()) {
+                Ok((dir, hint)) => {
+                    if let Some(h) = hint { eprintln!("{h}"); }
+                    if let Err(e) = write_search_feed_files(&dir, &all_rows, &format) {
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                    Some(dir)
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if json {
+            emit_search_json(&serde_json::json!({
+                "ok": false,
+                "partial": !all_rows.is_empty(),
+                "count": all_rows.len(),
+                "items": all_rows,
+                "dir": dir_info.as_ref().map(|d| d.to_string_lossy().into_owned()),
+                "keyword": keywords.first().cloned().unwrap_or_default(),
+                "keywords": keywords,
+                "warnings": warnings,
+                "exit_code": 1,
+                "msg": msg,
+            }));
+        } else if let Some(d) = &dir_info {
+            print_search_text_summary(d, &all_rows, multi, t0, 1);
+        } else {
+            eprintln!("{msg}");
+        }
+        return 1;
+    }
+
     // 中断优先级：abort_error / abort_exit_code 非 None → 有 rows 照常落盘，按中断码收尾，绝不走零结果/suggests。
     if any_abort {
         let exit_code = abort_code.unwrap_or(1);
         let partial = !all_rows.is_empty();
         let dir_info = if partial {
             match resolve_search_out_dir(&home_root, &keywords, opts.out.as_deref())
-                .and_then(|(dir, hint)| {
-                    if let Some(h) = &hint { eprintln!("{h}"); }
-                    write_search_feed_files(&dir, &all_rows, &format).map(|()| (dir, hint))
-                })
+                .and_then(|(dir, hint)| write_search_feed_files(&dir, &all_rows, &format).map(|()| (dir, hint)))
             {
                 Ok((dir, hint)) => {
                     if let Some(h) = hint { eprintln!("{h}"); }
-                    persist_search_cache(&home_root, &all_rows, &query_label, &tag);
+                    persist_partial_tokens_only(&all_rows);
                     Some(dir)
                 }
                 Err(e) => {
@@ -424,6 +489,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
                 }
             }
         } else {
+            persist_partial_tokens_only(&all_rows);
             None
         };
         let dir_str = dir_info.as_ref().map(|d| d.to_string_lossy().into_owned());
@@ -478,11 +544,17 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
             return 4;
         }
         // 平台明确确认真零结果：对第 1 个关键词请求最多 1 次 suggests。
-        tokio::time::sleep(Duration::from_millis(0)).await;
+        let sug_gap_ms = std::env::var("XHS_SUGGEST_GAP_MS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .unwrap_or(1500);
+        if sug_gap_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(sug_gap_ms)).await;
+        }
         let (suggests, sug_risk) = fetch_search_suggests(&mut session, &keywords[0]).await;
         let exit_code = sug_risk.unwrap_or(4);
         let msg = if sug_risk.is_some() {
-            "零结果且获取联想词时触发风控，请稍后重试".to_string()
+            if exit_code == 3 { "零结果且获取联想词时登录失效，请重新登录".to_string() } else { "零结果且获取联想词时触发风控，请稍后重试".to_string() }
         } else {
             "零结果，可参考联想词重新搜索".to_string()
         };

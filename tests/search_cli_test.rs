@@ -104,6 +104,16 @@ fn spawn_mock<F>(responder: F) -> Mock
 where
     F: Fn(usize, &str, &str) -> (u16, String) + Send + Sync + 'static,
 {
+    spawn_mock_with_sug(responder, |_| {
+        (200u16, r#"{"code":0,"success":true,"data":{"sug_items":[{"text":"咖啡推荐"},{"text":"手冲咖啡"}]}}"#.to_string())
+    })
+}
+
+fn spawn_mock_with_sug<F, G>(responder: F, sug_responder: G) -> Mock
+where
+    F: Fn(usize, &str, &str) -> (u16, String) + Send + Sync + 'static,
+    G: Fn(&str) -> (u16, String) + Send + Sync + 'static,
+{
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -114,6 +124,7 @@ where
     let r2 = requests.clone();
     let s2 = stop.clone();
     let responder = Arc::new(responder);
+    let sug_responder = Arc::new(sug_responder);
     let handle = thread::spawn(move || {
         while !s2.load(Ordering::SeqCst) {
             match listener.accept() {
@@ -165,7 +176,8 @@ where
                     } else if path.starts_with("/api/sns/web/v2/user/me") {
                         (200u16, r#"{"code":0,"success":true,"data":{"user_id":"mock-user-1"}}"#.to_string(), "application/json")
                     } else if path.starts_with(SUG_PATH) {
-                        (200u16, r#"{"code":0,"success":true,"data":{"sug_items":[{"text":"咖啡推荐"},{"text":"手冲咖啡"}]}}"#.to_string(), "application/json")
+                        let (s, b) = sug_responder(&path);
+                        (s, b, "application/json")
                     } else if path.starts_with(SEARCH_PATH) {
                         let (s, b) = responder(seq, &method, &body);
                         (s, b, "application/json")
@@ -225,8 +237,13 @@ fn card(id: &str, title: &str, liked: i64) -> Value {
 }
 
 fn run_search(home: &Path, mock: &Mock, args: &[&str]) -> Output {
+    run_search_with_env(home, mock, args, &[])
+}
+
+fn run_search_with_env(home: &Path, mock: &Mock, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     let base = &mock.base_url;
-    Command::new(env!("CARGO_BIN_EXE_xhs-cli"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xhs-cli"));
+    cmd
         .arg("search")
         .args(args)
         .env("XHS_HOME", home)
@@ -236,6 +253,11 @@ fn run_search(home: &Path, mock: &Mock, args: &[&str]) -> Output {
         .env("XHS_DS_BASE_URL_OVERRIDE", base)
         .env("XHS_SEARCH_PAGE_GAP_MS", "0")
         .env("XHS_SEARCH_KEYWORD_GAP_MS", "0")
+        .env("XHS_SUGGEST_GAP_MS", "0");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -520,4 +542,224 @@ fn search_multi_keyword_abort_on_risk_stops_remaining_keywords() {
     let v: Value = serde_json::from_str(stdout_of(&out).trim()).unwrap();
     assert_eq!(v["count"], 1, "风控中断时已抓 rows 仍应输出/落盘: {v}");
     assert_eq!(mock.search_count(), 2, "词乙遇风控后不得再发词丙请求");
+}
+
+fn has_more_page(items: Vec<Value>) -> (u16, String) {
+    (200, json!({"code": 0, "success": true, "data": {"items": items, "has_more": true}}).to_string())
+}
+
+fn read_snapshot_items(home: &Path) -> usize {
+    let raw = std::fs::read_to_string(home.join("bin/last_search.json")).expect("last_search.json 应存在");
+    let v: Value = serde_json::from_str(&raw).unwrap();
+    v["items"].as_array().unwrap().len()
+}
+
+fn find_feeds_json(out_dir: &Path) -> PathBuf {
+    let direct = out_dir.join("feeds.json");
+    if direct.exists() {
+        return direct;
+    }
+    for entry in std::fs::read_dir(out_dir).unwrap().flatten() {
+        let candidate = entry.path().join("feeds.json");
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    panic!("未在 {} 下找到落盘的 feeds.json", out_dir.display());
+}
+
+#[test]
+fn search_abort_out_nonempty_hint_once_and_snapshot_items_empty() {
+    // I-1 + I-2：非空 --out + 词乙风控中断 → 提示恰好 1 次、feeds.json 非空、快照 items 为空但 token 索引保留。
+    let mock = spawn_mock(|_, _, body| {
+        let v: Value = serde_json::from_str(body).unwrap();
+        if v["keyword"] == "词甲" {
+            ok_page(vec![card("ka1", "甲一", 5), card("ka2", "甲二", 6)])
+        } else {
+            (461, r#"{"success":false,"code":300012,"msg":"risk"}"#.to_string())
+        }
+    });
+    let home = tmp_home("abort-out-nonempty");
+    let _g = TempDirGuard(home.clone());
+    let out_dir = home.join("archive");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(out_dir.join("old.txt"), b"old").unwrap();
+
+    let out_str = out_dir.to_string_lossy().to_string();
+    let out = run_search(&home, &mock, &["--keyword", "词甲", "--keyword", "词乙", "--out", &out_str]);
+    assert_eq!(code_of(&out), 5, "stderr={}", stderr_of(&out));
+    let se = stderr_of(&out);
+    assert_eq!(se.matches("[提示] --out 目录非空").count(), 1, "非空 --out 提示应恰好 1 次: {se}");
+
+    let feeds_path = find_feeds_json(&out_dir);
+    let feeds: Value = serde_json::from_str(&std::fs::read_to_string(&feeds_path).unwrap()).unwrap();
+    assert!(!feeds.as_array().unwrap().is_empty(), "部分 rows 应照常落盘 feeds.json");
+    assert_eq!(read_snapshot_items(&home), 0, "非 0 退出时 last_search.json.items 必须为空");
+
+    let idx_raw = std::fs::read_to_string(home.join("bin/xsec_index.json")).unwrap();
+    let idx: Value = serde_json::from_str(&idx_raw).unwrap();
+    let notes = idx["notes"].as_object().expect("xsec_index.json 应含 notes 对象");
+    assert!(notes.values().any(|v| v["xsec_token"] == "tok-ka1"), "已抓 token 应合并进 xsec_index.json: {idx}");
+}
+
+#[test]
+fn search_partial_abort_keeps_token_index_and_clears_snapshot() {
+    // I-2：预置旧快照，词甲成功、词乙风控退 5 后不得残留旧序号或写入部分序号。
+    let mock = spawn_mock(|_, _, body| {
+        let v: Value = serde_json::from_str(body).unwrap();
+        if v["keyword"] == "词甲" {
+            ok_page(vec![card("kb1", "部分笔记", 3)])
+        } else {
+            (461, r#"{"success":false,"code":300012,"msg":"risk"}"#.to_string())
+        }
+    });
+    let home = tmp_home("partial-snapshot-a");
+    let _g = TempDirGuard(home.clone());
+    std::fs::write(
+        home.join("bin/last_search.json"),
+        r#"{"updated_at_ms":1,"query":"old","account_tag":"t","items":[{"rank":1,"note_id":"old1","title":"t","xsec_token":"tok-old","xsec_source":"pc_search"}]}"#,
+    ).unwrap();
+
+    let out = run_search(&home, &mock, &["--keyword", "词甲", "--keyword", "词乙", "--json"]);
+    assert_eq!(code_of(&out), 5, "stderr={}", stderr_of(&out));
+    let v: Value = serde_json::from_str(stdout_of(&out).trim()).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(read_snapshot_items(&home), 0);
+    let idx: Value = serde_json::from_str(&std::fs::read_to_string(home.join("bin/xsec_index.json")).unwrap()).unwrap();
+    assert!(idx["notes"].as_object().unwrap().values().any(|e| e["xsec_token"] == "tok-kb1"));
+}
+
+#[test]
+fn search_multi_keyword_page1_business_err_continues_and_exits_1() {
+    // I-3 ①：词甲成功 + 词乙第 1 页业务 Err + 词丙成功 → 词丙确实发了请求，整体退 1，快照空。
+    let mock = spawn_mock(|_, _, body| {
+        let v: Value = serde_json::from_str(body).unwrap();
+        match v["keyword"].as_str().unwrap_or("") {
+            "词甲" => ok_page(vec![card("ka", "甲笔记", 5)]),
+            "词乙" => (200, json!({"code": 400001, "success": false, "msg": "business failure"}).to_string()),
+            "词丙" => ok_page(vec![card("kc", "丙笔记", 7)]),
+            _ => ok_page(vec![]),
+        }
+    });
+    let home = tmp_home("kw-err1");
+    let _g = TempDirGuard(home.clone());
+    let out = run_search(&home, &mock, &["--keyword", "词甲", "--keyword", "词乙", "--keyword", "词丙", "--json"]);
+    assert_eq!(code_of(&out), 1, "普通错误累计应退 1: stderr={} stdout={}", stderr_of(&out), stdout_of(&out));
+    let kws = mock.search_keywords();
+    assert!(kws.contains(&"词丙".to_string()), "词乙第 1 页 Err 后仍须请求词丙，实际请求关键词: {kws:?}");
+    assert_eq!(mock.search_count(), 3, "词甲/词乙/词丙各 1 次请求: {kws:?}");
+    let v: Value = serde_json::from_str(stdout_of(&out).trim()).unwrap();
+    assert_eq!(v["ok"], false, "发生过普通错误时 ok 应为 false: {v}");
+    let ids: Vec<&str> = v["items"].as_array().unwrap().iter().filter_map(|it| it["id"].as_str()).collect();
+    assert!(ids.contains(&"kc"), "词丙结果应保留并落盘: {v}");
+    assert_eq!(read_snapshot_items(&home), 0, "退 1 时快照 items 应为空");
+}
+
+#[test]
+fn search_multi_keyword_page2_abort1_continues_and_exits_1() {
+    // I-3 ②：词乙第 2 页 abort_exit_code=Some(1) 同样继续词丙，整体退 1。
+    let mock = spawn_mock(|_, _, body| {
+        let v: Value = serde_json::from_str(body).unwrap();
+        let kw = v["keyword"].as_str().unwrap_or("");
+        let page = v["page"].as_u64().unwrap_or(1);
+        match (kw, page) {
+            ("词甲", _) => ok_page(vec![card("ka", "甲笔记", 5)]),
+            ("词乙", 1) => has_more_page(vec![card("kb1", "乙笔记1", 6)]),
+            ("词乙", _) => (200, json!({"code": 400002, "success": false, "msg": "page2 business failure"}).to_string()),
+            ("词丙", _) => ok_page(vec![card("kc", "丙笔记", 7)]),
+            _ => ok_page(vec![]),
+        }
+    });
+    let home = tmp_home("kw-abort1");
+    let _g = TempDirGuard(home.clone());
+    let out = run_search(&home, &mock, &["--keyword", "词甲", "--keyword", "词乙", "--keyword", "词丙", "8", "--json"]);
+    assert_eq!(code_of(&out), 1, "stderr={} stdout={}", stderr_of(&out), stdout_of(&out));
+    let kws = mock.search_keywords();
+    assert_eq!(kws.iter().filter(|k| k.as_str() == "词乙").count(), 2, "词乙应请求到第 2 页: {kws:?}");
+    assert!(kws.contains(&"词丙".to_string()), "词乙第 2 页 abort=1 后仍须请求词丙: {kws:?}");
+    let v: Value = serde_json::from_str(stdout_of(&out).trim()).unwrap();
+    assert_eq!(v["ok"], false);
+    let ids: Vec<&str> = v["items"].as_array().unwrap().iter().filter_map(|it| it["id"].as_str()).collect();
+    assert!(ids.contains(&"kb1") && ids.contains(&"kc"), "词乙部分结果与词丙结果都应保留: {v}");
+    assert_eq!(read_snapshot_items(&home), 0);
+}
+
+#[test]
+fn search_suggests_risk_exits_5_and_login_expired_exits_3() {
+    // I-4：suggests 触发 461 → 退 5；suggests 返回 -100 登录失效 → 退 3（绝不退 4）。
+    let mock_5 = spawn_mock_with_sug(
+        |_, _, _| ok_page(vec![]),
+        |_| (461, r#"{"success":false,"code":300012,"msg":"risk"}"#.to_string()),
+    );
+    let home = tmp_home("sug-risk");
+    let _g = TempDirGuard(home.clone());
+    let out5 = run_search(&home, &mock_5, &["冷门词", "--json"]);
+    assert_eq!(code_of(&out5), 5, "suggests 461 应退 5: stderr={} stdout={}", stderr_of(&out5), stdout_of(&out5));
+    assert_eq!(mock_5.sug_count(), 1);
+
+    let mock_3 = spawn_mock_with_sug(
+        |_, _, _| ok_page(vec![]),
+        |_| (200, r#"{"code":-100,"success":false,"msg":"not login"}"#.to_string()),
+    );
+    let out3 = run_search(&home, &mock_3, &["冷门词", "--json"]);
+    assert_eq!(code_of(&out3), 3, "suggests 登录失效应退 3 而非 4: stderr={} stdout={}", stderr_of(&out3), stdout_of(&out3));
+    assert_eq!(mock_3.sug_count(), 1);
+}
+
+#[test]
+fn search_suggests_gap_ms_env_controls_delay() {
+    // Minor-1：XHS_SUGGEST_GAP_MS 控制 suggests 前等待毫秒数。
+    let mock = spawn_mock(|_, _, _| ok_page(vec![]));
+    let home = tmp_home("sug-gap");
+    let _g = TempDirGuard(home.clone());
+    let t0 = std::time::Instant::now();
+    let out = run_search_with_env(&home, &mock, &["冷门词"], &[("XHS_SUGGEST_GAP_MS", "800")]);
+    assert_eq!(code_of(&out), 4, "stderr={}", stderr_of(&out));
+    assert!(t0.elapsed() >= Duration::from_millis(800), "XHS_SUGGEST_GAP_MS=800 应至少等待 800ms，实际 {:?}", t0.elapsed());
+    assert_eq!(mock.sug_count(), 1);
+}
+
+#[test]
+fn search_min_likes_strict_decimal_precheck() {
+    // I-5：拒绝 12abc / 5千 / -1 / "" / +5 / 空白包裹与 i64 溢出；接受 0 与 50。
+    let mock = spawn_mock(|_, _, _| ok_page(vec![card("n1", "高赞", 100)]));
+    let home = tmp_home("min-likes-strict");
+    let _g = TempDirGuard(home.clone());
+    for bad in ["12abc", "5千", "-1", "", "+5", " 50", "50 ", "999999999999999999999999"] {
+        let before = mock.conns.load(Ordering::SeqCst);
+        let out = run_search(&home, &mock, &["咖啡", "--min-likes", bad]);
+        assert_eq!(code_of(&out), 2, "--min-likes {bad:?} 应退 2: stderr={}", stderr_of(&out));
+        assert_eq!(mock.conns.load(Ordering::SeqCst), before, "--min-likes {bad:?} 必须 0 新增连接");
+    }
+    for good in ["0", "50"] {
+        let out_dir = home.join(format!("min-ok-{good}"));
+        let out = run_search(&home, &mock, &["咖啡", "--min-likes", good, "--out", &out_dir.to_string_lossy()]);
+        assert_eq!(code_of(&out), 0, "--min-likes {good} 应通过预检: stderr={}", stderr_of(&out));
+    }
+}
+
+#[test]
+fn search_ruling5_json_stderr_and_stdout_contract() {
+    // I-5：Ruling-5 非数字条数在 --json 下 stdout 可解析且 stderr 同时含两行；>200 与负数同样 0 连接退 2。
+    let mock = spawn_mock(|_, _, _| ok_page(vec![card("n1", "t", 1)]));
+    let home = tmp_home("r5-json");
+    let _g = TempDirGuard(home.clone());
+
+    let out = run_search(&home, &mock, &["露营", "abc", "--json"]);
+    assert_eq!(code_of(&out), 2);
+    assert_eq!(mock.conns.load(Ordering::SeqCst), 0, "预检失败必须 0 连接");
+    let v: Value = serde_json::from_str(stdout_of(&out).trim()).expect("--json stdout 必须是合法 JSON");
+    assert_eq!(v["ok"], false);
+    let se = stderr_of(&out);
+    assert!(se.contains("条数必须是非负整数"), "stderr 缺条数提示: {se}");
+    assert!(se.contains("多余位置参数 \"abc\""), "stderr 缺多余位置参数提示: {se}");
+
+    for bad in ["201", "-1"] {
+        let out_bad = run_search(&home, &mock, &["露营", bad, "--json"]);
+        assert_eq!(code_of(&out_bad), 2);
+        assert_eq!(mock.conns.load(Ordering::SeqCst), 0);
+        let vb: Value = serde_json::from_str(stdout_of(&out_bad).trim()).unwrap();
+        assert_eq!(vb["ok"], false);
+        assert!(stderr_of(&out_bad).contains("条数必须"), "{bad} 的 stderr={}", stderr_of(&out_bad));
+    }
 }
