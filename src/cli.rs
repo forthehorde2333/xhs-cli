@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::api::{
     Comment, Note, SearchRow, SubComment, get_comments_first_page_typed, get_comments_typed,
-    get_note_typed, parse_note_url, search_notes_typed,
+    get_note_typed, parse_note_url,
 };
 use crate::config::{read_cookies, resolve_home, resolve_paths};
 use crate::output::{note_to_markdown, now_stamp, parse_picks, row_line, safe_name, url_of};
@@ -21,7 +21,7 @@ const IMAGE_TIMEOUT: Duration = Duration::from_secs(25);
 pub const IMAGE_MIN_BYTES: usize = 1024;
 
 /// 与 JS `JSON.stringify(rows, null, 1)` 一致：1 空格缩进。
-fn to_pretty_one_space<T: Serialize>(v: &T) -> Result<String, String> {
+fn to_pretty_one_space<T: Serialize + ?Sized>(v: &T) -> Result<String, String> {
     let mut buf = Vec::new();
     let formatter = serde_json::ser::PrettyFormatter::with_indent(b" ");
     let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
@@ -30,77 +30,552 @@ fn to_pretty_one_space<T: Serialize>(v: &T) -> Result<String, String> {
     String::from_utf8(buf).map_err(|e| format!("序列化输出非 UTF-8: {e}"))
 }
 
-/// 搜索并落盘 feeds.json / feeds-index.txt，打印精简清单。
-pub async fn cmd_search(env: Option<&str>, keyword: &str, count: usize) -> i32 {
+use crate::api::search::{
+    MAX_TOTAL_SEARCH_REQUESTS, SearchFilterOpts, search_notes_with_opts,
+};
+use crate::output::{emit_stdout, write_search_csv, write_search_jsonl};
+use crate::search_extra::{
+    LocalFilterOpts, clean_and_validate_keywords, clean_search_keyword, search_keyword_gap_ms,
+};
+
+/// `search` 命令完整参数（Spec §28.4 / Task 6）。`format` 允许 `text`/`csv`/`jsonl`。
+#[derive(Debug, Clone)]
+pub struct SearchCommandOpts {
+    pub keywords: Vec<String>,
+    pub count: usize,
+    pub filters: SearchFilterOpts,
+    pub local: LocalFilterOpts,
+    pub format: Option<String>,
+    pub json: bool,
+    pub compact: bool,
+    pub out: Option<String>,
+}
+
+impl Default for SearchCommandOpts {
+    fn default() -> Self {
+        SearchCommandOpts {
+            keywords: Vec::new(),
+            count: 20,
+            filters: SearchFilterOpts::default(),
+            local: LocalFilterOpts::default(),
+            format: None,
+            json: false,
+            compact: false,
+            out: None,
+        }
+    }
+}
+
+fn search_precheck_opts(raw_keywords: &[String], opts: &SearchCommandOpts) -> Result<(Vec<String>, Vec<String>, String), String> {
+    let mut semantic_p = crate::cli_args::ParsedArgs::default();
+    if opts.json {
+        semantic_p.flags.insert("json".to_string());
+    }
+    if opts.compact {
+        semantic_p.flags.insert("compact".to_string());
+    }
+    if let Some(f) = &opts.format {
+        semantic_p.values.insert("format".to_string(), vec![f.clone()]);
+    }
+    crate::semantic_args::validate_semantic_args("search", &semantic_p)?;
+    let fmt = opts
+        .format
+        .as_deref()
+        .unwrap_or("text")
+        .to_ascii_lowercase();
+    if !matches!(fmt.as_str(), "text" | "csv" | "jsonl") {
+        return Err(format!("--format 只支持 text/csv/jsonl（收到 {fmt:?}）"));
+    }
+    let json = opts.json || opts.compact;
+    if json && fmt != "text" {
+        return Err(format!("--json 与 --format {fmt} 不能同时使用（--json 仅支持文本格式）"));
+    }
+    if opts.count > 200 {
+        return Err(format!("条数必须在 0..=200 之间，收到: {}", opts.count));
+    }
+    let (keywords, warnings) = clean_and_validate_keywords(raw_keywords)?;
+    Ok((keywords, warnings, fmt))
+}
+
+/// `--out` 路径预检（必须在 `build_session` 前）：若是普通文件 → Err（退 1，0 网络）。
+fn precheck_out_path(out: Option<&str>) -> Result<(), String> {
+    let Some(o) = out else { return Ok(()) };
+    if o.trim().is_empty() {
+        return Err("--out 路径不能为空".to_string());
+    }
+    let path = Path::new(o);
+    if path.exists() && !path.is_dir() {
+        return Err(format!("--out 路径已存在且不是目录：{o}"));
+    }
+    Ok(())
+}
+
+fn url_encode_component(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*b as char),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// 发起最多 1 次只读联想词请求（`GET /api/sns/web/v1/sug/recommend`）。
+/// 返回 `(建议词列表, 风控错误码 Option)`。
+async fn fetch_search_suggests(session: &mut crate::session::Session, keyword: &str) -> (Vec<String>, Option<i32>) {
+    let api = format!("/api/sns/web/v1/sug/recommend?keyword={}", url_encode_component(keyword));
+    match crate::http::get_api_typed(session, &api).await {
+        Ok(v) => {
+            let mut seen = std::collections::HashSet::new();
+            let mut out = Vec::new();
+            if let Some(arr) = v.pointer("/data/sug_items").and_then(serde_json::Value::as_array) {
+                for it in arr {
+                    let text = it
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if !text.is_empty() && seen.insert(text.clone()) {
+                        out.push(text);
+                        if out.len() >= 10 {
+                            break;
+                        }
+                    }
+                }
+            }
+            (out, None)
+        }
+        Err(e) => {
+            let code = crate::error::exit_code_of(&e);
+            if code == 5 {
+                eprintln!("{}", format_api_error_brief(&e));
+                (Vec::new(), Some(5))
+            } else {
+                eprintln!("[warn] 获取联想词失败（已忽略，仍按零结果处理）: {}", format_api_error_brief(&e));
+                (Vec::new(), None)
+            }
+        }
+    }
+}
+
+fn dir_has_entries(path: &Path) -> std::io::Result<bool> {
+    Ok(std::fs::read_dir(path)?.next().is_some())
+}
+
+/// 按 `--out` 与默认规则解析本次实际落盘目录（`actual_dir`），返回 `(目录, 非空归档提示)`。
+fn resolve_search_out_dir(home_root: &Path, keywords: &[String], out: Option<&str>) -> Result<(std::path::PathBuf, Option<String>), String> {
+    let label = if keywords.len() == 1 { keywords[0].clone() } else { keywords.join(",") };
+    let sub_name = format!("{}-{}", safe_name(&label), now_stamp(Local::now()));
+    match out {
+        None => {
+            let dir = home_root.join(&sub_name);
+            std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败 {}: {e}", dir.display()))?;
+            Ok((dir, None))
+        }
+        Some(raw) => {
+            let base = Path::new(raw);
+            if !base.exists() {
+                std::fs::create_dir_all(base).map_err(|e| format!("创建 --out 目录失败 {}: {e}", base.display()))?;
+                return Ok((base.to_path_buf(), None));
+            }
+            if !base.is_dir() {
+                return Err(format!("--out 路径已存在且不是目录：{raw}"));
+            }
+            let nonempty = dir_has_entries(base).map_err(|e| format!("读取 --out 目录失败 {}: {e}", base.display()))?;
+            if !nonempty {
+                return Ok((base.to_path_buf(), None));
+            }
+            for suffix in std::iter::once(String::new()).chain((1u32..).map(|n| format!("-{n}"))) {
+                let candidate = base.join(format!("{sub_name}{suffix}"));
+                match std::fs::create_dir(&candidate) {
+                    Ok(()) => {
+                        let msg = format!("[提示] --out 目录非空，为避免覆盖旧结果，本次已存入独立子目录：{}", candidate.display());
+                        return Ok((candidate, Some(msg)));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(format!("创建独立子目录失败 {}: {e}", candidate.display())),
+                }
+            }
+            unreachable!()
+        }
+    }
+}
+
+fn write_search_feed_files(dir: &Path, rows: &[SearchRow], format: &str) -> Result<(), String> {
+    let feeds_json = to_pretty_one_space(rows)?;
+    std::fs::write(dir.join("feeds.json"), feeds_json).map_err(|e| format!("写 feeds.json 失败: {e}"))?;
+    let index_text: Vec<String> = rows.iter().enumerate().map(|(i, r)| row_line(i + 1, r)).collect();
+    std::fs::write(dir.join("feeds-index.txt"), index_text.join("\n"))
+        .map_err(|e| format!("写 feeds-index.txt 失败: {e}"))?;
+    match format {
+        "csv" => {
+            write_search_csv(dir, rows)?;
+        }
+        "jsonl" => {
+            write_search_jsonl(dir, rows)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn emit_search_json(obj: &serde_json::Value) {
+    emit_stdout(&obj.to_string());
+}
+
+fn search_empty_envelope(filtered: bool, unconfirmed: bool, suggests: &[String], msg: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "filtered_empty": filtered,
+        "unconfirmed_empty": unconfirmed,
+        "count": 0,
+        "items": [],
+        "dir": serde_json::Value::Null,
+        "suggests": suggests,
+        "msg": msg,
+    })
+}
+
+/// 搜索并落盘 feeds.json / feeds-index.txt（及按 `--format` 的 csv/jsonl），打印精简清单或 JSON。
+pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) -> i32 {
     let t0 = now_ms();
+    let json = opts.json || opts.compact;
+    let raw_keywords: Vec<String> = opts.keywords.clone();
+    let (keywords, clean_warnings, format) = match search_precheck_opts(&raw_keywords, &opts) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if let Err(e) = precheck_out_path(opts.out.as_deref()) {
+        if json {
+            emit_search_json(&serde_json::json!({"ok": false, "msg": e}));
+        } else {
+            eprintln!("{e}");
+        }
+        return 1;
+    }
+    for w in &clean_warnings {
+        eprintln!("{w}");
+    }
+
     let mut session = match build_session(env) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("{e}");
+            if json {
+                emit_search_json(&serde_json::json!({"ok": false, "msg": e}));
+            } else {
+                eprintln!("{e}");
+            }
             return 1;
         }
     };
-    if let Err(e) = crate::session::bootstrap_typed(&mut session).await {
-        eprintln!("{}", format_api_error_brief(&e));
-        return crate::error::exit_code_of(&e);
+    let home_root = session.home.root.clone();
+    let tag = crate::token_index::current_account_tag(&session);
+    // 新搜索一开始先清空序号快照，杜绝失败/中断时残留上一批序号误导后续操作。
+    if let Err(e) = crate::token_index::clear_last_search(&home_root) {
+        eprintln!("[warn] 清空 last_search.json 失败: {e}");
     }
-    let rows = match search_notes_typed(&mut session, keyword, count).await {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("{}", format_api_error_brief(&e));
-            return crate::error::exit_code_of(&e);
+
+    if keywords.is_empty() {
+        eprintln!("关键词不能为空");
+        return 2;
+    }
+
+    // count == 0 纯本地短路：不发任何搜索与 suggests 请求，退 4。
+    if opts.count == 0 {
+        let msg = "条数为 0，未发起搜索请求";
+        if json {
+            emit_search_json(&search_empty_envelope(false, false, &[], msg));
+        } else {
+            eprintln!("{msg}");
+            emit_stdout(&format!("[零结果 {}ms] 「{}」没搜到 —— {msg}", now_ms() - t0, keywords.join(",")));
         }
-    };
-    if rows.is_empty() {
-        println!(
-            "[零结果 {}ms] 「{keyword}」没搜到 —— 换个词再试。",
-            now_ms() - t0
-        );
         return 4;
     }
-    let dir = session.home.root.join(format!(
-        "{}-{}",
-        safe_name(keyword),
-        now_stamp(Local::now())
-    ));
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        eprintln!("创建目录失败 {}: {e}", dir.display());
-        return 1;
+
+    if let Err(e) = crate::session::bootstrap_typed(&mut session).await {
+        let code = crate::error::exit_code_of(&e);
+        let brief = format_api_error_brief(&e);
+        if json {
+            emit_search_json(&serde_json::json!({
+                "ok": false, "msg": brief, "exit_code": code, "partial": false,
+                "items": [], "count": 0, "dir": serde_json::Value::Null, "warnings": clean_warnings,
+            }));
+        } else {
+            eprintln!("{brief}");
+        }
+        return code;
     }
-    let feeds_json = match to_pretty_one_space(&rows) {
-        Ok(s) => s,
+
+    let mut all_rows: Vec<SearchRow> = Vec::new();
+    let mut warnings: Vec<String> = clean_warnings.clone();
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut total_business_requests: u32 = 0;
+    let mut any_abort = false;
+    let mut abort_code: Option<i32> = None;
+    let mut abort_err_msg: Option<String> = None;
+    let mut last_outcome = crate::api::search::SearchPagesOutcome::default();
+    let multi = keywords.len() > 1;
+
+    for (ki, kw) in keywords.iter().enumerate() {
+        if total_business_requests >= MAX_TOTAL_SEARCH_REQUESTS {
+            warnings.push("已达到本次搜索总请求安全上限 30 次".to_string());
+            break;
+        }
+        if ki > 0 {
+            let gap = search_keyword_gap_ms();
+            if gap > 0 {
+                tokio::time::sleep(Duration::from_millis(gap)).await;
+            }
+        }
+        let remaining = opts.count.saturating_sub(all_rows.len());
+        if remaining == 0 {
+            break;
+        }
+        match search_notes_with_opts(&mut session, kw, remaining, &opts.filters, &opts.local).await {
+            Ok(mut out) => {
+                total_business_requests = total_business_requests.saturating_add(out.business_requests);
+                for w in &out.warnings {
+                    warnings.push(w.clone());
+                }
+                for mut row in out.rows.drain(..) {
+                    if row.id.is_empty() || !seen_ids.insert(row.id.clone()) {
+                        continue;
+                    }
+                    if multi {
+                        row.source_keyword = kw.clone();
+                    }
+                    all_rows.push(row);
+                    if all_rows.len() >= opts.count {
+                        break;
+                    }
+                }
+                let interrupted = out.abort_error.is_some() || out.abort_exit_code.is_some();
+                if interrupted {
+                    any_abort = true;
+                    abort_code = out.abort_exit_code.or(Some(1));
+                    if let Some(e) = out.abort_error.as_ref() {
+                        abort_err_msg = Some(format_api_error_brief(e));
+                        eprintln!("{}", format_api_error_brief(e));
+                    }
+                    // 记录最后一次关键词是否曾拿到有效笔记候选，用于非中断时的三分支判断。
+                    last_outcome.saw_note_candidates |= out.saw_note_candidates;
+                    last_outcome.last_page_explicit_empty = out.last_page_explicit_empty;
+                    last_outcome.last_page_has_more_explicit_false = out.last_page_has_more_explicit_false;
+                    last_outcome.saw_non_note_or_empty_items |= out.saw_non_note_or_empty_items;
+                    if abort_code == Some(5) || abort_code == Some(3) {
+                        break;
+                    }
+                } else {
+                    last_outcome.saw_note_candidates |= out.saw_note_candidates;
+                    last_outcome.last_page_explicit_empty = out.last_page_explicit_empty;
+                    last_outcome.last_page_has_more_explicit_false = out.last_page_has_more_explicit_false;
+                    last_outcome.saw_non_note_or_empty_items |= out.saw_non_note_or_empty_items;
+                }
+            }
+            Err(e) => {
+                // 第 1 页即失败：若无任何已抓结果，直接按中断码退（绝不走零结果退 4 / suggests）。
+                let code = crate::error::exit_code_of(&e);
+                eprintln!("{}", format_api_error_brief(&e));
+                if all_rows.is_empty() {
+                    let brief = format_api_error_brief(&e);
+                    if json {
+                        emit_search_json(&serde_json::json!({
+                            "ok": false, "msg": brief, "exit_code": code, "partial": false,
+                            "items": [], "count": 0, "dir": serde_json::Value::Null, "warnings": warnings,
+                        }));
+                    }
+                    return code;
+                }
+                any_abort = true;
+                abort_code = Some(code);
+                abort_err_msg = Some(format_api_error_brief(&e));
+                warnings.push(format!("关键词「{kw}」搜索失败（已保留前序结果）: {}", format_api_error_brief(&e)));
+                break;
+            }
+        }
+    }
+
+    let query_label = if keywords.len() == 1 { keywords[0].clone() } else { keywords.join(",") };
+
+    // 中断优先级：abort_error / abort_exit_code 非 None → 有 rows 照常落盘，按中断码收尾，绝不走零结果/suggests。
+    if any_abort {
+        let exit_code = abort_code.unwrap_or(1);
+        let partial = !all_rows.is_empty();
+        let dir_info = if partial {
+            match resolve_search_out_dir(&home_root, &keywords, opts.out.as_deref())
+                .and_then(|(dir, hint)| {
+                    if let Some(h) = &hint { eprintln!("{h}"); }
+                    write_search_feed_files(&dir, &all_rows, &format).map(|()| (dir, hint))
+                })
+            {
+                Ok((dir, hint)) => {
+                    if let Some(h) = hint { eprintln!("{h}"); }
+                    persist_search_cache(&home_root, &all_rows, &query_label, &tag);
+                    Some(dir)
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            }
+        } else {
+            None
+        };
+        let dir_str = dir_info.as_ref().map(|d| d.to_string_lossy().into_owned());
+        if json {
+            emit_search_json(&serde_json::json!({
+                "ok": false,
+                "partial": partial,
+                "count": all_rows.len(),
+                "items": all_rows,
+                "dir": dir_str,
+                "keyword": keywords.first().cloned().unwrap_or_default(),
+                "keywords": keywords,
+                "warnings": warnings,
+                "exit_code": exit_code,
+                "msg": abort_err_msg.unwrap_or_else(|| "搜索中途异常中断，已保留部分结果".to_string()),
+            }));
+        } else {
+            if let Some(d) = &dir_info {
+                print_search_text_summary(d, &all_rows, multi, t0, exit_code);
+            }
+        }
+        return exit_code;
+    }
+
+    // 零结果三分支（仅当 rows 为空）。
+    if all_rows.is_empty() {
+        if let Err(e) = crate::token_index::clear_last_search(&home_root) {
+            eprintln!("[warn] 清空 last_search.json 失败: {e}");
+        }
+        let local_active = opts.local.min_likes.is_some() || !opts.local.exclude.is_empty();
+        let filtered_empty = local_active && last_outcome.saw_note_candidates;
+        // 未确认空包：从未收到显式 items=[] 或从未确认 has_more=false，且不是本地筛光。
+        let unconfirmed_empty = !filtered_empty
+            && !(last_outcome.last_page_explicit_empty && last_outcome.last_page_has_more_explicit_false);
+        if filtered_empty {
+            let msg = "本次搜索有原始结果，但被本地过滤条件（--min-likes/--exclude）筛光了，建议放宽条件";
+            if json {
+                emit_search_json(&search_empty_envelope(true, false, &[], msg));
+            } else {
+                println!("{msg}");
+            }
+            return 4;
+        }
+        if unconfirmed_empty {
+            let stderr_msg = "搜索接口返回空数据但未返回明确结束标记（has_more 未确认为 false），可能是平台临时降级或搜索上下文未就绪；建议稍后原词重试，或检查筛选条件";
+            eprintln!("{stderr_msg}");
+            if json {
+                emit_search_json(&search_empty_envelope(false, true, &[], "搜索接口未确认结果为空（可能为临时降级空包），建议稍后原词重试"));
+            } else {
+                println!("{stderr_msg}");
+            }
+            return 4;
+        }
+        // 平台明确确认真零结果：对第 1 个关键词请求最多 1 次 suggests。
+        tokio::time::sleep(Duration::from_millis(0)).await;
+        let (suggests, sug_risk) = fetch_search_suggests(&mut session, &keywords[0]).await;
+        let exit_code = sug_risk.unwrap_or(4);
+        let msg = if sug_risk.is_some() {
+            "零结果且获取联想词时触发风控，请稍后重试".to_string()
+        } else {
+            "零结果，可参考联想词重新搜索".to_string()
+        };
+        if json {
+            emit_search_json(&search_empty_envelope(false, false, &suggests, &msg));
+        } else if !suggests.is_empty() {
+            println!("换个相近的词试试：{}", suggests.join("、"));
+        } else {
+            println!("[零结果 {}ms] 「{query_label}」没搜到 —— 换个词再试。", now_ms() - t0);
+        }
+        return exit_code;
+    }
+
+    // 正常有结果落盘。
+    let (dir, hint) = match resolve_search_out_dir(&home_root, &keywords, opts.out.as_deref()) {
+        Ok(x) => x,
         Err(e) => {
-            eprintln!("序列化 feeds 失败: {e}");
+            if json {
+                emit_search_json(&serde_json::json!({"ok": false, "msg": e}));
+            } else {
+                eprintln!("{e}");
+            }
             return 1;
         }
     };
-    if let Err(e) = std::fs::write(dir.join("feeds.json"), feeds_json) {
-        eprintln!("写 feeds.json 失败: {e}");
+    if let Some(h) = &hint {
+        eprintln!("{h}");
+    }
+    if let Err(e) = write_search_feed_files(&dir, &all_rows, &format) {
+        eprintln!("{e}");
         return 1;
     }
-    let lines: Vec<String> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, r)| row_line(i + 1, r))
-        .collect();
-    let index_text = lines.join("\n");
-    if let Err(e) = std::fs::write(dir.join("feeds-index.txt"), index_text) {
-        eprintln!("写 feeds-index.txt 失败: {e}");
-        return 1;
+    persist_search_cache(&home_root, &all_rows, &query_label, &tag);
+    if format == "csv" || format == "jsonl" {
+        eprintln!("[导出] 已生成额外格式文件（目录 {}）", dir.display());
     }
-    if let Err(e) = crate::token_index::save_search_tokens(&session.home.root, &rows) {
+    if json {
+        emit_search_json(&serde_json::json!({
+            "ok": true,
+            "keyword": keywords.first().cloned().unwrap_or_default(),
+            "keywords": keywords,
+            "count": all_rows.len(),
+            "items": all_rows,
+            "dir": dir.to_string_lossy(),
+            "warnings": warnings,
+        }));
+    } else {
+        print_search_text_summary(&dir, &all_rows, multi, t0, 0);
+    }
+    0
+}
+
+fn persist_search_cache(home_root: &Path, rows: &[SearchRow], query_label: &str, tag: &str) {
+    if let Err(e) = crate::token_index::save_search_tokens_for_account(home_root, rows, tag, "pc_search") {
         eprintln!("[warn] 更新 xsec_token 索引失败: {e}");
     }
+    if let Err(e) = crate::token_index::save_last_search_with_tokens(home_root, rows, query_label, tag) {
+        eprintln!("[warn] 更新 last_search.json 序号快照失败（不影响本次结果）: {e}");
+    }
+}
+
+fn print_search_text_summary(dir: &Path, rows: &[SearchRow], multi: bool, t0: u64, exit_code: i32) {
     println!("[dir] {}", dir.display());
-    println!(
-        "[搜索 {}ms] 命中 {} 条 —— 挑出相关的，然后：",
-        now_ms() - t0,
-        rows.len()
-    );
+    println!("[搜索 {}ms] 命中 {} 条 —— 挑出相关的，然后：", now_ms() - t0, rows.len());
     println!("  xhs-cli.exe fetch \"{}\" --picks 1,3,5", dir.display());
     println!();
-    println!("{}", lines.join("\n"));
-    0
+    for (i, r) in rows.iter().enumerate() {
+        let line = row_line(i + 1, r);
+        if multi {
+            println!("{} | 词:{}", line, r.source_keyword);
+        } else {
+            println!("{line}");
+        }
+    }
+    if exit_code != 0 {
+        eprintln!("[warn] 搜索中断退出码 {exit_code}，以上为已保留的部分结果");
+    } else {
+        eprintln!("已缓存本次搜索序号（可直接用序号 1..N 传给 fetch/like/comments 等）");
+    }
+}
+
+/// 旧 3 参数入口薄包装：保留原签名，委托 `cmd_search_with_opts`。
+pub async fn cmd_search(env: Option<&str>, keyword: &str, count: usize) -> i32 {
+    let (cleaned, _changed) = clean_search_keyword(keyword);
+    cmd_search_with_opts(
+        env,
+        SearchCommandOpts {
+            keywords: vec![cleaned],
+            count,
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 fn build_image_client() -> Result<wreq::Client, String> {
@@ -1245,6 +1720,7 @@ pub fn selftest() -> i32 {
         collected: 558,
         comments: 64,
         images: 5,
+        ..Default::default()
     };
     let line = row_line(1, &row);
     assert!(line.starts_with("[1] 收藏  558"), "清单行格式：{line}");

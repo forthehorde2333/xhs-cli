@@ -287,6 +287,7 @@ pub fn save_single_token_with_meta(
         collected: 0,
         comments: 0,
         images: 0,
+        ..Default::default()
     };
     save_search_tokens_for_account(home_root, std::slice::from_ref(&row), account_tag, source)
 }

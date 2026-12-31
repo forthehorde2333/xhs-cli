@@ -1338,6 +1338,7 @@ fn dir_search_row(id: &str, share: &str, title: &str) -> xhs_cli::api::SearchRow
         collected: 0,
         comments: 0,
         images: 0,
+        ..Default::default()
     }
 }
 

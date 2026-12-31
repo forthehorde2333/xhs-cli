@@ -15,6 +15,7 @@ fn sample_row() -> SearchRow {
         collected: 558,
         comments: 64,
         images: 5,
+        ..Default::default()
     }
 }
 
@@ -32,6 +33,48 @@ fn row_line_uses_placeholder_for_empty_title() {
     let mut row = sample_row();
     row.title = String::new();
     assert!(row_line(2, &row).ends_with("| (无标题)"));
+}
+
+#[test]
+fn search_csv_and_jsonl_keep_original_values_and_escape_only_csv() {
+    let mut r1 = sample_row();
+    r1.title = "=1+1".to_string();
+    r1.user = "作者,甲".to_string();
+    r1.user_id = "u1".to_string();
+    r1.shared = 8;
+    r1.publish_time_text = "2023-11-14".to_string();
+    let r2 = SearchRow {
+        id: "002".to_string(),
+        share: "tk2".to_string(),
+        title: "普通标题".to_string(),
+        user: "乙".to_string(),
+        r#type: "video".to_string(),
+        liked: 1,
+        collected: 2,
+        comments: 3,
+        images: 4,
+        ..Default::default()
+    };
+    let rows = vec![r1, r2];
+    let csv = xhs_cli::output::search_rows_to_csv(&rows);
+    assert!(csv.starts_with('\u{FEFF}'));
+    let lines: Vec<&str> = csv.trim_start_matches('\u{FEFF}').lines().collect();
+    assert_eq!(
+        lines[0],
+        "rank,title,author,id,user_id,type,liked,collected,shared,comments,publish_time_text,url"
+    );
+    assert!(lines[1].contains("'=1+1"));
+    assert!(lines[1].contains("\"作者,甲\""));
+    assert_eq!(rows[0].title, "=1+1", "内存原值绝不被加单引号");
+
+    let jsonl = xhs_cli::output::search_rows_to_jsonl(&rows).unwrap();
+    let parsed: Vec<serde_json::Value> = jsonl
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0]["title"], "=1+1");
+    assert_eq!(parsed[1]["id"], "002");
 }
 
 fn sample_note() -> Note {

@@ -25,6 +25,7 @@ fn row(id: &str, share: &str) -> SearchRow {
         collected: 0,
         comments: 0,
         images: 0,
+        ..Default::default()
     }
 }
 

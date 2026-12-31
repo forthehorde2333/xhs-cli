@@ -514,6 +514,7 @@ fn fetch_note_bare_id_uses_indexed_token() {
         collected: 0,
         comments: 0,
         images: 0,
+        ..Default::default()
     };
     save_search_tokens(&home, &[row]).unwrap();
     let mock = spawn_routed_mock();
@@ -734,6 +735,7 @@ fn search_row(id: &str, share: &str, title: &str) -> xhs_cli::api::SearchRow {
         collected: 0,
         comments: 0,
         images: 0,
+        ..Default::default()
     }
 }
 

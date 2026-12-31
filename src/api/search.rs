@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::drift::detect_search_drift;
-use super::{image_formats_value, int_to_base36, num_of, text_of, uuid_v4};
+use super::{image_formats_value, int_to_base36, is_zero_i64, num_of, num_str, text_of, uuid_v4};
 use crate::error::{ErrorKind, exit_code_of};
 use crate::search_extra::{LocalFilterOpts, is_valid_note_search_item, search_page_gap_ms};
 use crate::session::Session;
@@ -22,7 +22,7 @@ pub const MAX_SEARCH_PAGES: u32 = 10;
 pub const MAX_TOTAL_SEARCH_REQUESTS: u32 = 30;
 
 /// 搜索结果行（键序与 xhs-bridge.py 一致）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchRow {
     pub id: String,
     pub share: String,
@@ -33,6 +33,67 @@ pub struct SearchRow {
     pub collected: i64,
     pub comments: i64,
     pub images: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author_token: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub shared: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub desc: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub publish_time: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub publish_time_text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cover: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_keyword: String,
+}
+
+/// 秒/毫秒时间戳归一为毫秒（值 > 10_000_000_000 视为毫秒，否则 ×1000）。
+pub(crate) fn normalize_timestamp_ms(raw: i64) -> i64 {
+    if raw <= 0 {
+        0
+    } else if raw > 10_000_000_000 {
+        raw
+    } else {
+        raw.saturating_mul(1000)
+    }
+}
+
+/// 按东八区把毫秒时间戳格式化为 `YYYY-MM-DD`。
+pub(crate) fn format_ms_ymd(ms: i64) -> String {
+    chrono::FixedOffset::east_opt(8 * 3600)
+        .and_then(|tz| chrono::DateTime::from_timestamp_millis(ms).map(|dt| dt.with_timezone(&tz)))
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
+fn search_card_cover(card: &serde_json::Map<String, Value>) -> String {
+    let raw = card
+        .get("cover")
+        .and_then(|c| {
+            c.get("url_default")
+                .or_else(|| c.get("urlDefault"))
+                .or_else(|| c.get("url_pre"))
+                .or_else(|| c.get("url"))
+        })
+        .map(|v| text_of(Some(v)))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            card.get("image_list")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|it| {
+                    it.get("url_default")
+                        .or_else(|| it.get("urlDefault"))
+                })
+                .map(|v| text_of(Some(v)))
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    raw.replacen("http://", "https://", 1)
 }
 
 /// 把响应里的 data.items 映射成搜索结果行。
@@ -62,6 +123,21 @@ pub fn map_search_items(v: &Value) -> Vec<SearchRow> {
             .and_then(|l| l.as_array())
             .map(|a| a.len())
             .unwrap_or(0);
+        let publish_time = normalize_timestamp_ms(num_of(card.get("time")));
+        let mut publish_time_text = text_of(card.get("time_text"));
+        if publish_time_text.is_empty()
+            && let Some(corner) = card.get("corner_tag_info").and_then(Value::as_array)
+        {
+            publish_time_text = corner
+                .iter()
+                .find(|c| c.get("type").and_then(Value::as_str) == Some("publish_time"))
+                .and_then(|c| c.get("text"))
+                .map(|t| text_of(Some(t)))
+                .unwrap_or_default();
+        }
+        if publish_time_text.is_empty() && publish_time > 0 {
+            publish_time_text = format_ms_ymd(publish_time);
+        }
         out.push(SearchRow {
             id: text_of(row_obj.get("id")),
             share: text_of(row_obj.get("xsec_token")),
@@ -75,6 +151,26 @@ pub fn map_search_items(v: &Value) -> Vec<SearchRow> {
             collected: num_of(info.and_then(|i| i.get("collected_count"))),
             comments: num_of(info.and_then(|i| i.get("comment_count"))),
             images,
+            user_id: user
+                .and_then(|u| u.get("user_id"))
+                .map(|x| text_of(Some(x)))
+                .unwrap_or_default(),
+            author_token: user
+                .and_then(|u| u.get("xsec_token"))
+                .map(|x| text_of(Some(x)))
+                .unwrap_or_default(),
+            shared: info
+                .and_then(|i| i.get("shared_count"))
+                .map(|v| match v {
+                    Value::String(s) => num_str(s),
+                    other => num_str(&other.to_string()),
+                })
+                .unwrap_or(0),
+            desc: text_of(card.get("desc")).chars().take(120).collect(),
+            publish_time,
+            publish_time_text,
+            cover: search_card_cover(card),
+            source_keyword: String::new(),
         });
     }
     out
@@ -215,18 +311,31 @@ pub struct SearchPagesOutcome {
     pub last_page_explicit_empty: bool,
     /// 出现过「原始页非空但过滤后为空」（非笔记卡片）的页。
     pub saw_non_note_or_empty_items: bool,
+    /// 最近一次业务页响应的 `data.has_more` 是否明确为 false/0/"false"/"0"
+    ///（区分「显式结束标记」与「items 空但 has_more=true 未确认空包」，Task 6 零结果三分支用）。
+    pub last_page_has_more_explicit_false: bool,
+    /// 搜索过程中是否出现过至少 1 条通过 `is_valid_note_search_item` 的有效笔记卡片
+    ///（即使后来被 `--min-likes` / `--exclude` 本地过滤筛光，该标志仍为 true，供 `filtered_empty` 判定）。
+    pub saw_note_candidates: bool,
 }
 
 /// 读 `SearchRow` 的 `user_id`。
-///
-/// 当前 `SearchRow` 还没有 `user_id` 字段（Task 6 才加），这里统一走序列化反射，
-/// 让 [`crate::search_extra::author_group_key`] 的 `u:` 分支在 Task 6 落地后自动生效；
-/// 届时只需把本函数体换成直接读 `row.user_id`，不必动 `author_group_key` 与任何测试。
 pub(crate) fn row_user_id(row: &SearchRow) -> Option<String> {
-    serde_json::to_value(row)
-        .ok()
-        .and_then(|v| v.get("user_id").and_then(|x| x.as_str()).map(str::to_string))
-        .filter(|s| !s.is_empty())
+    if row.user_id.is_empty() {
+        None
+    } else {
+        Some(row.user_id.clone())
+    }
+}
+
+/// `data.has_more` 是否明确为 false/0/"false"/"0"。
+fn is_has_more_explicit_false(v: &Value) -> bool {
+    match v.get("data").and_then(|d| d.get("has_more")) {
+        Some(Value::Bool(b)) => !*b,
+        Some(Value::Number(n)) => n.as_i64() == Some(0),
+        Some(Value::String(s)) => matches!(s.as_str(), "false" | "0"),
+        _ => false,
+    }
 }
 
 /// 取 `data.items` 里通过 [`is_valid_note_search_item`] 的原始卡片（不做 `SearchRow` 映射）。
@@ -353,8 +462,12 @@ pub async fn search_notes_with_opts(
         let first_page = out.pages_fetched == 0;
         out.pages_fetched += 1;
         has_more = more;
+        out.last_page_has_more_explicit_false = is_has_more_explicit_false(&v);
         let raw_len = parse_search_raw_count(&v);
         let raw_items = filtered_items(&v);
+        if !raw_items.is_empty() {
+            out.saw_note_candidates = true;
+        }
         prev_raw_non_empty = raw_len > 0;
         // I1 / fix round 2：只有 `data.items` **确实是数组**且长度为 0 才算「显式空页」（真零结果信号）。
         //

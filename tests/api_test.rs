@@ -122,6 +122,102 @@ fn map_search_items_two_rows() {
 }
 
 #[test]
+fn search_row_default_leaves_original_nine_fields_empty() {
+    let r = xhs_cli::api::SearchRow::default();
+    assert_eq!(r.id, "");
+    assert_eq!(r.share, "");
+    assert_eq!(r.title, "");
+    assert_eq!(r.user, "");
+    assert_eq!(r.r#type, "");
+    assert_eq!(r.liked, 0);
+    assert_eq!(r.collected, 0);
+    assert_eq!(r.comments, 0);
+    assert_eq!(r.images, 0);
+    assert_eq!(r.user_id, "");
+    assert_eq!(r.author_token, "");
+    assert_eq!(r.shared, 0);
+    assert_eq!(r.desc, "");
+    assert_eq!(r.publish_time, 0);
+    assert_eq!(r.publish_time_text, "");
+    assert_eq!(r.cover, "");
+    assert_eq!(r.source_keyword, "");
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"id":"","share":"","title":"","user":"","type":"","liked":0,"collected":0,"comments":0,"images":0}"#
+    );
+}
+
+#[test]
+fn map_search_items_maps_extended_eight_fields() {
+    let v = serde_json::json!({
+        "data": {
+            "items": [
+                {
+                    "id": "n1",
+                    "xsec_token": "tok1",
+                    "note_card": {
+                        "display_title": "标题",
+                        "type": "normal",
+                        "desc": "摘要正文",
+                        "time": 1700000000,
+                        "user": {"nickname": "作者", "user_id": "u-123", "xsec_token": "utok-123"},
+                        "interact_info": {"liked_count": "10", "shared_count": "42"},
+                        "image_list": [{"url_default": "https://img.example/1.jpg"}]
+                    }
+                },
+                {
+                    "id": "n2",
+                    "xsec_token": "tok2",
+                    "note_card": {
+                        "display_title": "标题2",
+                        "time": 1700000000123_i64,
+                        "time_text": "2023-11-14",
+                        "user": {"user_id": "u-2"},
+                        "interact_info": {"shared_count": 7},
+                        "cover": {"url_default": "http://img.example/cover.jpg"}
+                    }
+                }
+            ]
+        }
+    });
+    let rows = map_search_items(&v);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].user_id, "u-123");
+    assert_eq!(rows[0].author_token, "utok-123");
+    assert_eq!(rows[0].shared, 42);
+    assert_eq!(rows[0].desc, "摘要正文");
+    assert_eq!(rows[0].publish_time, 1_700_000_000_000);
+    assert!(!rows[0].publish_time_text.is_empty(), "缺失 time_text 时须按 publish_time 格式化");
+    assert_eq!(rows[0].cover, "https://img.example/1.jpg");
+    assert_eq!(rows[0].source_keyword, "", "map_search_items 不臆造来源关键词，由调用方填");
+    assert_eq!(rows[1].publish_time, 1_700_000_000_123);
+    assert_eq!(rows[1].publish_time_text, "2023-11-14");
+    assert_eq!(rows[1].cover, "https://img.example/cover.jpg");
+    assert_eq!(rows[1].shared, 7);
+}
+
+#[test]
+fn search_row_empty_extended_fields_keep_legacy_nine_key_json() {
+    let row = xhs_cli::api::SearchRow {
+        id: "abc".to_string(),
+        share: "tk".to_string(),
+        title: "T".to_string(),
+        user: "U".to_string(),
+        r#type: "normal".to_string(),
+        liked: 1,
+        collected: 2,
+        comments: 3,
+        images: 4,
+        ..Default::default()
+    };
+    assert_eq!(
+        serde_json::to_string(&row).unwrap(),
+        r#"{"id":"abc","share":"tk","title":"T","user":"U","type":"normal","liked":1,"collected":2,"comments":3,"images":4}"#
+    );
+}
+
+#[test]
 fn map_search_items_missing_fields_default() {
     let v = serde_json::json!({
         "success": true,

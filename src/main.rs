@@ -1,5 +1,6 @@
 use xhs_cli::cli::{
-    FetchNoteOptions, cmd_check, cmd_fetch_note, cmd_fetch_with_opts, cmd_search, selftest,
+    FetchNoteOptions, SearchCommandOpts, cmd_check, cmd_fetch_note, cmd_fetch_with_opts,
+    cmd_search_with_opts, selftest,
 };
 use xhs_cli::cli_args::{ParsedArgs, parse_args};
 use xhs_cli::interact_api::{comment_payload, comment_like_payload, delete_comment_payload, exec_write_post, note_fav_payload, note_like_payload};
@@ -57,32 +58,112 @@ async fn main() {
 }
 
 async fn cmd_search_args(env: Option<&str>, rest: &[String]) -> i32 {
-    let Some(p) = parse_or_report(rest, &xhs_cli::cli_args::SEARCH_SPEC, false) else { return 2; };
-    // Spec §21 参数语义层：build_session 之前的 0 网络纯函数校验（未接线 flag 与跨参数互斥）。
-    // 必须接线：SEARCH_SPEC 扩写后 --quality/--fields/--max-per-author/--unique-authors 已能通过
-    // parse_args，不校验就会被静默忽略（违反 Ruling-6「绝不静默忽略」）。
+    let json_flag = rest.iter().any(|a| a == "--json" || a == "--compact");
+    let Some(p) = parse_or_report(rest, &xhs_cli::cli_args::SEARCH_SPEC, json_flag) else { return 2; };
     if let Err(e) = xhs_cli::semantic_args::validate_semantic_args("search", &p) {
-        eprintln!("{e}");
+        if json_flag {
+            emit_json(&serde_json::json!({"ok": false, "msg": e}));
+        } else {
+            eprintln!("{e}");
+        }
         return 2;
     }
-    // Spec §73.2 强制预检：--location city/nearby 缺经纬度等组合在此退 2，0 网络。
-    // opts 由 Task 5 的 search_notes_with_opts 消费，本批仅校验不改 cmd_search 签名。
-    if let Err(e) = xhs_cli::search_extra::parse_search_filters(&p) {
-        eprintln!("{e}");
-        return 2;
-    }
-    let Some(keyword) = p.positionals.first().filter(|s| !s.is_empty()) else {
-        eprintln!("用法: xhs-cli search \"<关键词>\" [条数]");
-        return 2;
+    let filters = match xhs_cli::search_extra::parse_search_filters(&p) {
+        Ok(f) => f,
+        Err(e) => {
+            if json_flag {
+                emit_json(&serde_json::json!({"ok": false, "msg": e}));
+            } else {
+                eprintln!("{e}");
+            }
+            return 2;
+        }
     };
+
+    let mut raw_keywords: Vec<String> = Vec::new();
+    if let Some(first) = p.positionals.first().filter(|s| !s.trim().is_empty()) {
+        raw_keywords.push(first.clone());
+    }
+    for kw in p.values_of("keyword") {
+        if !kw.trim().is_empty() {
+            raw_keywords.push(kw.clone());
+        }
+    }
+    if raw_keywords.is_empty() {
+        let msg = "用法: xhs-cli search \"<关键词>\" [条数]（或 --keyword 词1 --keyword 词2）";
+        if json_flag {
+            emit_json(&serde_json::json!({"ok": false, "msg": msg}));
+        } else {
+            eprintln!("{msg}");
+        }
+        return 2;
+    }
+
     let count = match p.positionals.get(1) {
         Some(raw) => match raw.parse::<usize>() {
-            Ok(n) => n,
-            Err(_) => { eprintln!("条数必须是非负整数，收到: {raw}"); return 2; }
+            Ok(n) if n <= 200 => n,
+            Ok(n) => {
+                let msg = format!("条数必须在 0..=200 之间，收到: {n}");
+                if json_flag {
+                    emit_json(&serde_json::json!({"ok": false, "msg": msg}));
+                } else {
+                    eprintln!("{msg}");
+                }
+                return 2;
+            }
+            Err(_) => {
+                if json_flag {
+                    emit_json(&serde_json::json!({"ok": false, "msg": format!("条数必须是非负整数，收到: {raw}")}));
+                } else {
+                    eprintln!("条数必须是非负整数，收到: {raw}");
+                    eprintln!("多余位置参数 \"{raw}\"：多词关键词请加英文双引号（如 xhs-cli search \"咖啡 手冲\"），如需搜多个独立关键词请用 --keyword 词1 --keyword 词2");
+                }
+                return 2;
+            }
         },
         None => 20,
     };
-    cmd_search(env, keyword, count).await
+
+    // 本地筛选参数（--min-likes / --exclude）：全部 0 网络预检。
+    let mut min_likes: Option<i64> = None;
+    if let Some(raw) = p.value("min-likes") {
+        let n = xhs_cli::api::num_str(raw);
+        let trimmed = raw.trim();
+        if n < 0 || !(trimmed.chars().next().is_some_and(|c| c.is_ascii_digit())) {
+            let msg = format!("--min-likes 必须是非负整数，收到: {raw}");
+            if json_flag {
+                emit_json(&serde_json::json!({"ok": false, "msg": msg}));
+            } else {
+                eprintln!("{msg}");
+            }
+            return 2;
+        }
+        min_likes = Some(n);
+    }
+    let mut exclude: Vec<String> = Vec::new();
+    for item in p.values_of("exclude") {
+        for part in item.split(',') {
+            let t = part.trim();
+            if !t.is_empty() && !exclude.iter().any(|e| e == t) {
+                exclude.push(t.to_string());
+            }
+        }
+    }
+
+    cmd_search_with_opts(
+        env,
+        SearchCommandOpts {
+            keywords: raw_keywords,
+            count,
+            filters,
+            local: xhs_cli::search_extra::LocalFilterOpts { min_likes, exclude },
+            format: p.value("format").map(str::to_string),
+            json: p.flag("json"),
+            compact: p.flag("compact"),
+            out: p.value("out").map(str::to_string),
+        },
+    )
+    .await
 }
 
 async fn cmd_fetch_unified(env: Option<&str>, rest: &[String]) -> i32 {

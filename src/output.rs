@@ -1,6 +1,7 @@
 //! 与 xhs-fetch.cjs 一致的纯输出函数（清单行、Markdown、目录名、picks 解析）。
 
 use chrono::{DateTime, Local};
+use std::path::Path;
 
 use crate::api::{Comment, Note, SearchRow};
 
@@ -141,4 +142,66 @@ fn parse_int_prefix(s: &str) -> Option<i64> {
 /// 所有提示信息一律走 `eprintln!` 写 stderr。
 pub fn emit_stdout(line: &str) {
     println!("{line}");
+}
+
+/// 搜索结果 CSV 表头（顺序定稿，与 `feeds.csv` 12 列一一对应）。
+pub const SEARCH_CSV_HEADER: &str =
+    "rank,title,author,id,user_id,type,liked,collected,shared,comments,publish_time_text,url";
+
+/// 把搜索结果序列化为带 UTF-8 BOM（`U+FEFF`）的 CSV 文本。
+///
+/// 字符串列一律过 `csv_escape_cell(s, false)` 防公式注入；数值列 `is_numeric=true` 保持纯十进制。
+/// 本函数只生成 CSV 展示副本，绝不修改输入 `rows` 里的原始字符串。
+pub fn search_rows_to_csv(rows: &[SearchRow]) -> String {
+    let mut out = String::from("\u{FEFF}");
+    out.push_str(SEARCH_CSV_HEADER);
+    for (idx, row) in rows.iter().enumerate() {
+        let url = url_of(&row.id, &row.share);
+        let cells = [
+            crate::csv_safe::csv_escape_cell(&(idx + 1).to_string(), true),
+            crate::csv_safe::csv_escape_cell(&row.title, false),
+            crate::csv_safe::csv_escape_cell(&row.user, false),
+            crate::csv_safe::csv_escape_cell(&row.id, false),
+            crate::csv_safe::csv_escape_cell(&row.user_id, false),
+            crate::csv_safe::csv_escape_cell(&row.r#type, false),
+            crate::csv_safe::csv_escape_cell(&row.liked.to_string(), true),
+            crate::csv_safe::csv_escape_cell(&row.collected.to_string(), true),
+            crate::csv_safe::csv_escape_cell(&row.shared.to_string(), true),
+            crate::csv_safe::csv_escape_cell(&row.comments.to_string(), true),
+            crate::csv_safe::csv_escape_cell(&row.publish_time_text, false),
+            crate::csv_safe::csv_escape_cell(&url, false),
+        ];
+        out.push('\n');
+        out.push_str(&cells.join(","));
+    }
+    out.push('\n');
+    out
+}
+
+/// 把搜索结果序列化为 JSONL（每行一个完整 `SearchRow` JSON，末尾带换行）。
+pub fn search_rows_to_jsonl(rows: &[SearchRow]) -> Result<String, String> {
+    let mut lines = Vec::with_capacity(rows.len());
+    for row in rows {
+        lines.push(serde_json::to_string(row).map_err(|e| format!("序列化 JSONL 行失败: {e}"))?);
+    }
+    if lines.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!("{}\n", lines.join("\n")))
+    }
+}
+
+/// 写 `feeds.csv`（带 UTF-8 BOM）。
+pub fn write_search_csv(dir: &Path, rows: &[SearchRow]) -> Result<std::path::PathBuf, String> {
+    let path = dir.join("feeds.csv");
+    std::fs::write(&path, search_rows_to_csv(rows)).map_err(|e| format!("写 {} 失败: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// 写 `feeds.jsonl`。
+pub fn write_search_jsonl(dir: &Path, rows: &[SearchRow]) -> Result<std::path::PathBuf, String> {
+    let text = search_rows_to_jsonl(rows)?;
+    let path = dir.join("feeds.jsonl");
+    std::fs::write(&path, text).map_err(|e| format!("写 {} 失败: {e}", path.display()))?;
+    Ok(path)
 }
