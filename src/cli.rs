@@ -649,6 +649,157 @@ pub async fn cmd_search(env: Option<&str>, keyword: &str, count: usize) -> i32 {
     .await
 }
 
+/// 关键词清洗 + URL 误输/50 字上限校验（在 build_session 前执行，失败退 2 且 0 网络）。
+fn precheck_readonly_keyword(keyword: &str, json: bool) -> Result<String, i32> {
+    match crate::search_extra::clean_and_validate_keywords(&[keyword.to_string()]) {
+        Ok((cleaned_list, warnings)) => {
+            let cleaned = cleaned_list.into_iter().next().unwrap_or_default();
+            if cleaned.trim().is_empty() {
+                let msg = "关键词不能为空".to_string();
+                if json {
+                    emit_stdout(&serde_json::json!({"ok": false, "error": msg, "msg": msg}).to_string());
+                }
+                eprintln!("{msg}");
+                return Err(2);
+            }
+            for w in warnings {
+                eprintln!("警告: {w}");
+            }
+            Ok(cleaned)
+        }
+        Err(msg) => {
+            if json {
+                emit_stdout(&serde_json::json!({"ok": false, "error": msg, "msg": msg}).to_string());
+            }
+            eprintln!("{msg}");
+            Err(2)
+        }
+    }
+}
+
+fn report_readonly_error(e: &crate::error::ApiError, json: bool) -> i32 {
+    let code = crate::error::exit_code_of(e);
+    if json {
+        emit_stdout(&serde_json::json!({"ok": false, "error": e.message, "msg": e.message}).to_string());
+    }
+    eprintln!("{}", e.message);
+    code
+}
+
+fn extract_suggests(v: &serde_json::Value) -> Vec<String> {
+    let data = v.get("data");
+    let arr = data.and_then(|d| d.get("sug_items")).and_then(|x| x.as_array())
+        .or_else(|| data.and_then(|d| d.get("sugs")).and_then(|x| x.as_array()))
+        .or_else(|| data.and_then(|d| d.get("items")).and_then(|x| x.as_array()));
+    let Some(arr) = arr else { return Vec::new() };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in arr {
+        let text = match item {
+            serde_json::Value::String(s) => s.trim().to_string(),
+            serde_json::Value::Object(_) => item.get("text").or_else(|| item.get("name"))
+                .and_then(|t| t.as_str()).map(str::trim).unwrap_or("").to_string(),
+            _ => String::new(),
+        };
+        if !text.is_empty() && seen.insert(text.clone()) {
+            out.push(text);
+        }
+    }
+    out
+}
+
+/// suggests <关键词> [--json]：GET /api/sns/web/v1/sug/recommend，不强求 web_session 登录态。
+/// 空列表退 0；参数错误退 2；LoginExpired 退 3；风控退 5；其它失败退 1。
+pub async fn cmd_suggests(env: Option<&str>, keyword: &str, json: bool) -> i32 {
+    let cleaned = match precheck_readonly_keyword(keyword, json) {
+        Ok(k) => k,
+        Err(code) => return code,
+    };
+    let mut session = match build_session(env) {
+        Ok(s) => s,
+        Err(msg) => {
+            if json {
+                emit_stdout(&serde_json::json!({"ok": false, "error": msg, "msg": msg}).to_string());
+            }
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+    let qs = crate::api::urlencode(&[("keyword", cleaned.as_str())]);
+    let api = format!("/api/sns/web/v1/sug/recommend?{qs}");
+    match crate::http::get_api_typed(&mut session, &api).await {
+        Ok(v) => {
+            let items = extract_suggests(&v);
+            if json {
+                emit_stdout(&serde_json::json!({"ok": true, "keyword": cleaned, "count": items.len(), "items": items}).to_string());
+            } else {
+                for item in &items {
+                    println!("{item}");
+                }
+                if items.is_empty() {
+                    eprintln!("未找到联想词建议");
+                }
+            }
+            0
+        }
+        Err(e) => report_readonly_error(&e, json),
+    }
+}
+
+/// topics <关键词> [--json]：POST /web_api/sns/v1/search/topic，只发 1 个业务请求（不调 bootstrap_typed）。
+/// 空列表退 0；参数错误退 2；LoginExpired 退 3；风控退 5；其它失败退 1。
+pub async fn cmd_topics(env: Option<&str>, keyword: &str, json: bool) -> i32 {
+    let cleaned = match precheck_readonly_keyword(keyword, json) {
+        Ok(k) => k,
+        Err(code) => return code,
+    };
+    let mut session = match build_session(env) {
+        Ok(s) => s,
+        Err(msg) => {
+            if json {
+                emit_stdout(&serde_json::json!({"ok": false, "error": msg, "msg": msg}).to_string());
+            }
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+    let body = serde_json::json!({
+        "keyword": cleaned,
+        "suggest_topic_request": { "title": "", "desc": format!("#{cleaned}") },
+        "page": { "page_size": 20, "page": 1 }
+    });
+    match crate::http::post_api_typed(&mut session, "/web_api/sns/v1/search/topic", &body.to_string()).await {
+        Ok(v) => {
+            let topics = crate::creator::map_topic_candidates(&v);
+            if json {
+                let items: Vec<serde_json::Value> = topics.iter().map(|t| {
+                    let mut item = crate::creator::topic_entity_json(t);
+                    if t.view_num != 0 {
+                        item["view_num"] = serde_json::json!(t.view_num);
+                    }
+                    item
+                }).collect();
+                emit_stdout(&serde_json::json!({
+                    "ok": true,
+                    "keyword": cleaned,
+                    "source": "creator_topic_search",
+                    "count": items.len(),
+                    "items": items,
+                    "msg": "查询完成（结果为平台话题候选）"
+                }).to_string());
+            } else if topics.is_empty() {
+                println!("未找到匹配的平台话题候选（可缩短关键词重试，或直接用 search 搜索相关笔记）");
+            } else {
+                for (i, t) in topics.iter().enumerate() {
+                    println!("{}. {} (id: {})", i + 1, t.name, t.id);
+                }
+            }
+            0
+        }
+        Err(e) => report_readonly_error(&e, json),
+    }
+}
+
 fn build_image_client() -> Result<wreq::Client, String> {
     wreq::Client::builder()
         .emulation(wreq_util::Emulation::Chrome149)

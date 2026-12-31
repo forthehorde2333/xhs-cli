@@ -15,6 +15,8 @@ async fn main() {
     let code = match argv.first().map(String::as_str) {
         Some("--selftest") => selftest(),
         Some("search") => cmd_search_args(env.as_deref(), rest).await,
+        Some("suggests") => cmd_suggests_args(env.as_deref(), rest).await,
+        Some("topics") => cmd_topics_args(env.as_deref(), rest).await,
         Some("fetch") => cmd_fetch_unified(env.as_deref(), rest).await,
         Some("doctor") => cmd_doctor_args(env.as_deref(), rest).await,
         Some("mcp") => cmd_mcp_args(env.as_deref(), rest).await,
@@ -36,6 +38,8 @@ async fn main() {
         _ => {
             println!("用法:");
             println!("  xhs-cli.exe search \"<关键词>\" [条数]");
+            println!("  xhs-cli.exe suggests \"<关键词>\" [--json]");
+            println!("  xhs-cli.exe topics \"<关键词>\" [--json]");
             println!("  xhs-cli.exe fetch <目录> --picks 1,3,5");
             println!("  xhs-cli.exe fetch --note <URL或note_id> [--note ...] [--token T] [--comments] [--images] [--out 目录]");
             println!("  xhs-cli.exe login send <手机号>");
@@ -363,6 +367,42 @@ fn emit_json(value: &serde_json::Value) {
 }
 
 /// 解析子命令参数；失败时按各命令既有口径输出错误（stderr 文本或单行 JSON）并返回 `None`。
+async fn cmd_suggests_args(env: Option<&str>, rest: &[String]) -> i32 {
+    let json_flag = rest.iter().any(|a| a == "--json");
+    let Some(p) = parse_or_report(rest, &xhs_cli::cli_args::SUGGESTS_SPEC, false) else { return 2; };
+    if let Err(e) = xhs_cli::semantic_args::validate_semantic_args("suggests", &p) {
+        eprintln!("{e}");
+        return 2;
+    }
+    if p.positionals.len() != 1 {
+        let msg = "用法: xhs-cli suggests \"<关键词>\" [--json]（需要且仅需要 1 个位置参数）";
+        if json_flag {
+            emit_json(&serde_json::json!({"ok": false, "error": msg, "msg": msg}));
+        }
+        eprintln!("{msg}");
+        return 2;
+    }
+    xhs_cli::cli::cmd_suggests(env, &p.positionals[0], p.flag("json")).await
+}
+
+async fn cmd_topics_args(env: Option<&str>, rest: &[String]) -> i32 {
+    let json_flag = rest.iter().any(|a| a == "--json");
+    let Some(p) = parse_or_report(rest, &xhs_cli::cli_args::TOPICS_SPEC, false) else { return 2; };
+    if let Err(e) = xhs_cli::semantic_args::validate_semantic_args("topics", &p) {
+        eprintln!("{e}");
+        return 2;
+    }
+    if p.positionals.len() != 1 {
+        let msg = "用法: xhs-cli topics \"<关键词>\" [--json]（需要且仅需要 1 个位置参数）";
+        if json_flag {
+            emit_json(&serde_json::json!({"ok": false, "error": msg, "msg": msg}));
+        }
+        eprintln!("{msg}");
+        return 2;
+    }
+    xhs_cli::cli::cmd_topics(env, &p.positionals[0], p.flag("json")).await
+}
+
 fn parse_or_report(rest: &[String], spec: &xhs_cli::cli_args::CommandSpec, json_err: bool) -> Option<ParsedArgs> {
     match parse_args(rest, spec) {
         Ok(p) => Some(p),

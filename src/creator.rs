@@ -184,11 +184,14 @@ pub struct UploadedImage {
     pub file_size: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct TopicInfo {
     pub id: String,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+    #[serde(default, skip_serializing_if = "crate::api::is_zero_i64")]
+    pub view_num: i64,
 }
 
 /// 话题实体 JSON：最小形态 {id, name, type:"topic"}，link 非空时附带。
@@ -386,21 +389,21 @@ pub async fn search_topic_name(session: &mut crate::session::Session, keyword: &
                 _ => None,
             })
             .filter(|s| !s.is_empty())?;
+        // Ruling-8：严禁用 keyword 回填 name，服务端未返回非空 name 直接跳过该条目
         let name = item
             .get("name")
             .or_else(|| item.get("topic_name"))
             .and_then(|s| s.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(keyword)
-            .to_string();
+            .map(str::to_string)?;
         let link = item
             .get("link")
             .and_then(|s| s.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        Some(TopicInfo { id, name, link })
+        Some(TopicInfo { id, name, link, view_num: 0 })
     };
     // 精确匹配 name == keyword 优先于第一条（对齐上游 select_topic）
     let exact = arr.iter().filter_map(parse).find(|t| t.name == keyword.trim());
@@ -408,6 +411,52 @@ pub async fn search_topic_name(session: &mut crate::session::Session, keyword: &
         return Ok(exact);
     }
     Ok(arr.iter().filter_map(parse).next())
+}
+
+/// 话题候选独立映射（Ruling-8，不复用 search_topic_name 闭包）：
+/// 只读 data.topic_info_dtos；id（id/topic_id，字符串或数字）与 name（name/topic_name）trim 后非空才保留；
+/// 按 id 去重保首次顺序并最多截断 20 条；绝不回填 keyword 伪造 name。
+pub fn map_topic_candidates(v: &Value) -> Vec<TopicInfo> {
+    let Some(arr) = v.pointer("/data/topic_info_dtos").and_then(|a| a.as_array()) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in arr {
+        let id = item
+            .get("id")
+            .or_else(|| item.get("topic_id"))
+            .and_then(|x| match x {
+                Value::String(s) => Some(s.trim().to_string()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .filter(|s| !s.is_empty());
+        let Some(id) = id else { continue };
+        let name = item
+            .get("name")
+            .or_else(|| item.get("topic_name"))
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let Some(name) = name else { continue };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let link = item
+            .get("link")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let view_num = item.get("view_num").map(crate::api::num).unwrap_or(0).max(0);
+        out.push(TopicInfo { id, name, link, view_num });
+        if out.len() >= 20 {
+            break;
+        }
+    }
+    out
 }
 
 pub async fn post_note_typed(
