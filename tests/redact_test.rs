@@ -162,10 +162,10 @@ fn sample_redact_comment() -> Comment {
     Comment {
         content: "评论".into(), likes: 1, ip: "北京".into(), user: "昵称保留".into(),
         sub: vec![
-            SubComment { content: "子1".into(), likes: 0, user: "子A".into(), id: "s1".into(), user_id: "uid-sub-1".into(), reply_to_id: "r1".into(), reply_to_user: "回复对象".into() },
-            SubComment { content: "子2".into(), likes: 0, user: "子B".into(), id: "s2".into(), user_id: String::new(), reply_to_id: String::new(), reply_to_user: String::new() },
+            SubComment { content: "子1".into(), likes: 0, user: "子A".into(), id: "s1".into(), user_id: "uid-sub-1".into(), reply_to_id: "r1".into(), reply_to_user: "回复对象".into(), images: Vec::new() },
+            SubComment { content: "子2".into(), likes: 0, user: "子B".into(), id: "s2".into(), user_id: String::new(), reply_to_id: String::new(), reply_to_user: String::new(), images: Vec::new() },
         ],
-        id: "c1".into(), user_id: "uid-user-abc".into(), create_time_ms: 0, is_top: false,
+        id: "c1".into(), user_id: "uid-user-abc".into(), create_time_ms: 0, is_top: false, images: Vec::new(),
     }
 }
 

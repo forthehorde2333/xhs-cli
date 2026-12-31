@@ -761,9 +761,9 @@ fn w6_comment() -> xhs_cli::api::Comment {
         content: "评论内容".into(), likes: 2, ip: "上海".into(), user: "评论者".into(),
         sub: vec![xhs_cli::api::SubComment {
             content: "子评论".into(), likes: 0, user: "子评论者".into(), id: "s1".into(),
-            user_id: "user-sub-123".into(), reply_to_id: String::new(), reply_to_user: String::new(),
+            user_id: "user-sub-123".into(), reply_to_id: String::new(), reply_to_user: String::new(), images: Vec::new(),
         }],
-        id: "c1".into(), user_id: "user-root-456".into(), create_time_ms: 0, is_top: false,
+        id: "c1".into(), user_id: "user-root-456".into(), create_time_ms: 1700000000000, is_top: true, images: Vec::new(),
     }
 }
 

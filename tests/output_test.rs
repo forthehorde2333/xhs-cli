@@ -187,11 +187,13 @@ fn note_to_markdown_output_unchanged_with_new_comment_fields() {
             user_id: "ub".to_string(),
             reply_to_id: "c0".to_string(),
             reply_to_user: "被回复者".to_string(),
+            images: Vec::new(),
         }],
         id: "c1".to_string(),
         user_id: "ua".to_string(),
         create_time_ms: 1_718_000_000_000,
         is_top: true,
+        images: Vec::new(),
     }];
     let md = note_to_markdown(
         &sample_note(),

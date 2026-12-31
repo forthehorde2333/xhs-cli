@@ -619,6 +619,124 @@ fn comment_maps_id_user_id_create_time_and_is_top() {
     );
 }
 
+
+
+#[test]
+fn comment_extract_images_priority_camelcase_and_normalization() {
+    use xhs_cli::api::comment::extract_comment_image_urls;
+    // images 非空时优先于 pictures，http:// 归一为 https://，去重且跳过非法元素
+    let v = serde_json::json!({
+        "images": ["http://sns-img.example.com/a.jpg", "https://sns-img.example.com/a.jpg", "ftp://bad/x", "", 42, null, "  https://sns-img.example.com/b.jpg  "],
+        "pictures": ["https://sns-img.example.com/ignored.jpg"]
+    });
+    assert_eq!(
+        extract_comment_image_urls(&v),
+        vec![
+            "https://sns-img.example.com/a.jpg".to_string(),
+            "https://sns-img.example.com/b.jpg".to_string(),
+        ]
+    );
+    // images 为空数组时回退非空 pictures
+    let fallback = serde_json::json!({
+        "images": [],
+        "pictures": ["http://sns-img.example.com/p1.webp"]
+    });
+    assert_eq!(
+        extract_comment_image_urls(&fallback),
+        vec!["https://sns-img.example.com/p1.webp".to_string()]
+    );
+    // 两者均空或缺失 → 空 Vec
+    assert!(extract_comment_image_urls(&serde_json::json!({"images": [], "pictures": []})).is_empty());
+    assert!(extract_comment_image_urls(&serde_json::json!({})).is_empty());
+}
+
+#[test]
+fn comment_extract_images_info_list_scene_priority_and_camel_keys() {
+    use xhs_cli::api::comment::extract_comment_image_urls;
+    // info_list 中 WB_DFT 优先于 WB_PRV 与数组顺序
+    let v = serde_json::json!({
+        "images": [{
+            "info_list": [
+                {"image_scene": "WB_PRV", "url": "http://img.example.com/prv.jpg"},
+                {"image_scene": "WB_DFT", "url": "http://img.example.com/dft.jpg"}
+            ],
+            "url": "http://img.example.com/fallback.jpg"
+        }]
+    });
+    assert_eq!(
+        extract_comment_image_urls(&v),
+        vec!["https://img.example.com/dft.jpg".to_string()]
+    );
+    // WB_DFT url 非法时继续 WB_PRV，再不行取首个有效 url
+    let v2 = serde_json::json!({
+        "images": [{
+            "info_list": [
+                {"image_scene": "WB_PRV", "url": "https://img.example.com/prv2.jpg"},
+                {"image_scene": "WB_DFT", "url": "not-a-url"}
+            ]
+        }]
+    });
+    assert_eq!(
+        extract_comment_image_urls(&v2),
+        vec!["https://img.example.com/prv2.jpg".to_string()]
+    );
+    // 驼峰 infoList / imageScene / urlDefault 兼容，以及回退字段优先级 urlDefault > url
+    let camel = serde_json::json!({
+        "pictures": [
+            {
+                "infoList": [
+                    {"imageScene": "WB_PRV", "url": "https://img.example.com/cprv.jpg"},
+                    {"imageScene": "WB_DFT", "url": "https://img.example.com/cdft.jpg"}
+                ],
+                "urlDefault": "https://img.example.com/should-not-win.jpg"
+            },
+            {"urlDefault": "http://img.example.com/ud.jpg", "url": "http://img.example.com/u.jpg"},
+            {"urlPre": "http://img.example.com/up.jpg"},
+            {"url": ""}
+        ]
+    });
+    assert_eq!(
+        extract_comment_image_urls(&camel),
+        vec![
+            "https://img.example.com/cdft.jpg".to_string(),
+            "https://img.example.com/ud.jpg".to_string(),
+            "https://img.example.com/up.jpg".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn map_comments_populates_images_and_skips_empty_key_on_serialize() {
+    let raw = serde_json::json!({
+        "data": {
+            "comments": [
+                {
+                    "id": "c1",
+                    "content": "带图评论",
+                    "like_count": 2,
+                    "user_info": {"nickname": "甲"},
+                    "images": [{"url_default": "http://sns-img.example.com/c1.jpg"}],
+                    "sub_comments": [
+                        {"content": "子带图", "like_count": 1, "user_info": {"nickname": "乙"}, "images": ["https://sns-img.example.com/s1.jpg"]},
+                        {"content": "子无图", "like_count": 0, "user_info": {"nickname": "丙"}}
+                    ]
+                },
+                {"id": "c2", "content": "无图", "like_count": 0, "user_info": {"nickname": "丁"}}
+            ]
+        }
+    });
+    let comments = map_comments(&raw);
+    assert_eq!(comments[0].images, vec!["https://sns-img.example.com/c1.jpg".to_string()]);
+    assert_eq!(comments[0].sub[0].images, vec!["https://sns-img.example.com/s1.jpg".to_string()]);
+    assert!(comments[0].sub[1].images.is_empty());
+    assert!(comments[1].images.is_empty());
+    let s0 = serde_json::to_string(&comments[0]).unwrap();
+    assert!(s0.contains(r#""images":["https://sns-img.example.com/c1.jpg"]"#), "{s0}");
+    assert!(s0.contains(r#""images":["https://sns-img.example.com/s1.jpg"]"#), "{s0}");
+    let s1 = serde_json::to_string(&comments[1]).unwrap();
+    assert!(!s1.contains("images"), "无图时序列化不得出现 images 键: {s1}");
+}
+
 fn one_comment(extra: serde_json::Value) -> Comment {
     let mut row = serde_json::json!({"id": "c1", "content": "正文", "like_count": 1});
     if let Some(obj) = row.as_object_mut() {

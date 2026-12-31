@@ -165,3 +165,72 @@ fn success_response_returns_value_and_not_business_error() {
     let v2 = classify_response(200, r#"{"code":0,"data":{}}"#, &[]).unwrap();
     assert!(v2.get("data").is_some());
 }
+
+
+#[test]
+fn business_msg_is_sanitized_against_osc_crlf_bidi_and_secret_leak() {
+    let body = serde_json::json!({
+        "success": false,
+        "code": 30001,
+        "msg": "操作失败\u{1b}]52;c;PAYLOAD\u{7}\r\n伪造行\u{202E}xsec_token=SECRETVALUE"
+    }).to_string();
+    let err = classify_response(200, &body, &[]).unwrap_err().to_string();
+    assert!(!err.contains('\u{1b}'), "不得含 ESC: {err:?}");
+    assert!(!err.contains('\r'), "不得含 \\r: {err:?}");
+    assert!(!err.contains('\u{202E}'), "不得含 Bidi 覆盖符: {err:?}");
+    assert!(!err.contains("SECRETVALUE"), "凭证值须脱敏: {err:?}");
+    assert!(err.contains("***"), "脱敏占位符应出现: {err:?}");
+    assert!(err.contains("操作失败"), "普通中文不得被破坏: {err:?}");
+}
+
+#[test]
+fn non_2xx_body_is_flattened_and_sanitized() {
+    let body = "{\"success\":false,\"token\":\"tok_secret_123\"}\r\n\u{1b}[31mFORGED\u{1b}[0m\u{202E}";
+    let err = classify_response(502, body, &[]).unwrap_err().to_string();
+    assert!(!err.contains('\u{1b}'), "非 2xx body 不得含 ESC: {err:?}");
+    assert!(!err.contains('\r') && !err.contains('\n'), "非 2xx body 不得含换行: {err:?}");
+    assert!(!err.contains('\u{202E}'), "非 2xx body 不得含 Bidi: {err:?}");
+    assert!(!err.contains("tok_secret_123"), "非 2xx body 不得泄露 token 值: {err:?}");
+    assert!(err.contains("HTTP 502"), "{err}");
+}
+
+#[test]
+fn control_only_msg_and_body_fall_back_to_fixed_nonempty_messages() {
+    let body = serde_json::json!({
+        "success": false,
+        "code": 30099,
+        "msg": "\u{1b}\u{202e}\r\n\t  \u{7}"
+    }).to_string();
+    let err = classify_response(200, &body, &[]).unwrap_err().to_string();
+    assert_eq!(err, "业务请求失败（code=30099）", "纯控制符 msg 应回退固定文案: {err:?}");
+
+    let err2 = classify_response(503, "\r\n\t\u{1b}", &[]).unwrap_err().to_string();
+    assert_eq!(err2, "HTTP 503 请求失败", "纯控制符 body 应回退固定文案: {err2:?}");
+}
+
+#[test]
+fn redaction_handles_unicode_emoji_and_mixed_forms_without_hanging() {
+    let body = serde_json::json!({
+        "success": false,
+        "code": 30002,
+        "msg": r#"中文测试🚀🎉 token=秘密值123&web_session="会话xyz" 结尾"a1":"cookie_abc" 尾部符号€"#
+    }).to_string();
+    let err = classify_response(200, &body, &[]).unwrap_err().to_string();
+    for secret in ["秘密值123", "会话xyz", "cookie_abc"] {
+        assert!(!err.contains(secret), "不得泄露 {secret}: {err}");
+    }
+    assert!(err.contains("中文测试🚀🎉"), "中文与 emoji 保留: {err}");
+    assert!(err.contains("***"), "含 *** 掩码: {err}");
+}
+
+#[test]
+fn header_value_with_control_chars_is_ignored() {
+    let headers = vec![
+        ("verifytype".to_string(), "1\r\nX-Inject: 1".to_string()),
+        ("verifyuuid".to_string(), "abc\u{1b}def".to_string()),
+    ];
+    let e = classify_response(461, "{}", &headers).unwrap_err();
+    assert_eq!(e.verify_type, None, "含 \\r\\n 的响应头不得读取");
+    assert_eq!(e.verify_uuid, None, "含 ESC 的响应头不得读取");
+}
+

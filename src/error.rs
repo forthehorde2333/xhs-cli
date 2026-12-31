@@ -37,10 +37,139 @@ fn header_lookup(headers: &[(String, String)], name: &str) -> Option<String> {
     headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.trim().to_string())
+        .map(|(_, v)| v)
+        .filter(|v| !v.chars().any(char::is_control))
+        .map(|v| v.trim().to_string())
         .filter(|s| !s.is_empty())
 }
 
+const SENSITIVE_KEYS: &[&str] = &[
+    "xsec_token",
+    "token",
+    "web_session",
+    "a1",
+    "sign",
+    "signature",
+    "verifyuuid",
+];
+
+fn is_sensitive_key(k: &str) -> bool {
+    SENSITIVE_KEYS.iter().any(|sk| sk.eq_ignore_ascii_case(k))
+}
+
+/// 将敏感键对应的 value 替换为 ***，保留键名与分隔符结构。
+fn redact_sensitive_values(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < n {
+        // 形式 1：带引号 JSON 键 "key" : "value" 或 "key": value
+        if chars[i] == '"' {
+            if let Some(close_rel) = chars[i + 1..].iter().position(|&c| c == '"') {
+                let close = i + 1 + close_rel;
+                let key: String = chars[i + 1..close].iter().collect();
+                if is_sensitive_key(&key) {
+                    let mut j = close + 1;
+                    while j < n && chars[j].is_whitespace() {
+                        j += 1;
+                    }
+                    if j < n && chars[j] == ':' {
+                        j += 1;
+                        while j < n && chars[j].is_whitespace() {
+                            j += 1;
+                        }
+                        if j < n && chars[j] == '"' {
+                            let mut k = j + 1;
+                            while k < n && chars[k] != '"' {
+                                k += 1;
+                            }
+                            if k < n {
+                                out.push_str(&format!("\"{key}\":\"***\""));
+                                i = k + 1;
+                                continue;
+                            }
+                        } else if j < n {
+                            let mut k = j;
+                            while k < n
+                                && chars[k] != ','
+                                && chars[k] != '}'
+                                && !chars[k].is_whitespace()
+                            {
+                                k += 1;
+                            }
+                            out.push_str(&format!("\"{key}\":***"));
+                            i = k.max(i + 1);
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        // 形式 2：裸键 key=value 或 key: value（仅当首字符是 ASCII 字母时进入扫描，否则必走兜底 +1）
+        let prev_ok = if i == 0 {
+            true
+        } else {
+            let p = chars[i - 1];
+            !(p.is_ascii_alphanumeric() || p == '_')
+        };
+        if prev_ok && chars[i].is_ascii_alphabetic() {
+            let start_idx = i;
+            let mut j = i + 1;
+            while j < n && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                j += 1;
+            }
+            let key: String = chars[start_idx..j].iter().collect();
+            if j < n && (chars[j] == '=' || chars[j] == ':') && is_sensitive_key(&key) {
+                let sep = chars[j];
+                j += 1;
+                let masked = if j < n && chars[j] == '"' {
+                    j += 1;
+                    while j < n && chars[j] != '"' {
+                        j += 1;
+                    }
+                    if j < n {
+                        j += 1;
+                    }
+                    format!("{key}{sep}\"***\"")
+                } else {
+                    while j < n {
+                        let c = chars[j];
+                        if c.is_whitespace()
+                            || c == '&'
+                            || c == ';'
+                            || c == ','
+                            || c == '}'
+                            || c == ')'
+                        {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    format!("{key}{sep}***")
+                };
+                out.push_str(&masked);
+                i = j.max(i + 1);
+                continue;
+            }
+            out.extend(chars[start_idx..j].iter());
+            i = j;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn sanitize_error_text(raw: &str) -> String {
+    let cleaned = crate::sanitize::sanitize_single_line(raw);
+    let trimmed = cleaned.trim();
+    redact_sensitive_values(trimmed).trim().to_string()
+}
 fn risk_err(msg: &str, headers: &[(String, String)]) -> ApiError {
     ApiError {
         kind: ErrorKind::RiskBlocked,
@@ -95,8 +224,9 @@ pub fn classify_response(status: u16, body: &str, headers: &[(String, String)]) 
                 .get("msg")
                 .and_then(|m| m.as_str())
                 .filter(|s| !s.is_empty())
-                .map(|s| s.chars().take(200).collect::<String>())
-                .unwrap_or_else(|| format!("业务请求失败（code={code:?}）"));
+                .map(|s| sanitize_error_text(&s.chars().take(200).collect::<String>()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("业务请求失败（code={}）", code.unwrap_or(0)));
             return Err(ApiError {
                 kind: ErrorKind::Business,
                 code,
@@ -107,11 +237,16 @@ pub fn classify_response(status: u16, body: &str, headers: &[(String, String)]) 
         }
     }
     if !(200..300).contains(&status) {
-        let snippet: String = body.chars().take(200).collect();
+        let snippet = sanitize_error_text(&body.chars().take(200).collect::<String>());
+        let message = if snippet.is_empty() {
+            format!("HTTP {status} 请求失败")
+        } else {
+            format!("HTTP {status}: {snippet}")
+        };
         return Err(ApiError {
             kind: ErrorKind::Business,
             code: None,
-            message: format!("HTTP {status}: {snippet}"),
+            message,
             verify_type: None,
             verify_uuid: None,
         });

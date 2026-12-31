@@ -29,6 +29,8 @@ pub struct SubComment {
     pub reply_to_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reply_to_user: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 /// 一级评论。
@@ -47,6 +49,8 @@ pub struct Comment {
     pub create_time_ms: i64,
     #[serde(default, skip_serializing_if = "is_false_bool")]
     pub is_top: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 /// 供 `skip_serializing_if` 共用：值为 `false` 时跳过序列化。
@@ -91,6 +95,100 @@ fn is_top_flag(obj: &serde_json::Map<String, Value>) -> bool {
         }
     }
     false
+}
+
+/// 校验候选 URL：非空且以 http:// 或 https:// 开头（trim 后）。
+fn valid_image_candidate(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    if s.starts_with("http://") || s.starts_with("https://") {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn scene_url_in_infos(infos: &[Value], scene: &str) -> Option<String> {
+    for info in infos {
+        let obj = info.as_object();
+        let matched = obj
+            .and_then(|o| o.get("image_scene").or_else(|| o.get("imageScene")))
+            .and_then(Value::as_str)
+            == Some(scene);
+        if matched
+            && let Some(u) = obj
+                .and_then(|o| o.get("url"))
+                .and_then(Value::as_str)
+                .and_then(valid_image_candidate)
+        {
+            return Some(u.to_string());
+        }
+    }
+    None
+}
+
+fn first_valid_url_in_infos(infos: &[Value]) -> Option<String> {
+    infos
+        .iter()
+        .filter_map(|info| info.get("url").and_then(Value::as_str))
+        .find_map(valid_image_candidate)
+        .map(str::to_string)
+}
+
+fn extract_image_item_url(item: &Value) -> Option<String> {
+    if let Some(s) = item.as_str() {
+        return valid_image_candidate(s).map(str::to_string);
+    }
+    let obj = item.as_object()?;
+    // info_list / infoList：WB_DFT → WB_PRV → 首个有效 url
+    for key in ["info_list", "infoList"] {
+        if let Some(infos) = obj.get(key).and_then(Value::as_array).filter(|a| !a.is_empty())
+            && let Some(u) = scene_url_in_infos(infos, "WB_DFT")
+                .or_else(|| scene_url_in_infos(infos, "WB_PRV"))
+                .or_else(|| first_valid_url_in_infos(infos))
+        {
+            return Some(u);
+        }
+    }
+    for key in ["url_default", "urlDefault", "url_pre", "urlPre", "url"] {
+        if let Some(u) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(valid_image_candidate)
+        {
+            return Some(u.to_string());
+        }
+    }
+    None
+}
+
+/// 从评论原始 JSON 提取图片 URL：优先非空 images，回退非空 pictures；
+/// http:// 归一为 https://，去空并按首次出现保序去重。
+pub fn extract_comment_image_urls(c: &serde_json::Value) -> Vec<String> {
+    let arr = c
+        .get("images")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .or_else(|| {
+            c.get("pictures")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+        });
+    let mut out: Vec<String> = Vec::new();
+    if let Some(arr) = arr {
+        for item in arr {
+            if let Some(u) = extract_image_item_url(item) {
+                let normalized = if let Some(rest) = u.strip_prefix("http://") {
+                    format!("https://{rest}")
+                } else {
+                    u
+                };
+                if !out.contains(&normalized) {
+                    out.push(normalized);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn map_comment_row(c: &Value) -> Option<Comment> {
@@ -146,6 +244,7 @@ fn map_comment_row(c: &Value) -> Option<Comment> {
                                     .filter(|v| !v.is_empty())
                             })
                             .unwrap_or_default(),
+                        images: extract_comment_image_urls(s),
                     })
                 })
                 .collect::<Vec<_>>()
@@ -170,12 +269,13 @@ fn map_comment_row(c: &Value) -> Option<Comment> {
             Some(v) => num_of(Some(v)),
         }),
         is_top: is_top_flag(obj),
+        images: extract_comment_image_urls(c),
     })
 }
 
 fn map_comment_rows(rows: &[Value]) -> Vec<Comment> {
     let mut out: Vec<Comment> = rows.iter().filter_map(map_comment_row).collect();
-    out.sort_by(|a, b| b.likes.cmp(&a.likes));
+    out.sort_by_key(|b| std::cmp::Reverse(b.likes));
     out
 }
 
