@@ -273,10 +273,14 @@ fn map_comment_row(c: &Value) -> Option<Comment> {
     })
 }
 
-fn map_comment_rows(rows: &[Value]) -> Vec<Comment> {
-    let mut out: Vec<Comment> = rows.iter().filter_map(map_comment_row).collect();
-    out.sort_by_key(|b| std::cmp::Reverse(b.likes));
-    out
+/// 逐行映射评论行，不做排序（供需要自行合并/去重后再排序的调用方使用）。
+pub fn map_comment_rows(rows: &[Value]) -> Vec<Comment> {
+    rows.iter().filter_map(map_comment_row).collect()
+}
+
+fn push_sorted_rows(target: &mut Vec<Comment>, rows: &[Value]) {
+    target.extend(map_comment_rows(rows));
+    target.sort_by_key(|b| std::cmp::Reverse(b.likes));
 }
 
 /// 把响应里的 data.comments 映射成评论列表（按 likes 降序稳定排序）。
@@ -287,7 +291,36 @@ pub fn map_comments(v: &Value) -> Vec<Comment> {
         .and_then(|c| c.as_array())
         .map(|a| a.as_slice())
         .unwrap_or(&[]);
-    map_comment_rows(rows)
+    let mut out = Vec::with_capacity(rows.len());
+    push_sorted_rows(&mut out, rows);
+    out
+}
+
+fn row_dedup_key(row: &Value) -> Option<String> {
+    match row.get("id") {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// 把 `incoming` 追加到 `target`：已存在于 `target`（或本批已追加）的非空字符串/数字 `id`
+/// 去重跳过（保留首次出现的行）；缺失、`null`、空串或非字符串/数字 `id` 的行一律直接追加不去重。
+pub fn push_rows_dedup(target: &mut Vec<Value>, incoming: &[Value]) {
+    let mut seen: std::collections::HashSet<String> = target
+        .iter()
+        .filter_map(row_dedup_key)
+        .collect();
+    for row in incoming {
+        match row_dedup_key(row) {
+            Some(key) => {
+                if seen.insert(key) {
+                    target.push(row.clone());
+                }
+            }
+            None => target.push(row.clone()),
+        }
+    }
 }
 
 fn cursor_of(data: &Value) -> Option<String> {
@@ -336,7 +369,7 @@ async fn expand_sub_comments(
         let query = urlencode(&[
             ("note_id", note_id),
             ("root_comment_id", root_id.as_str()),
-            ("num", "10"),
+            ("num", "30"),
             ("cursor", cursor.as_str()),
             ("image_formats", IMAGE_FORMATS_JOINED),
             ("top_comment_id", ""),
@@ -349,7 +382,7 @@ async fn expand_sub_comments(
             .and_then(|d| d.get("comments"))
             .and_then(|c| c.as_array())
         {
-            subs.extend(arr.iter().cloned());
+            push_rows_dedup(&mut subs, arr);
         }
         let has_more = data
             .and_then(|d| d.get("has_more"))
@@ -387,7 +420,9 @@ pub async fn get_comments_first_page_typed(
         .and_then(|c| c.as_array())
         .map(|a| a.as_slice())
         .unwrap_or(&[]);
-    Ok(map_comment_rows(rows))
+    let mut out = Vec::with_capacity(rows.len());
+    push_sorted_rows(&mut out, rows);
+    Ok(out)
 }
 
 /// 取一条笔记的全部评论（含楼中楼），按 likes 降序；保留风控/登录失效 ApiError 类型。
@@ -439,7 +474,9 @@ pub async fn get_comments_typed(
         };
         cursor = next;
     }
-    Ok(map_comment_rows(&all_rows))
+    let mut out = Vec::with_capacity(all_rows.len());
+    push_sorted_rows(&mut out, &all_rows);
+    Ok(out)
 }
 
 #[cfg(test)]
