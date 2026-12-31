@@ -17,6 +17,7 @@ use crate::api::search::search_notes_typed;
 use crate::config::resolve_home;
 use crate::error::{ApiError, ErrorKind};
 use crate::output::url_of;
+use crate::search_extra::{clean_and_validate_keywords, clean_search_keyword};
 use crate::session::{Session, bootstrap_typed, build_session};
 use crate::token_index::lookup_token;
 
@@ -191,8 +192,20 @@ fn validate_tool_args(name: &str, args: &Value) -> Result<Value, String> {
             if kw.chars().count() > 100 {
                 return Err("参数 keyword 长度不能超过 100 字符".to_string());
             }
+            // Spec §70.4 / §70.5：清洗后为空、超 50 字或 URL 误输均在此本地预检拦截，
+            // 先于 run_mcp_io 的 before_request（扣预算）与 real_call_tool 的 ensure_session（联网）。
+            let raw_kw = kw.to_string();
+            let (cleaned_list, warnings) = clean_and_validate_keywords(std::slice::from_ref(&raw_kw))
+                .map_err(|e| e.to_string())?;
+            let cleaned = cleaned_list.into_iter().next().unwrap_or_default();
+            if cleaned.is_empty() || cleaned.chars().count() > 50 {
+                return Err(format!("参数 keyword 清洗后为空或超过 50 字符（当前 {} 字符）", cleaned.chars().count()));
+            }
+            for w in warnings {
+                eprintln!("warn: {w}");
+            }
             let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(10).clamp(1, 20) as usize;
-            Ok(json!({"keyword": kw, "count": count}))
+            Ok(json!({"keyword": cleaned, "count": count}))
         }
         "read_note_basic" => {
             let target = args.get("url_or_id").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -389,7 +402,10 @@ async fn real_call_tool(
     let s = slot.as_mut().unwrap();
     match name {
         "search_notes" => {
-            let kw = args.get("keyword").and_then(|v| v.as_str()).unwrap_or("");
+            let raw_kw = args.get("keyword").and_then(|v| v.as_str()).unwrap_or("");
+            // 防御性幂等清洗：正常路径下 args 已由 validate_tool_args 清洗并校验。
+            let (kw_cleaned, _) = clean_search_keyword(raw_kw);
+            let kw = kw_cleaned.as_str();
             let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(10).clamp(1, 20) as usize;
             let rows = search_notes_typed(s, kw, count).await?;
             let list: Vec<Value> = rows.iter().map(|r| json!({

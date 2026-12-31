@@ -537,6 +537,168 @@ async fn ensure_session_throttles_bootstrap_and_keeps_budget() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+// ---- Spec §70.4 / §70.5：MCP search_notes 关键词清洗与 50 字上限 0 网络预检 ----
+
+type BodyLog = Arc<StdMutex<Vec<(String, String)>>>;
+
+/// 完整读取 HTTP 头与 body 的本地 mock：ds 返回 getdss，user/me 返回登录成功，搜索返回空 items。
+fn spawn_search_mock() -> (String, String, BodyLog, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let log: BodyLog = Arc::new(StdMutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let l2 = log.clone();
+    let s2 = stop.clone();
+    let handle = std::thread::spawn(move || {
+        while !s2.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    use std::io::{Read, Write};
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                raw.extend_from_slice(&buf[..n]);
+                                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let headers = String::from_utf8_lossy(&raw[..pos]).to_string();
+                                    let cl = headers.lines()
+                                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                                        .unwrap_or(0);
+                                    if raw.len() >= pos + 4 + cl { break; }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    let path = text.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
+                    let body_req = text.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+                    l2.lock().unwrap().push((path.clone(), body_req));
+                    let (reason, body) = if path.contains("/api/sec/v1/ds") {
+                        ("OK", "function getdss() { return '1783929625569'; };".to_string())
+                    } else if path.contains("/api/sns/web/v2/user/me") {
+                        ("OK", json!({"success":true,"data":{"user_id":"mock-user-1"}}).to_string())
+                    } else {
+                        ("OK", json!({"success":true,"data":{"items":[],"has_more":false}}).to_string())
+                    };
+                    let resp = format!("HTTP/1.1 200 {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+    });
+    (format!("http://{addr}"), format!("http://{addr}/api/sec/v1/ds"), log, stop, handle)
+}
+
+fn run_mcp_subprocess_calls(calls: &[Value]) -> (Vec<Value>, Vec<(String, String)>) {
+    let (base, ds_url, log, stop, srv) = spawn_search_mock();
+    let home = tmp_home("kw-clean");
+    let cookies_json = json!({"cookies":[{"name":"a1","value":"test-a1-value"},{"name":"gid","value":"test-gid-value"},{"name":"web_session","value":"test-ws-value"}]}).to_string();
+    std::fs::write(home.join("bin").join("cookies.json"), cookies_json).unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_xhs-cli"))
+        .args(["mcp"])
+        .env("XHS_HOME", &home)
+        .env("XHS_EDITH_BASE_URL_OVERRIDE", &base)
+        .env("XHS_DS_BASE_URL_OVERRIDE", &ds_url)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn().unwrap();
+    {
+        use std::io::Write;
+        let stdin = child.stdin.as_mut().unwrap();
+        for (idx, args) in calls.iter().enumerate() {
+            writeln!(stdin, "{}", call_line((idx + 1) as i64, "search_notes", args.clone())).unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = srv.join();
+    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let entries = log.lock().unwrap().clone();
+    let rows: Vec<Value> = String::from_utf8(out.stdout).unwrap().lines()
+        .map(|l| serde_json::from_str(l).expect("stdout 全为 JSON")).collect();
+    let _ = std::fs::remove_dir_all(&home);
+    (rows, entries)
+}
+
+#[test]
+fn mcp_search_keyword_pure_zero_width_rejected_0_network() {
+    let (rows, log) = run_mcp_subprocess_calls(&[
+        json!({"keyword": "\u{200b}"}),
+        json!({"keyword": "\u{200b}\u{feff}"}),
+    ]);
+    assert_eq!(rows.len(), 2, "响应行数: {rows:?}");
+    for r in &rows {
+        assert_eq!(r["result"]["isError"], true, "纯零宽关键词必须本地报错: {r}");
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("关键词") || text.contains("清洗"), "错误说明应解释关键词清洗: {text}");
+    }
+    assert!(log.is_empty(), "纯零宽关键词必须 0 次 /ds、0 次 user/me、0 次搜索请求: {log:?}");
+}
+
+#[test]
+fn mcp_search_keyword_zero_width_stripped_before_search() {
+    let (rows, log) = run_mcp_subprocess_calls(&[json!({"keyword": "\u{200b}咖啡机\u{feff}"})]);
+    assert_eq!(rows.len(), 1, "响应: {rows:?}");
+    assert_eq!(rows[0]["result"]["isError"], false, "正常词夹零宽应清洗后成功搜索: {rows:?}");
+    let search_bodies: Vec<&String> = log.iter()
+        .filter(|(p, _)| p.contains("/search/notes"))
+        .map(|(_, b)| b)
+        .collect();
+    assert_eq!(search_bodies.len(), 1, "应恰好 1 次搜索请求: {log:?}");
+    let body_json: Value = serde_json::from_str(search_bodies[0]).expect("搜索请求体为 JSON");
+    assert_eq!(body_json["keyword"], json!("咖啡机"), "发往 /search/notes 的 keyword 必须是清洗后的词");
+}
+
+#[test]
+fn mcp_search_keyword_51_chars_and_url_rejected_0_network_and_budget_kept() {
+    let kw51 = "长".repeat(51);
+    // 先做一次非法调用序列（含 51 字、URL 误输），验证 0 网络与 isError:true。
+    let (rows, log) = run_mcp_subprocess_calls(&[
+        json!({"keyword": kw51}),
+        json!({"keyword": "https://www.xiaohongshu.com/explore/abc?xsec_token=t"}),
+    ]);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["result"]["isError"], true, "清洗后 51 字必须本地拒绝: {}", rows[0]);
+    assert_eq!(rows[1]["result"]["isError"], true, "URL 误输必须本地拒绝: {}", rows[1]);
+    let t0 = rows[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(t0.contains("50") || t0.contains("过长"), "51 字报错应提示超长: {t0}");
+    let t1 = rows[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(t1.contains("fetch --note"), "URL 误输应含 fetch --note 指路: {t1}");
+    assert!(log.is_empty(), "51 字与 URL 误输必须 0 网络: {log:?}");
+
+}
+
+#[tokio::test]
+async fn mcp_search_invalid_keyword_does_not_consume_budget_in_memory() {
+    let guard = Arc::new(Mutex::new(McpGuard::new(5, Duration::ZERO)));
+    let before = guard.lock().await.remaining_requests();
+    let calls = Arc::new(StdMutex::new(Vec::new()));
+    let input = format!(
+        "{}{}",
+        call_line(1, "search_notes", json!({"keyword": "\u{200b}"})),
+        call_line(2, "search_notes", json!({"keyword": "长".repeat(51)})),
+    );
+    let rows = run_lines_shared(
+        &tmp_home("budget-kw"),
+        &input,
+        guard.clone(),
+        calls.clone(),
+        |_, _, _| Ok(json!([])),
+    ).await;
+    assert_eq!(rows.len(), 2);
+    assert!(calls.lock().unwrap().is_empty(), "本地参数预检失败不得进入 backend");
+    assert_eq!(guard.lock().await.remaining_requests(), before, "本地预检失败不得扣减 MCP 预算");
+}
+
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn missing_token_local_failure_does_not_consume_budget_or_network() {
