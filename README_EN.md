@@ -59,8 +59,13 @@ Never share or paste `cookies.json` into chat or logs.
 
 ```bash
 xhs-cli search "coffee brewing" 20
+xhs-cli search "coffee" --sort liked --type image --time week --format csv --out out_dir --json
 xhs-cli fetch --note "<note_url_with_xsec_token>" --comments --images
-xhs-cli fetch <archive_dir> --picks 1,3
+xhs-cli fetch --note 1 --all-comments --images          # ordinal 1 from the last successful search
+xhs-cli fetch <archive_dir> --picks 1,3                  # 1st page of comments by default; add --images to download images
+xhs-cli fetch --dir <archive_dir> --picks 1,3 --replies --max-roots 5
+xhs-cli suggests "coffee" --json                        # search suggestions (top 10)
+xhs-cli topics "coffee" --json                          # topic candidates (up to 20)
 xhs-cli doctor --json
 ```
 
@@ -94,9 +99,13 @@ Notes:
 | 2 | Invalid local arguments (caught before network) |
 | 3 | Login expired / not logged in (`code=-100`) |
 | 4 | Zero search results, or `risk-verify` timeout/cancelled |
-| 5 | Risk control triggered (HTTP 461/471, code 300012/300015) — stop immediately |
+| 5 | Risk control triggered (HTTP 461/471/429/406, or code 300011/300012/300013/300015) — stop immediately |
 
-`search` / `fetch` share the same exit-code contract as write commands: risk control exits `5` and an expired login exits `3` (no longer lumped into generic `1`). On `fetch`, exit 3 or 5 stops the remaining notes immediately and flushes the notes already fetched to disk first.
+- **Short ordinals (1..=50)**: A successful search (exit code 0) snapshots up to 50 items into `$XHS_HOME/bin/last_search.json`, bound to the current account tag. Write commands (`like 1`, `comment 1 --text ...`, `edit 1`) and `fetch --note 1` accept these ordinals locally (numbers 51..=99 are treated as plain note_ids). Invalid ordinals exit 2 for write commands or 1 for `fetch` with zero network; any non-zero search clears snapshot ordinals so stale ordinals cannot be used by mistake.
+- **Comments & persistence order**: Once a note body is fetched, it is written to `note.json` (5 keys: `note`, `comments`, `note_id`, `fetched_at_ms`, `account_tag`) and Markdown immediately. If comments later hit risk control (5) or login expiry (3), the already fetched body is kept and the process exits with 5/3. `--all-comments` pages top-level comments only (default budget 20 pages / 40 requests); use `--replies` (optionally `--max-roots N`, 1..=20) to expand sub-comments. In directory mode, images are downloaded **only** when `--images` is passed.
+- **Unwired flags**: Later-stage flags (`--quality`, `--fields`, `--max-per-author`, `--unique-authors`, `--obsidian`, `--summary`, `--video`, `--live-photos`) are recognized and explicitly rejected with exit code 2 rather than silently ignored.
+
+`search` / `fetch` share the same exit-code contract as write commands: risk control exits `5` and an expired login exits `3` (no longer lumped into generic `1`). On `fetch`, exit 3 or 5 stops remaining requests immediately and flushes already fetched note bodies to disk first.
 
 ## Data Directory Cache
 

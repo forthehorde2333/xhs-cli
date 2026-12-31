@@ -16,24 +16,26 @@ whenToUse: 需要外部信息且话题属经验类（攻略/评测/避坑/选哪
 通过环境变量 `XHS_HOME` 定位数据与落盘目录，**未设置时默认为 `~/.xhs-search`**。以下命令可直接在任意目录执行（前提是 `xhs-cli.exe` 在 PATH 中）：
 
 ```
-xhs-cli.exe search "<关键词>" [条数]     # 搜索 + 落盘 + 打印精简清单（条数默认 20）
-xhs-cli.exe fetch <目录> --picks 1,3,5   # 详情 + 全部评论(含楼中楼) + 下图 + 输出 md
+xhs-cli.exe search "<关键词>" [条数]     # 搜索 + 落盘 + 打印精简清单（条数默认 20，0..=200）
+xhs-cli.exe fetch <目录> --picks 1,3,5 [--images]  # 详情 + 第1页评论 + 输出 md（只有加 --images 才下图）
+xhs-cli.exe fetch --note <带xsec_token链接|序号> [--comments|--replies] [--images] [--out 目录]  # 单篇直读
+xhs-cli.exe suggests "<关键词>" [--json]  # 搜索联想词（前 10 条，空结果退 0）
+xhs-cli.exe topics "<关键词>" [--json]    # 话题候选（去重最多 20，空结果退 0）
 xhs-cli.exe check                        # 依赖自检（不联网）
 xhs-cli.exe --selftest                   # 纯函数自检（不联网）
 xhs-cli.exe doctor [--json]               # 只读体检（默认零网络，绝不打印 cookie 值）
-xhs-cli.exe fetch --note <带xsec_token链接> [--comments] [--images]  # 单篇直读
 xhs-cli.exe login send <手机号>          # 手机验证码登录：发送验证码
 xhs-cli.exe login verify <手机号> <验证码> # 手机验证码登录：提交验证码
 ```
 
-- 登录态在 `$XHS_HOME/bin/cookies.json`（至少含 `a1`/`web_session`/`gid`，`web_session` 是 HttpOnly，浏览器 `document.cookie` 读不到；缺 `gid` 时搜索会报「首版只支持 mns0301」）；**不用扫码、不用起任何服务**；失效时用 `xhs-cli.exe login send/verify` 刷新（见 §三 已知边界）
-- 评论：`fetch` 走完整评论接口，能拿到首屏之外的评论（含楼中楼）
+- 登录态在 `$XHS_HOME/bin/cookies.json`（至少含 `a1`/`web_session`/`gid`，`web_session` 是 HttpOnly；缺 `gid` 时搜索会报签名指纹相关错误）；**不用起任何服务**；若返回退出码 3（登录过期）或提示「登录态已过期」时用 `xhs-cli.exe login send/verify` 刷新（见 §三 已知边界）。`suggests`/`topics` 同样要求 `cookies.json` 里有 `a1`，但不强求 `web_session` 登录态探针
+- 评论参数分工：`--comments` 只拉第 1 页一级评论；`--all-comments` 只翻**一级评论**（默认预算 20 页/40 请求），**不含楼中楼**；要展开楼中楼必须用 `--replies`（默认只展开前 3 条一级评论、每条最多 3 页；`--max-roots N` 可指定 1..=20 条根评论、每条最多 5 页子评论，总请求硬上限 40）。目录模式 `fetch <目录> --picks ...` 默认只拉第 1 页评论且不挖楼中楼，加 `--full-comments` 才走严格全量评论（单批 >10 篇本地退 2）
 - **挑图判据**：先看字节数再决定读哪张——12 KB 上下多半是纯封面/装饰图，**100 KB+ 常是内容长图**（思维导图、讲义、清单）；`fetch` 默认对小于 60000 字节的小图下载后不保留（不落盘）；一条笔记 5 张图里价值往往只在 1~2 张，别把封面全读一遍（下载与读图都有成本）
 - **关键词选择**：对零结果/过长尾的关键词可能等到请求超时（单次请求默认 30 秒）才报错 ⇒ 宁可用能搜到东西的短词（如「跑步配速」而不是很长很具体的词），拿到列表后再筛
 - **读图**：用 Agent 的多模态读图能力逐张读图，把图上文字转成文本——小红书图文笔记的信息大头在图里，正文常常只有几句。**图上原文是直接读出来的，不是 OCR 转写**，交付时别写成 OCR
-- 实测耗时（登录态正常）：`search` 返回 5 条约 **1.9 秒**；`fetch` 1 条约 **7.5 秒**（详情 + 全部评论 + 大图下载 + Markdown）
+- 参考耗时（登录态正常）：`search` 返回 5 条约 **1.9 秒**；`fetch --note ... --comments --images` 1 篇（第 1 页评论 + 下图）数秒到十几秒，翻页/楼中楼越多越慢
 - ⇒ `fetch` 取多条会较慢：**长任务放后台跑，再取输出**（不同 Agent 的后台执行方式见各自的运行环境说明）
-- 已知失败形态：单条笔记评论接口偶发异常，会记入失败汇总并继续，**换一条继续即可，不要因此判定"链路坏了"**；全部失败才退出 1
+- 已知失败形态：只要正文拉到就会先落盘，单条评论/图片普通错误记入 `warnings` 不升级退码（退 0）；若评论阶段遇风控 5 或登录失效 3 会**先保存已拉到的正文再退出 5/3**；`fetch` 多目标部分普通失败退 1（已拉到的正文仍保留）
 - `check` 会顺带检查旧版目录结构里的 `$XHS_HOME/spider/apis/xhs_pc_apis.py`，打印「缺件：源码」；`search` / `fetch` 不读它，忽略即可（见 README:68）
 
 ## 一、判据（先问自己三句）
@@ -59,11 +61,16 @@ xhs-cli.exe login verify <手机号> <验证码> # 手机验证码登录：提�
 每次搜索**一个独立文件夹**，建在 `$XHS_HOME/<关键词>-<YYYYMMDD-HHMMSS>/`（未设 `XHS_HOME` 时即 `~/.xhs-search/`）：
 
 ```
-feeds.json           搜索结果索引（含 id / xsecToken / 标题 / 互动数）
-feeds-index.txt      精简清单（编号 + 收藏/赞/评/图 + 标题）
+feeds.json           搜索结果索引（SearchRow，含 id/title/user/liked/images 等，以及 user_id/shared/publish_time_text 等扩展字段）
+feeds-index.txt      精简清单（编号 + 收藏/赞/评/图 + 标题，单行防控制符）
 图/<id>-NN.webp      下载的图（小于 60000 字节的小图下载后不保留、不落盘）
-笔记-<目录名>.md      详情 + 全部评论 + 大图清单（交付主体）
+笔记-<目录名>.md      详情 + 评论 + 大图清单（交付主体；有警告时末尾附「## 抓取警告」）
 ```
+
+**搜索新参数与交付控制**：
+- `--out <目录>` 指定落盘位置（非空目录会自动在其下新建带时间戳的子目录防覆盖；目录不存在会创建）；`--format csv` 额外产出带 UTF-8 BOM、防公式注入的 `feeds.csv`（列序 `rank,title,author,id,user_id,type,liked,collected,shared,comments,publish_time_text,url`），`--format jsonl` 产出 `feeds.jsonl`。
+- 筛选用 `--sort latest|liked|comments|collected`（默认综合 general）、`--type video|image`、`--time day|week|halfyear`等、`--min-likes N`（纯非负整数）、`--exclude 词`；多关键词用 `--keyword 词1 --keyword 词2`（总搜索请求硬上限 30 次）。带 `--json` 时 stdout 是**单个 JSON 对象**（含 `warnings` 数组），提示都走 stderr，可直接解析。未上线参数（`--quality`/`--fields`/`--max-per-author`/`--unique-authors`/`--obsidian`/`--summary`/`--video`/`--live-photos`）会直接报错退 2，别传。
+- **短序号 1..50**：最近一次**成功（退 0）**的搜索会把前 50 条存进 `$XHS_HOME/bin/last_search.json` 序号快照，后续命令可以直接用序号代替长链接/note_id：`fetch --note 1`、`fetch --note 2 --images`、以及写命令 `like 1` / `comment 1 --text ...`（写命令仍须先预览再加 `--yes`）。序号只在 **1..50** 内是序号（`51`、`99` 按普通 note_id）。搜索零结果/失败会把旧序号清空，序号无效时本地拒绝（写命令退 2、`fetch` 退 1，0 网络）。`fetch` 目标也支持 `note:<id>` 前缀消歧与整段 App 分享文案自动抽链接。
 
 **交付形态**：落盘 → 挑最相关几条 → 取详情 → **读图转文字** → 整理成可用的东西给用户，并说明哪些没做（比如"还剩两张图没读"）。
 
@@ -76,9 +83,11 @@ feeds-index.txt      精简清单（编号 + 收藏/赞/评/图 + 标题）
 
 ### `fetch --note` 单篇直读（只要某一条笔记内容，不想搜一堆落盘时）
 
-- **优先传带 `xsec_token` 参数的完整笔记链接**：`xhs-cli.exe fetch --note "<完整链接>" --comments --images --out <临时目录>`。链接来自 `search` 结果清单或用户直接给的分享链接。
-- 纯 `note_id` 也可传，但依赖本地 `xsec_index.json` 已缓存该笔记 token（此前 `search` 或 `fetch --note` 见过它）；查不到 token 会直接报错退出（1）且不发网络请求。`--token` 显式指定 token 可补。
-- 只拉首屏评论（`--comments` 时）不翻页不挖楼中楼，需要完整评论树仍用 `fetch <目录> --picks`。遇退出码 5/3 立即停止，不重试。
+- **优先传带 `xsec_token` 参数的完整笔记链接，或直接传上次成功搜索的序号**：`xhs-cli.exe fetch --note 1 --comments --images --out <临时目录>`（序号）或 `xhs-cli.exe fetch --note "<完整链接>" ...`。也支持 `note:<id>` 前缀与整段 App 分享文案。
+- 纯 `note_id` 依赖本地 `xsec_index.json` 已缓存**当前账号**可用的 token（跨账号缓存 token 会自动拒绝防串号）；查不到 token 报错退出（1）且不发网络请求。`--token` 可显式补，`--source`（如 `pc_feed`）可显式指定来源（token 来自缓存时自动配该缓存条目的 `xsec_source`）。
+- 评论：`--comments` 只拉首屏一级评论；`--all-comments` 翻一级评论（最多 20 页/40 请求预算）；`--replies` 展开楼中楼（默认前 3 条一级评论、`--max-roots 1..=20` 指定根数）。传了 `--comment-images` 会自动开首屏评论并把评论晒图下载到 `comment_images/`（单次最多 30 张，写 `comment_images_manifest.json`，单张失败只警告不影响退码）。
+- **正文先落盘、图片清单**：正文拿到后立即写 `note.json`（5 键 `{note,comments,note_id,fetched_at_ms,account_tag}`）与 `笔记.md`，随后遇风控 5/登录失效 3 会先保住正文再退 5/3（`--json` 时 stdout 输出带 `partial`/`saved_dir` 的单个 JSON 对象）。加 `--images` 下图会写 `images_manifest.json`（目录批量模式按笔记分文件写 `images_manifest-<note_id>.json`），含高清图优选与降级来源。`--redact` 会把评论 `user_id`（含子评论）哈希为 `u_<8hex>`、`ip` 清空后再落盘。
+- **缺 token 的 `--html` 网页兜底（仅 `fetch --note`）**：无 token 且不想先搜索时加 `--html` 直接抓网页 HTML（缺 `--html` 仍 0 网络退 1，stderr 会提示可加 `--html`）；有 token 时先试 `/feed` 接口、普通业务失败才兜底抓 HTML（遇 461/5 不兜底直接退 5）。HTML 兜底严格校验返回笔记身份，若网页降级成别的笔记会退 1 拒绝落盘。
 
 ### `edit` 原地改本人笔记（保留原笔记 ID，用户明确要求改自己的笔记时）
 
@@ -138,9 +147,9 @@ xhs-cli.exe risk-verify [--verify-uuid <id>] [--verify-type <type>] [--timeout <
 - **参数规则**：`--flag=值` 与 `--flag 值` 等价；值以 `--` 开头（如正文就是 `--yes`）时只能用 `--flag=--yes`；`--` 分隔符只把后续 token 当位置参数，不能给值 flag 取值。值里含 `--yes` 不会被当成开关；空格形式 `--text --yes` 会报缺值退出码 2，请改用 `--text=--yes`。
 - **`post` 话题与地点**：`--topic` 在 `--yes` 时查询平台话题，查到则写 `common.hash_tag` 并在正文追加 `#话题[话题]#`；未找到的列在 `warnings` 且不附加假标签；未传地点不带 `post_loc`。
 - **图片格式**：支持 PNG / JPEG / GIF / WebP（含 VP8 / VP8L / VP8X）；`post` 与 `edit` dry-run 无法解析宽高时均输出 `null` 并附 warning（`edit` dry-run 的 warning 列在 `warnings` 数组）。
-- **遇到退出码 5（风控）**：立即停止当前任务，**绝不重试写请求**；向用户说明触发了验证码或 IP/签名风控，由用户决定是否稍后冷却或显式运行 `risk-verify` 用手机 App 扫码验证（绝不由你自动反复跑验证）。
+- **遇到退出码 5（风控）**：立即停止当前任务，**绝不重试写请求**；向用户说明触发了验证码或账号/IP 风控（含 461/471/429/406 与业务码 300011/300012/300013/300015），由用户决定是否稍后冷却或显式运行 `risk-verify` 用手机 App 扫码验证（绝不由你自动反复跑验证）。
 - **退出码 3（登录过期）**：引导用户重新 `login send` / `login verify`。
-- **退出码 4**：搜索零结果，或 `risk-verify` 扫码超时/取消。
+- **退出码 4**：只用于**搜索零结果**（分本地过滤筛光 `filtered_empty` / 未确认空包 `unconfirmed_empty` / 真零结果三种，都在 `--json` 里有布尔区分）与扫码类流程未完成（`risk-verify` 超时/取消）。`suggests`/`topics` 查到空列表退 **0**，不要当成零结果退 4。
 - **退出码 5/3 对只读命令同样生效**：`search` / `fetch` 遇风控退出 5、登录失效退出 3（不再归入一般错误 1）；`fetch` 遇 3 或 5 会立即停止后续篇目并先落盘已成功篇目。
 - **发布成功不等于公开可见**：评论与笔记提交后平台可能进行审核或影子折叠；脚本返回 `ok:true` 只代表服务端受理了这一次请求，要如实告知用户。
 

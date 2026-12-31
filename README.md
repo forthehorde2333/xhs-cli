@@ -77,15 +77,21 @@ cargo build --release
 ### 搜索与浏览（只读）
 
 ```bash
-xhs-cli search "<关键词>" [条数]               # 搜索并落盘（默认 20 条），零结果退出码 4；同时自动把 xsec_token 记入本地索引
-xhs-cli fetch <落盘目录> --picks 1,3,5          # 抓笔记详情 + 全部评论 + 大图 + 生成 Markdown
-xhs-cli fetch --note <URL或note_id> [--token T] [--comments] [--images] [--out 目录]  # 单篇直读（纯 ID 自动查本地 token 索引）
+xhs-cli search "<关键词>" [条数]               # 搜索并落盘（默认 20 条，0..=200），零结果退出码 4；结果记入序号快照
+xhs-cli search "<词>" --keyword "<词2>" --sort liked --type image --time week --scope all --location nearby --min-likes 50 --exclude 广告 --format csv --out <目录> --json
+xhs-cli fetch <落盘目录> --picks 1,3,5 [--images] [--full-comments] [--comment-images] [--redact] [--json]  # 目录挑选（--dir <目录> 亦可）；默认拉第 1 页评论、不加 --images 不下图
+xhs-cli fetch --note <URL|note_id|序号|note:ID> [--token T] [--comments|--all-comments|--replies [--max-roots N]] [--images] [--html] [--redact] [--comment-images] [--out 目录] [--json]
+xhs-cli suggests "<关键词>" [--json]            # 搜索联想词（前 10 条，空列表退 0）
+xhs-cli topics "<关键词>" [--json]              # 话题候选搜索（去重最多 20 条，空列表退 0）
 xhs-cli doctor [--check-network] [--json]      # 只读体检：默认纯本地零网络，绝不泄露 cookie；加 --check-network 才发 1 次只读探针
 xhs-cli check                                   # 本地自检（不联网）
 xhs-cli --selftest                              # 纯函数自检（不联网）
 ```
 
-搜索与抓取共用退出码契约：遇风控退出 `5`、登录失效退出 `3`；`fetch` 遇 3 或 5 会立即停止后续篇目并先落盘已成功篇目。
+- **短序号复用**：最近一次**成功（退出码 0）**的搜索会在 `$XHS_HOME/bin/last_search.json` 保存最多 50 条序号快照（绑定当前账号 tag，防跨账号误用）。写命令（`like 1`、`comment 1 --text ...`、`edit 1`）与 `fetch --note 1` 可直接用序号 1..=50（序号只匹配 1..=50，`51`/`99` 等按普通裸 note_id）。序号无效时写命令本地退 2、`fetch` 退 1，均 0 网络。非退出码 0 的搜索会把快照序号清空，防止沿用旧序号。
+- **搜索筛选与格式**：`--sort`（输入值 `general`/`latest`/`liked`/`comments`/`collected`）、`--type`/`--time`/`--scope`/`--location`（`nearby`/`city` 需配 `--lat`/`--lng` 预检）、`--min-likes N`（非负整数）与 `--exclude` 本地过滤。输出支持 `--format csv`（UTF-8 BOM、公式注入防护）/ `jsonl` / 默认 JSON；`--json` 时 stdout 只输出单个 JSON 对象（含 `warnings` 数组键），提示走 stderr。未接线的后续版本参数（`--quality`、`--fields`、`--max-per-author`、`--unique-authors`、`--obsidian`、`--summary`、`--video`、`--live-photos`）会明确报错退 2，绝不静默忽略。
+- **读帖落盘顺序与评论参数**：只要正文拉到就立即落盘 `note.json`（固定 5 键 `{note,comments,note_id,fetched_at_ms,account_tag}`）和 `笔记.md`，随后评论阶段遇风控 5 / 登录失效 3 先保存正文再退出 5/3，已落盘成果不丢。`--all-comments` 只翻一级评论（默认预算 20 页/40 请求，达预算记 `truncated_by_budget` 且退 0），**不展开楼中楼**；展开楼中楼用 `--replies`（默认展开前 3 条一级评论、每条最多 3 页；`--max-roots N` 可指定 1..=20 条根评论，每条最多 5 页子评论；总请求硬上限 40）。目录模式 `--full-comments` 走严格全量评论（单批 >10 篇本地退 2）。
+- **缺 token 与 `--html` 兜底**：`fetch --note` 缺 token 时默认本地退 1 且 0 网络。加 `--html` 后，有 token 先试 `/feed` 接口、仅普通业务失败（非 3/5）才发 1 次网页 HTML 兜底；完全缺 token 则直接抓网页 HTML。HTML 兜底严格校验返回笔记 ID 与目标一致（防降级推荐页张冠李戴），仅 1 次 GET、不跟随重定向。`--redact` 对输出 JSON/Markdown 中的评论 `user_id`（含楼中楼）做哈希脱敏并清空 `ip`，不改动本地 token 索引。
 
 ### 评论与互动（写操作，默认预览）
 
@@ -193,7 +199,7 @@ xhs-cli risk-verify [--verify-uuid <uuid>] [--verify-type <type>] [--verify-biz 
 | 2 | 命令参数错误（缺参数、标题/正文超长、无配图等） |
 | 3 | 登录过期 / 未登录（`code = -100`） |
 | 4 | 搜索零结果；或 `risk-verify` 扫码超时 / 取消 / 二维码过期 |
-| 5 | 风控拦截（HTTP 461 / 471，或业务 `code = 300012` IP 限制、`300015` 签名/环境异常） |
+| 5 | 风控拦截（HTTP 461 / 471 / 429 / 406，或业务 `code = 300011` / `300012` / `300013` / `300015`） |
 
 `search` / `fetch` 与写命令使用同一套退出码：遇风控退出 `5`、登录失效退出 `3`（不再被归入一般错误 `1`）；`fetch` 遇 3 或 5 会立即停止后续篇目并先落盘已成功篇目。
 
@@ -202,9 +208,11 @@ xhs-cli risk-verify [--verify-uuid <uuid>] [--verify-type <type>] [--verify-biz 
 每次搜索在 `$XHS_HOME/<关键词>-<YYYYMMDD-HHMMSS>/` 下生成：
 - `feeds.json` / `feeds-index.txt`：搜索索引与精简清单
 - `图/`：下载的笔记大图（小于 60000 字节的封面小图下载后不保留（不落盘））
-- `笔记-<目录名>.md`：详情、全部评论与图片路径汇总
+- `笔记-<目录名>.md`：详情、评论与图片路径汇总（有抓取警告时末尾追加「## 抓取警告」段）
 
-数据目录 `$XHS_HOME/bin/` 下还会生成：`cookies.json`（登录态）、`xsec_index.json`（token 索引）、`ds_cache.json`（`_dsl` 磁盘缓存，5 分钟 TTL，未过期可跨进程复用；读到过期缓存即丢弃并回源；同一 Session 已持有旧 `_dsl` 时，过期回源失败后 30 秒内退避并复用内存旧值；首次无缓存回源失败返回错误）。
+传 `fetch --images` 下载正文图片时，落盘目录内会生成图片清单：单篇 `fetch --note` 为 `images_manifest.json`，目录批量模式为避免多篇互相覆盖按笔记分文件命名为 `images_manifest-<note_id>.json`。清单含每张图实际请求的脱敏 URL、保存路径与分辨率来源（默认/高清/缓存/失败）。传 `--comment-images` 时额外生成 `comment_images/` 目录与 `comment_images_manifest.json`（单次最多下载 30 张评论图片）。
+
+数据目录 `$XHS_HOME/bin/` 下还会生成：`cookies.json`（登录态）、`xsec_index.json`（token 索引，条目绑定账号 tag）、`last_search.json`（最近成功搜索的序号快照）、`ds_cache.json`（`_dsl` 磁盘缓存，5 分钟 TTL，未过期可跨进程复用；读到过期缓存即丢弃并回源；同一 Session 已持有旧 `_dsl` 时，过期回源失败后 30 秒内退避并复用内存旧值；首次无缓存回源失败返回错误）。
 
 ## 数值解析说明
 
