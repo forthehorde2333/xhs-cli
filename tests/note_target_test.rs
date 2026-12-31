@@ -16,9 +16,12 @@ use std::time::Duration;
 use serde_json::json;
 use xhs_cli::api::SearchRow;
 use xhs_cli::config::CookiePair;
-use xhs_cli::note_target::{ExpandedTarget, expand_note_target, expand_note_target_with_tag};
+use xhs_cli::note_target::{
+    ExpandedTarget, expand_note_target, expand_note_target_with_ctx, expand_note_target_with_tag,
+};
 use xhs_cli::token_index::{
-    account_tag_of_cookies, last_search_path, save_last_search_with_tokens, save_search_tokens,
+    account_tag_of_cookies, last_search_path, save_last_search_with_tokens,
+    save_search_tokens, save_search_tokens_for_account,
 };
 
 /// 只统计连接数的本地 mock：expand_note_target 必须 0 连接。
@@ -404,6 +407,7 @@ fn snapshot_empty_token_falls_back_to_local_index() {
     let got = expand_note_target_with_tag("1", &home, "tagA").unwrap();
     assert_eq!(got.note_id, "aaa1");
     assert_eq!(got.source_token.as_deref(), Some("index-tok"), "快照 token 为空才回退索引");
+    assert_eq!(got.source_xsec_source.as_deref(), Some("pc_search"), "回退索引时 source 取索引 source");
 
     // 条目自带 token 时不再查索引
     write_snapshot_raw(
@@ -555,6 +559,107 @@ fn save_last_search_rejects_empty_account_tag_without_touching_disk() {
         !home.join("bin").join("xsec_index.json").exists(),
         "拒绝写入不得顺带写 xsec_index.json"
     );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn snapshot_empty_token_fallback_matches_index_source() {
+    let home = tmp_home("fallback-src");
+    save_search_tokens_for_account(&home, &[row("aaa1", "idx-tok-1", "A")], "tagA", "pc_search").unwrap();
+    write_snapshot_raw(
+        &home,
+        "tagA",
+        json!([{"rank": 1, "note_id": "aaa1", "title": "A", "xsec_token": "", "xsec_source": "pc_feed"}]),
+    );
+    let t = expand_note_target_with_tag("1", &home, "tagA").unwrap();
+    assert_eq!(t.note_id, "aaa1");
+    assert_eq!(t.source_token.as_deref(), Some("idx-tok-1"));
+    assert_eq!(t.source_xsec_source.as_deref(), Some("pc_search"), "回退索引时 source 应与索引一致");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn snapshot_empty_token_does_not_steal_other_account_cache() {
+    let home = tmp_home("fallback-other-acct");
+    save_search_tokens_for_account(&home, &[row("aaa1", "tagB-secret-tok", "A")], "tagB", "pc_search").unwrap();
+    write_snapshot_raw(
+        &home,
+        "tagA",
+        json!([{"rank": 1, "note_id": "aaa1", "title": "A", "xsec_token": "", "xsec_source": "pc_feed"}]),
+    );
+    let t = expand_note_target_with_tag("1", &home, "tagA").unwrap();
+    assert_eq!(t.source_token, None, "不得跨账号偷用 tagB 的缓存 token");
+    assert_eq!(t.source_xsec_source.as_deref(), Some("pc_feed"), "未命中索引时保持快照 source");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn corrupt_snapshot_error_distinguished_from_missing() {
+    let home = tmp_home("corrupt-snap");
+    std::fs::write(last_search_path(&home), "{bad").unwrap();
+    let err = expand_note_target_with_tag("1", &home, "tagA").unwrap_err();
+    assert!(err.contains("失败"), "损坏快照应明确报读取/解析失败: {err}");
+    assert!(!err.contains("本地没有"), "损坏快照不得误报为本地没有快照: {err}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn host_check_ignores_query_containing_rednote_com() {
+    let home = tmp_home("host-check");
+    let url = "https://www.xiaohongshu.com/explore/68a1b2c3d4e5f60718293a4b?xsec_token=ABCtok123&xsec_source=pc_search&redirect=rednote.com";
+    let t = expand_note_target_with_tag(url, &home, "tagA").expect("query 里含 rednote.com 不得误判为海外链");
+    assert_eq!(t.note_id, "68a1b2c3d4e5f60718293a4b");
+    assert_eq!(t.source_token.as_deref(), Some("ABCtok123"));
+
+    // 边界主机校验：短链仅看真实 host（含子域名），query/路径里提到 xhslink.com 不算短链
+    let t2 = expand_note_target_with_tag("https://www.xiaohongshu.com/explore/68a1b2c3d4e5f60718293a4b?from=xhslink.com", &home, "tagA").unwrap();
+    assert_eq!(t2.note_id, "68a1b2c3d4e5f60718293a4b");
+    assert!(expand_note_target_with_tag("https://sub.xhslink.com/a/x", &home, "tagA").is_err());
+    assert!(expand_note_target_with_tag("https://www.rednote.com/explore/abc123", &home, "tagA").is_err());
+    assert!(expand_note_target_with_tag("https://rednote.com/explore/abc123", &home, "tagA").is_err());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn expand_note_target_with_ctx_is_pure_memory_and_scoped() {
+    let home = tmp_home("ctx-pure");
+    // 磁盘上写一个不同的快照，确认 with_ctx 完全不读盘。
+    write_snapshot_raw(
+        &home,
+        "tagA",
+        json!([{"rank": 1, "note_id": "diskid1", "title": "D", "xsec_token": "disktok", "xsec_source": "pc_feed"}]),
+    );
+    let snap: xhs_cli::token_index::LastSearch = serde_json::from_value(json!({
+        "account_tag": "tagA",
+        "items": [{"rank": 1, "note_id": "memid1", "title": "M", "xsec_token": "", "xsec_source": "pc_feed"}]
+    })).unwrap();
+    let mut index_map = std::collections::BTreeMap::new();
+    index_map.insert("memid1".to_string(), xhs_cli::token_index::TokenEntry {
+        xsec_token: "memtok1".to_string(),
+        source: "pc_search".to_string(),
+        updated_at_ms: 1,
+        account_tag: "tagA".to_string(),
+    });
+    let snap_res = Ok(Some(snap));
+    let got = expand_note_target_with_ctx("1", "tagA", &snap_res, &index_map).unwrap();
+    assert_eq!(got.note_id, "memid1");
+    assert_eq!(got.source_token.as_deref(), Some("memtok1"));
+    assert_eq!(got.source_xsec_source.as_deref(), Some("pc_search"));
+
+    let err = expand_note_target_with_ctx("1", "tagA", &Err("io boom".to_string()), &index_map).unwrap_err();
+    assert!(err.contains("失败") && err.contains("io boom"), "{err}");
+    let miss = expand_note_target_with_ctx("1", "tagA", &Ok(None), &index_map).unwrap_err();
+    assert!(miss.contains("本地没有"), "{miss}");
+
+    // URL 尾部中文标点剥离（无空格紧贴标点）
+    let u = expand_note_target_with_ctx(
+        "看看这个 https://www.xiaohongshu.com/explore/68a1b2c3d4e5f60718293a4b?xsec_token=tokA（推荐）",
+        "tagA",
+        &Ok(None),
+        &index_map,
+    ).unwrap();
+    assert_eq!(u.note_id, "68a1b2c3d4e5f60718293a4b");
+    assert_eq!(u.source_token.as_deref(), Some("tokA"));
     let _ = std::fs::remove_dir_all(&home);
 }
 

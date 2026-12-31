@@ -71,12 +71,13 @@ pub fn parse_note_url(url: &str) -> NoteRef {
         Some((p, q)) => (p, q),
         None => (without_fragment, ""),
     };
-    let note_id = path
+    let raw_last = path
         .trim_end_matches('/')
         .rsplit('/')
         .next()
-        .unwrap_or("")
-        .to_string();
+        .unwrap_or("");
+    let clean: String = raw_last.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+    let note_id = if clean.is_empty() { raw_last } else { clean.as_str() }.to_string();
     let mut xsec_token = String::new();
     let mut xsec_source = String::new();
     for pair in query.split('&') {
@@ -85,7 +86,9 @@ pub fn parse_note_url(url: &str) -> NoteRef {
         }
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         let key = percent_decode(k);
-        let val = percent_decode(v);
+        let ascii_part: String = v.chars().take_while(|c| c.is_ascii() && !c.is_whitespace()).collect();
+        let trimmed = ascii_part.trim_end_matches([',', '.', ';', '!']);
+        let val = percent_decode(trimmed);
         if key == "xsec_token" && xsec_token.is_empty() {
             xsec_token = val;
         } else if key == "xsec_source" && xsec_source.is_empty() {

@@ -545,6 +545,19 @@ fn parse_note_url_variants() {
 }
 
 #[test]
+fn parse_note_url_strips_trailing_cjk_and_punctuation_without_space() {
+    let id = "68a1b2c3d4e5f60718293a4b";
+    for tail in ["，快来看看", "快来看看", "。推荐！"] {
+        let u1 = parse_note_url(&format!("https://www.xiaohongshu.com/explore/{id}{tail}"));
+        assert_eq!(u1.note_id, id, "无 query 尾缀 {tail} 不得混入 note_id");
+        let u2 = parse_note_url(&format!("https://www.xiaohongshu.com/explore/{id}?xsec_token=ABCtok123&xsec_source=pc_search{tail}"));
+        assert_eq!(u2.note_id, id);
+        assert_eq!(u2.xsec_token, "ABCtok123", "token 尾缀 {tail} 不得污染 xsec_token");
+        assert_eq!(u2.xsec_source, "pc_search", "source 尾缀 {tail} 不得污染 xsec_source");
+    }
+}
+
+#[test]
 fn int_to_base36_values() {
     assert_eq!(int_to_base36(0), "0");
     assert_eq!(int_to_base36(35), "z");
