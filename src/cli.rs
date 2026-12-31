@@ -2265,8 +2265,54 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
     // resolved: (note_id, xsec_token, xsec_source)。--html 模式允许无 token。
     let default_source = if opts.html { "pc_feed" } else { "pc_search" };
     let mut resolved: Vec<(String, String, String)> = Vec::with_capacity(opts.targets.len());
+    let single_target = opts.targets.len() == 1;
     for target in &opts.targets {
         let trimmed = target.trim();
+        // Task 8：1..=2 位非 0 开头纯数字视为短序号输入（1..=50 展开；51..=99 越界按序号失败退 1，绝不当裸 note_id）。
+        let tb = trimmed.as_bytes();
+        let is_ordinal_shape = !tb.is_empty() && tb.len() <= 2 && tb.iter().all(|b| b.is_ascii_digit()) && tb[0] != b'0';
+        if is_ordinal_shape {
+            let explicit_tok = if single_target { opts.token.as_deref() } else { None };
+            let xsec_source = opts.source.as_deref().map(str::to_string)
+                .unwrap_or_else(|| default_source.to_string());
+            let ord_val: u32 = trimmed.parse().unwrap_or(0);
+            if !(1..=50).contains(&ord_val) {
+                let msg = format!("序号 {trimmed} 超出范围（短序号有效范围 1..=50），请先搜索或改用完整 URL / note_id");
+                eprintln!("{msg}");
+                if opts.json {
+                    emit_stdout(&serde_json::json!({"ok": false, "partial": false, "saved_dir": "", "error": msg, "exit_code": 1, "warnings": []}).to_string());
+                }
+                return 1;
+            }
+            match crate::note_target::expand_note_target(trimmed, &home_root) {
+                Ok(expanded) => {
+                    // token 选取顺序：显式 --token（单目标）> 快照条目 source_token > 24h 内缓存 > 索引条目。
+                    // 严禁把 source_token 塞给 resolve_note_target 的 explicit_token（本分支不走裸 ID 查找）。
+                    let tok = explicit_tok.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+                        .or_else(|| expanded.source_token.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                        .or_else(|| crate::token_index::lookup_token_fresh(&home_root, &expanded.note_id, 24 * 3600 * 1000))
+                        .or_else(|| crate::token_index::lookup_token_entry(&home_root, &expanded.note_id).map(|e| e.xsec_token))
+                        .unwrap_or_default();
+                    if tok.is_empty() && !opts.html {
+                        let msg = format!("序号 {trimmed}（note_id {}）缺少 xsec_token（可添加 --html 尝试网页兜底）", expanded.note_id);
+                        eprintln!("{msg}");
+                        if opts.json {
+                            emit_stdout(&serde_json::json!({"ok": false, "partial": false, "saved_dir": "", "error": msg, "exit_code": 1, "warnings": []}).to_string());
+                        }
+                        return 1;
+                    }
+                    resolved.push((expanded.note_id, tok, xsec_source));
+                    continue;
+                }
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    if opts.json {
+                        emit_stdout(&serde_json::json!({"ok": false, "partial": false, "saved_dir": "", "error": msg, "exit_code": 1, "warnings": []}).to_string());
+                    }
+                    return 1;
+                }
+            }
+        }
         let cache_key = if looks_like_http_url(trimmed) { parse_note_url(trimmed).note_id } else { trimmed.to_string() };
         let cached = lookup_cached_token(&home_root, &cache_key);
         let explicit = if opts.targets.len() == 1 { opts.token.as_deref() } else { None };

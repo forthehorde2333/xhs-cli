@@ -2273,3 +2273,149 @@ fn html_without_detail_map_does_not_fallback_to_unverified_map_note() {
     assert!(!dir.join("笔记.md").exists());
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// ===================== Task 8: fetch --note 短序号预解析 =====================
+
+fn save_fetch_ordinal_rows(home: &Path, rows: &[xhs_cli::api::search::SearchRow]) {
+    write_valid_cookies(home);
+    let tag = xhs_cli::token_index::account_tag_of_cookies(&[xhs_cli::config::CookiePair {
+        name: "web_session".to_string(),
+        value: "mock-ws".to_string(),
+    }]);
+    xhs_cli::token_index::save_last_search_with_tokens(home, rows, "咖啡", &tag).unwrap();
+}
+
+fn fetch_ordinal_row(id: &str, token: &str) -> xhs_cli::api::search::SearchRow {
+    xhs_cli::api::search::SearchRow {
+        id: id.to_string(),
+        share: token.to_string(),
+        title: "序号笔记".to_string(),
+        user: "u".to_string(),
+        r#type: "normal".to_string(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn fetch_ordinal_uses_snapshot_token_over_index_and_sends_feed() {
+    let home = tmp_home("ord-1");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    let note_id = "6500000000000000ff00aa01";
+    save_fetch_ordinal_rows(&home, &[fetch_ordinal_row(note_id, "tokA1")]);
+    // 故意污染索引里的 token，序号命中必须优先用快照自带 tokA1。
+    xhs_cli::token_index::save_single_token(&home, note_id, "tokB9").unwrap();
+
+    let feed_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let fb1 = Arc::clone(&feed_bodies);
+    let mock = spawn_raw_mock(move |_m, path, b| {
+        if path.starts_with("/api/sns/web/v1/feed") { fb1.lock().unwrap().push(b.to_string()); }
+        if path.contains("/ds") || path == "/" || path.starts_with("/?") {
+            return (200, vec![], "function getdss() { return '1700000000000'; };".into());
+        }
+        if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/api/sns/web/v1/feed") {
+            let body = serde_json::json!({"success": true, "data": {"items": [{"id": "6500000000000000ff00aa01", "note_card": {"title": "序号笔记", "desc": "正文", "type": "normal", "image_list": []}}]}}).to_string();
+            return (200, vec![], body);
+        }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    let out_dir = home.join("out-ord1");
+    let out = run_fetch_env(
+        &home,
+        &["--note", "1", "--json", "--out", out_dir.to_str().unwrap()],
+        &mock.base_url,
+        &[],
+    );
+    let so = String::from_utf8_lossy(&out.stdout);
+    let se = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "fetch --note 1 应退 0: so={so} se={se}");
+    let bodies = feed_bodies.lock().unwrap();
+    let feed = bodies.first().expect("应有 /feed 请求");
+    assert!(feed.contains("tokA1"), "feed 请求体应含快照 token tokA1: {feed}");
+    assert!(!feed.contains("tokB9"), "不得使用被索引串扰的 tokB9: {feed}");
+    assert!(out_dir.join("note.json").is_file(), "应落盘 note.json");
+    drop(bodies);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn fetch_ordinal_missing_or_out_of_range_exits_1_zero_connections_and_json_error() {
+    let home = tmp_home("ord-99");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    save_fetch_ordinal_rows(&home, &[fetch_ordinal_row("6500000000000000ff00aa01", "tokA1")]);
+    let mock = spawn_routed_mock();
+    for target in ["99", "51", "2"] {
+        let out = run_fetch_env(
+            &home,
+            &["--note", target, "--json"],
+            &mock.base_url,
+            &[],
+        );
+        assert_eq!(out.status.code(), Some(1), "fetch --note {target} 无该序号应退 1: stderr={}", String::from_utf8_lossy(&out.stderr));
+        let so = String::from_utf8_lossy(&out.stdout);
+        let v: serde_json::Value = serde_json::from_str(so.trim()).unwrap_or_else(|e| panic!("--json stdout 应为单行错误 JSON ({e}): {so}"));
+        assert_eq!(v["ok"], false, "v={v}");
+        assert!(!String::from_utf8_lossy(&out.stderr).trim().is_empty(), "stderr 也应有错误文案");
+    }
+    // 无 last_search.json 时短序号同样退 1 且 0 连接。
+    let home2 = tmp_home("ord-nosnap");
+    let _ = std::fs::remove_dir_all(&home2);
+    std::fs::create_dir_all(home2.join("bin")).unwrap();
+    write_valid_cookies(&home2);
+    let out2 = run_fetch_env(&home2, &["--note", "1", "--json"], &mock.base_url, &[]);
+    assert_eq!(out2.status.code(), Some(1), "无主快照 fetch --note 1 应退 1");
+
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(mock.conns.load(Ordering::SeqCst), 0, "序号展开失败 mock 总连接数必须为 0");
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&home2);
+}
+
+#[test]
+fn fetch_ordinal_empty_token_fallback_and_explicit_token_override() {
+    // 快照条目 token 为空、索引也无 token：不带 --html 退 1 且 0 连接。
+    let home = tmp_home("ord-notok");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    save_fetch_ordinal_rows(&home, &[fetch_ordinal_row("6500000000000000ff00aa02", "")]);
+    let feed_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let fb2 = Arc::clone(&feed_bodies);
+    let mock = spawn_raw_mock(move |_m, path, b| {
+        if path.starts_with("/api/sns/web/v1/feed") { fb2.lock().unwrap().push(b.to_string()); }
+        if path.contains("/ds") || path == "/" || path.starts_with("/?") {
+            return (200, vec![], "function getdss() { return '1700000000000'; };".into());
+        }
+        if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/api/sns/web/v1/feed") {
+            let body = serde_json::json!({"success": true, "data": {"items": [{"id": "6500000000000000ff00aa03", "note_card": {"title": "序号笔记", "desc": "正文", "type": "normal", "image_list": []}}]}}).to_string();
+            return (200, vec![], body);
+        }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    let before = mock.requests.lock().unwrap().len();
+    let out = run_fetch_env(&home, &["--note", "1"], &mock.base_url, &[]);
+    assert_eq!(out.status.code(), Some(1), "序号展开无 token 且非 html 应退 1: {}", String::from_utf8_lossy(&out.stderr));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(mock.requests.lock().unwrap().len(), before, "缺 token 预检失败不得发起 feed/会话请求");
+
+    // 显式 --token 在单目标时覆盖快照 token。
+    let home2 = tmp_home("ord-explicit");
+    let _ = std::fs::remove_dir_all(&home2);
+    std::fs::create_dir_all(home2.join("bin")).unwrap();
+    save_fetch_ordinal_rows(&home2, &[fetch_ordinal_row("6500000000000000ff00aa03", "tokSnap")]);
+    let out2 = run_fetch_env(
+        &home2,
+        &["--note", "1", "--token", "tokExplicit"],
+        &mock.base_url,
+        &[],
+    );
+    assert_eq!(out2.status.code(), Some(0), "带 --token 的 fetch --note 1 应退 0: stderr={}", String::from_utf8_lossy(&out.stderr));
+    let bodies = feed_bodies.lock().unwrap();
+    let feed = bodies.first().expect("应有 /feed 请求");
+    assert!(feed.contains("tokExplicit"), "显式 --token 应优先: {feed}");
+    drop(bodies);
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&home2);
+}

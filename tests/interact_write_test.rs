@@ -205,3 +205,297 @@ fn captcha_461_and_471_exit_5_without_retry_and_expired_exit_3() {
     let (c2, _, _) = run_bin(&["like", note, "--yes"], m2.port);
     assert_eq!(c2, 5);
 }
+// ===================== Task 8: 序号展开接线测试 =====================
+
+const ORD_NOTE_ID: &str = "6500000000000000ff00abcd";
+
+fn write_ordinal_cookies(home: &std::path::Path) -> String {
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    std::fs::write(
+        home.join("bin/cookies.json"),
+        r#"{"cookies":[{"name":"a1","value":"mock-a1"},{"name":"gid","value":"g1"},{"name":"web_session","value":"mock-ws"},{"name":"webBuild","value":"6.47.2"}]}"#,
+    )
+    .unwrap();
+    xhs_cli::token_index::account_tag_of_cookies(&[xhs_cli::config::CookiePair {
+        name: "web_session".to_string(),
+        value: "mock-ws".to_string(),
+    }])
+}
+
+fn save_ordinal_rows(home: &std::path::Path, rows: &[xhs_cli::api::search::SearchRow]) {
+    let tag = write_ordinal_cookies(home);
+    xhs_cli::token_index::save_last_search_with_tokens(home, rows, "咖啡", &tag).unwrap();
+}
+
+fn ordinal_row(id: &str, token: &str) -> xhs_cli::api::search::SearchRow {
+    xhs_cli::api::search::SearchRow {
+        id: id.to_string(),
+        share: token.to_string(),
+        title: "标题".to_string(),
+        user: "u".to_string(),
+        r#type: "normal".to_string(),
+        ..Default::default()
+    }
+}
+
+fn run_ordinal_bin(args: &[&str], home: &std::path::Path, mock_port: Option<u16>) -> (i32, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xhs-cli"));
+    cmd.args(args)
+        .env("XHS_HOME", home)
+        .env("USERPROFILE", home)
+        .env("HOME", home);
+    if let Some(port) = mock_port {
+        let base = format!("http://127.0.0.1:{port}");
+        cmd.env("XHS_EDITH_BASE_URL_OVERRIDE", &base)
+            .env("XHS_DS_BASE_URL_OVERRIDE", &base);
+    } else {
+        cmd.env_remove("XHS_EDITH_BASE_URL_OVERRIDE")
+            .env_remove("XHS_DS_BASE_URL_OVERRIDE");
+    }
+    cmd.env("XHS_FETCH_NOTE_GAP_MS", "0")
+        .env("XHS_COMMENT_DELAY_MS", "0")
+        .env("XHS_SEARCH_PAGE_GAP_MS", "0")
+        .env("XHS_SEARCH_KEYWORD_GAP_MS", "0")
+        .env("XHS_SUGGEST_GAP_MS", "0")
+        .env("XHS_EDIT_STEP_DELAY_MS", "0")
+        .output()
+        .map(|o| {
+            (
+                o.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&o.stdout).into_owned(),
+                String::from_utf8_lossy(&o.stderr).into_owned(),
+            )
+        })
+        .unwrap()
+}
+
+#[test]
+fn ordinal_write_dry_run_expands_note_id_without_network() {
+    let mock = spawn_mock("200 OK", "", r#"{"code":0}"#);
+    let home = std::env::temp_dir().join(format!("xhs-int-ord-{}-dry", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    save_ordinal_rows(&home, &[ordinal_row(ORD_NOTE_ID, "tokA1")]);
+
+    let (c1, so1, se1) = run_ordinal_bin(&["like", "1"], &home, Some(mock.port));
+    assert_eq!(c1, 0, "like 1 stderr={se1} stdout={so1}");
+    let v1: serde_json::Value = serde_json::from_str(so1.trim()).unwrap();
+    assert_eq!(v1["ok"], true);
+    assert_eq!(v1["dry_run"], true);
+    assert_eq!(v1["preview"]["note_oid"], ORD_NOTE_ID, "preview.note_oid 必须是展开后的真实 note_id: {v1}");
+
+    let (c2, so2, se2) = run_ordinal_bin(&["comment", "1", "--text", "好"], &home, Some(mock.port));
+    assert_eq!(c2, 0, "comment 1 stderr={se2}");
+    let v2: serde_json::Value = serde_json::from_str(so2.trim()).unwrap();
+    assert_eq!(v2["dry_run"], true);
+    assert_eq!(v2["preview"]["note_id"], ORD_NOTE_ID, "comment preview.note_id: {v2}");
+
+    let (c3, so3, se3) = run_ordinal_bin(&["fav", "1", "--json"], &home, Some(mock.port));
+    assert_eq!(c3, 0, "fav 1 stderr={se3}");
+    let v3: serde_json::Value = serde_json::from_str(so3.trim()).unwrap();
+    assert_eq!(v3["preview"]["note_id"], ORD_NOTE_ID);
+
+    // comment_id（第 2 位置参数）绝不展开："c2" 原样进入 payload。
+    save_ordinal_rows(&home, &[ordinal_row(ORD_NOTE_ID, "tokA1"), ordinal_row("6500000000000000ff00abce", "tokB2")]);
+    let (cl, sol, sel) = run_ordinal_bin(&["like-comment", "1", "c2"], &home, Some(mock.port));
+    assert_eq!(cl, 0, "like-comment stderr={sel}");
+    let vl: serde_json::Value = serde_json::from_str(sol.trim()).unwrap();
+    assert_eq!(vl["preview"]["note_id"], ORD_NOTE_ID);
+    assert_eq!(vl["preview"]["comment_id"], "c2", "comment_id 不得做序号展开: {vl}");
+
+    let (cd, sod, sed) = run_ordinal_bin(&["delete-comment", "1", "c2"], &home, Some(mock.port));
+    assert_eq!(cd, 0, "delete-comment stderr={sed}");
+    let vd: serde_json::Value = serde_json::from_str(sod.trim()).unwrap();
+    assert_eq!(vd["preview"]["note_id"], ORD_NOTE_ID);
+    assert_eq!(vd["preview"]["comment_id"], "c2");
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(mock.requests.lock().unwrap().len(), 0, "dry-run 必须 0 网络");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn ordinal_missing_write_exits_2_and_json_error_and_zero_network() {
+    let mock = spawn_mock("200 OK", "", r#"{"code":0}"#);
+    let home = std::env::temp_dir().join(format!("xhs-int-ord-{}-miss", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    // 已写 cookies（tag 非空）但未写对应序号。
+    write_ordinal_cookies(&home);
+    for args in [
+        vec!["like", "99"],
+        vec!["comment", "99", "--text", "好"],
+        vec!["like", "2"],
+        vec!["like", "99", "--json"],
+    ] {
+        let (code, so, se) = run_ordinal_bin(&args, &home, Some(mock.port));
+        assert_eq!(code, 2, "args={args:?} 应退 2, stdout={so} stderr={se}");
+        assert!(!se.trim().is_empty(), "stderr 应打错误文案: {se}");
+        if args.contains(&"--json") {
+            let v: serde_json::Value = serde_json::from_str(so.trim()).expect("--json 时 stdout 应为错误 JSON");
+            assert_eq!(v["ok"], false, "v={v}");
+        }
+    }
+
+    let (ec, _, ese) = run_ordinal_bin(&["edit", "99", "--title", "新标题"], &home, Some(mock.port));
+    assert_eq!(ec, 2, "edit 99 无该序号应退 2: {ese}");
+    assert!(!ese.trim().is_empty(), "edit 序号失败 stderr 应有错误文案");
+
+    // 快照 token 不被 xsec_index 串扰：索引写 tokB9 后，序号展开仍取快照 tokA1。
+    save_ordinal_rows(&home, &[ordinal_row(ORD_NOTE_ID, "tokA1")]);
+    xhs_cli::token_index::save_single_token(&home, ORD_NOTE_ID, "tokB9").unwrap();
+    let exp = xhs_cli::note_target::expand_note_target("1", &home).unwrap();
+    assert_eq!(exp.source_token.as_deref(), Some("tokA1"), "快照 token 优先于索引");
+
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    assert_eq!(mock.requests.lock().unwrap().len(), 0, "序号展开失败必须 0 连接");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn ordinal_edit_dry_run_uses_expanded_id_and_missing_edit_status_exits_2() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let detail_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+    let dq = Arc::clone(&detail_queries);
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    s.set_nonblocking(false).ok();
+                    s.set_read_timeout(Some(std::time::Duration::from_secs(3))).ok();
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    loop {
+                        match s.read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(n) => { buf.extend_from_slice(&tmp[..n]); if String::from_utf8_lossy(&buf).contains("\r\n\r\n") { break; } }
+                            Err(_) => break,
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf).into_owned();
+                    let first = req.lines().next().unwrap_or("").to_string();
+                    let target = first.split_whitespace().nth(1).unwrap_or("");
+                    let body = if target.contains("/ds") || target == "/" || target.starts_with("/?") {
+                        "function getdss() { return '1700000000000'; };".to_string()
+                    } else if target.contains("/user/me") {
+                        r#"{"code":0,"success":true,"data":{"user_id":"u1"}}"#.to_string()
+                    } else if target.contains("/postgw/note/detail") {
+                        dq.lock().unwrap().push(target.to_string());
+                        let qid = target.split("note_id=").nth(1).unwrap_or("").split('&').next().unwrap_or("").to_string();
+                        serde_json::json!({"code":0,"success":true,"data":{"id":qid,"title":"原标题","desc":"原正文","type":"normal","privacy":{"type":0},"images_list":[{"fileid":"f1","width":100,"height":100}]}}).to_string()
+                    } else if target.contains("/postgw/note/business_bind") {
+                        r#"{"code":0,"success":true,"data":{"version":1}}"#.to_string()
+                    } else {
+                        r#"{"code":0,"success":true,"data":{}}"#.to_string()
+                    };
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    let _ = s.write_all(resp.as_bytes());
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+    });
+    let home = std::env::temp_dir().join(format!("xhs-int-ord-{}-edit", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    save_ordinal_rows(&home, &[ordinal_row(ORD_NOTE_ID, "tokA1")]);
+    let (code, so, se) = run_ordinal_bin(&["edit", "1", "--title", "新标题"], &home, Some(port));
+    assert_eq!(code, 0, "edit 1 dry-run 退 0: stdout={so} stderr={se}");
+    let v: serde_json::Value = serde_json::from_str(so.trim()).unwrap();
+    assert_eq!(v["dry_run"], true);
+    assert_eq!(v["note_id"], ORD_NOTE_ID, "edit dry-run 必须使用展开后的 note_id: {v}");
+    assert!(detail_queries.lock().unwrap().iter().all(|q| q.contains(ORD_NOTE_ID)), "detail 请求必须用展开后的 note_id: {:?}", detail_queries.lock().unwrap());
+
+    let (esc, _, ese) = run_ordinal_bin(&["edit-status", "99"], &home, Some(port));
+    assert_eq!(esc, 2, "edit-status 99 无该序号退 2: {ese}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn ordinal_search_zero_result_clears_stale_ordinals() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h2 = Arc::clone(&hits);
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let h3 = Arc::clone(&h2);
+                    std::thread::spawn(move || {
+                        h3.fetch_add(1, Ordering::SeqCst);
+                        s.set_nonblocking(false).ok();
+                        s.set_read_timeout(Some(std::time::Duration::from_secs(3))).ok();
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        loop {
+                            match s.read(&mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    let t = String::from_utf8_lossy(&buf);
+                                    if let Some(p) = t.find("\r\n\r\n") {
+                                        let cl = t.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+                                        if buf.len() >= p + 4 + cl { break; }
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&buf);
+                        let path = text.split_whitespace().nth(1).unwrap_or("");
+                        let body = if path.contains("/user/me") {
+                            r#"{"code":0,"success":true,"data":{"user_id":"u1"}}"#
+                        } else if path.contains("sug") {
+                            r#"{"code":0,"success":true,"data":{"sug_items":[{"text":"咖啡推荐"}]}}"#
+                        } else if path.contains("/ds") || path == "/" || path.starts_with("/?") {
+                            "function getdss() { return '1700000000000'; };"
+                        } else {
+                            r#"{"code":0,"success":true,"data":{"items":[],"has_more":false}}"#
+                        };
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let _ = s.write_all(resp.as_bytes());
+                        let _ = std::io::Write::flush(&mut s);
+                    });
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        }
+    });
+    let home = std::env::temp_dir().join(format!("xhs-int-ord-{}-clear", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let ten: Vec<_> = (0..10).map(|i| ordinal_row(&format!("{i:024x}"), &format!("tok{i}"))).collect();
+    save_ordinal_rows(&home, &ten);
+    let base = format!("http://127.0.0.1:{port}");
+    let out = Command::new(env!("CARGO_BIN_EXE_xhs-cli"))
+        .args(["search", "不存在的词xyz", "--json"])
+        .env("XHS_HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("HOME", &home)
+        .env("XHS_EDITH_BASE_URL_OVERRIDE", &base)
+        .env("XHS_DS_BASE_URL_OVERRIDE", &base)
+        .env("XHS_SEARCH_PAGE_GAP_MS", "0")
+        .env("XHS_SEARCH_KEYWORD_GAP_MS", "0")
+        .env("XHS_SUGGEST_GAP_MS", "0")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4), "零结果搜索应退 4: stdout={} stderr={}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let snap = xhs_cli::token_index::read_last_search(&home).expect("last_search.json 应可读");
+    assert!(snap.items.is_empty(), "零结果后 items 必须清空: {:?}", snap.items);
+
+    let before = hits.load(Ordering::SeqCst);
+    let (c, _, se) = run_ordinal_bin(&["like", "1"], &home, Some(port));
+    assert_eq!(c, 2, "旧序号清空后 like 1 必须退 2: {se}");
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    assert_eq!(hits.load(Ordering::SeqCst), before, "like 1 失败后不得新增任何 mock 连接");
+    let _ = std::fs::remove_dir_all(&home);
+}

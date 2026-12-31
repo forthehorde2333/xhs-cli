@@ -286,6 +286,35 @@ async fn cmd_mcp_args(env: Option<&str>, rest: &[String]) -> i32 {
     xhs_cli::mcp::cmd_mcp(env, max).await
 }
 
+/// 写命令第 1 位置参数序号/URL 展开：纯 1..=99 非 0 开头数字严格按短序号处理（1..=50 有效，越界即 Err），
+/// 其余（裸 note_id / note: 前缀 / URL）委托 `expand_note_target`；失败打 stderr、按需输出 JSON 并返回退 2（0 网络）。
+fn expand_write_target_or_err(raw: &str, env: Option<&str>, json_out: bool) -> Result<String, i32> {
+    let home = xhs_cli::config::resolve_home(env);
+    let trimmed = raw.trim();
+    let b = trimmed.as_bytes();
+    let is_ordinal_shape = !b.is_empty() && b.len() <= 2 && b.iter().all(|c| c.is_ascii_digit()) && b[0] != b'0';
+    let result = if is_ordinal_shape {
+        let val: u32 = trimmed.parse().unwrap_or(0);
+        if (1..=50).contains(&val) {
+            xhs_cli::note_target::expand_note_target(trimmed, &home).map(|e| e.note_id)
+        } else {
+            Err(format!("序号 {trimmed} 超出范围（短序号有效范围 1..=50），请先搜索或改用完整 URL / note_id"))
+        }
+    } else {
+        xhs_cli::note_target::expand_note_target(raw, &home).map(|e| e.note_id)
+    };
+    match result {
+        Ok(id) => Ok(id),
+        Err(msg) => {
+            eprintln!("{msg}");
+            if json_out {
+                emit_json(&serde_json::json!({"ok": false, "code": 2, "msg": msg, "error": msg}));
+            }
+            Err(2)
+        }
+    }
+}
+
 fn cmd_edit_parse_error(msg: &str) -> i32 {
     emit_json(&serde_json::json!({"ok": false, "action": "edit", "code": 2, "msg": msg}));
     2
@@ -303,6 +332,11 @@ async fn cmd_edit_args(env: Option<&str>, rest: &[String]) -> i32 {
     let Some(note) = p.positionals.first().filter(|s| !s.is_empty()) else {
         return cmd_edit_parse_error("缺少位置参数 <note_id/URL>：xhs-cli edit <note_id/URL> [修改项] [--yes]");
     };
+    let note = match expand_write_target_or_err(note, env, true) {
+        Ok(id) => id,
+        Err(code) => return code,
+    };
+    let note = note.as_str();
     let opts = EditOptions {
         title: p.value("title").map(str::to_string),
         text: p.value("text").map(str::to_string),
@@ -325,7 +359,11 @@ async fn cmd_edit_status_args(env: Option<&str>, rest: &[String]) -> i32 {
         emit_json(&serde_json::json!({"ok": false, "action": "edit-status", "code": 2, "msg": "缺少位置参数 <note_id/URL>"}));
         return 2;
     };
-    xhs_cli::edit_api::cmd_edit_status(env, note, p.flag("json")).await
+    let note = match expand_write_target_or_err(note, env, true) {
+        Ok(id) => id,
+        Err(code) => return code,
+    };
+    xhs_cli::edit_api::cmd_edit_status(env, &note, p.flag("json")).await
 }
 
 fn emit_json(value: &serde_json::Value) {
@@ -419,32 +457,40 @@ async fn cmd_write_interact(env: Option<&str>, cmd: &str, rest: &[String]) -> i3
     let has_yes = p.flag("yes");
     let undo = p.flag("undo");
     let pos = &p.positionals;
+    // 第 1 位置参数先展开序号/URL；无位置参数时留给原 payload 校验退 2；第 2 位置参数 comment_id 绝不展开。
+    let expanded_note: Option<String> = match pos.first() {
+        Some(raw) => match expand_write_target_or_err(raw, env, p.flag("json")) {
+            Ok(id) => Some(id),
+            Err(code) => return code,
+        },
+        None => None,
+    };
     let text_val = p.value("text");
     let reply_val = p.value("reply");
 
     let built: Result<(&str, serde_json::Value), String> = match cmd {
         "comment" => {
-            let note = pos.first().map(|s| s.as_str()).unwrap_or("");
+            let note = expanded_note.as_deref().unwrap_or("");
             let txt = text_val.unwrap_or("");
             comment_payload(note, txt, reply_val).map(|v| ("/api/sns/web/v1/comment/post", v))
         }
         "delete-comment" => {
-            let note = pos.first().map(|s| s.as_str()).unwrap_or("");
+            let note = expanded_note.as_deref().unwrap_or("");
             let cid = pos.get(1).map(|s| s.as_str()).unwrap_or("");
             delete_comment_payload(note, cid).map(|v| ("/api/sns/web/v1/comment/delete", v))
         }
         "like" => {
-            let note = pos.first().map(|s| s.as_str()).unwrap_or("");
+            let note = expanded_note.as_deref().unwrap_or("");
             let ep = if undo { "/api/sns/web/v1/note/dislike" } else { "/api/sns/web/v1/note/like" };
             note_like_payload(note).map(|v| (ep, v))
         }
         "fav" => {
-            let note = pos.first().map(|s| s.as_str()).unwrap_or("");
+            let note = expanded_note.as_deref().unwrap_or("");
             let ep = if undo { "/api/sns/web/v1/note/uncollect" } else { "/api/sns/web/v1/note/collect" };
             note_fav_payload(note).map(|v| (ep, v))
         }
         "like-comment" => {
-            let note = pos.first().map(|s| s.as_str()).unwrap_or("");
+            let note = expanded_note.as_deref().unwrap_or("");
             let cid = pos.get(1).map(|s| s.as_str()).unwrap_or("");
             let ep = if undo { "/api/sns/web/v1/comment/dislike" } else { "/api/sns/web/v1/comment/like" };
             comment_like_payload(note, cid).map(|v| (ep, v))
