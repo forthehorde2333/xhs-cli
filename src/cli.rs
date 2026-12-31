@@ -2268,28 +2268,24 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
     let single_target = opts.targets.len() == 1;
     for target in &opts.targets {
         let trimmed = target.trim();
-        // Task 8：1..=2 位非 0 开头纯数字视为短序号输入（1..=50 展开；51..=99 越界按序号失败退 1，绝不当裸 note_id）。
+        // Spec §4.2 L101：只有 ^[1-9][0-9]?$ 且 1..=50 才是短序号；51..=99、0、051 按裸 note_id（note:99 由 expand_note_target 处理）。
         let tb = trimmed.as_bytes();
-        let is_ordinal_shape = !tb.is_empty() && tb.len() <= 2 && tb.iter().all(|b| b.is_ascii_digit()) && tb[0] != b'0';
-        if is_ordinal_shape {
+        let is_short_ordinal = !tb.is_empty() && tb.len() <= 2 && tb.iter().all(|b| b.is_ascii_digit()) && tb[0] != b'0'
+            && trimmed.parse::<u32>().map(|n| (1..=50).contains(&n)).unwrap_or(false);
+        if is_short_ordinal {
             let explicit_tok = if single_target { opts.token.as_deref() } else { None };
             let xsec_source = opts.source.as_deref().map(str::to_string)
                 .unwrap_or_else(|| default_source.to_string());
-            let ord_val: u32 = trimmed.parse().unwrap_or(0);
-            if !(1..=50).contains(&ord_val) {
-                let msg = format!("序号 {trimmed} 超出范围（短序号有效范围 1..=50），请先搜索或改用完整 URL / note_id");
-                eprintln!("{msg}");
-                if opts.json {
-                    emit_stdout(&serde_json::json!({"ok": false, "partial": false, "saved_dir": "", "error": msg, "exit_code": 1, "warnings": []}).to_string());
-                }
-                return 1;
-            }
             match crate::note_target::expand_note_target(trimmed, &home_root) {
                 Ok(expanded) => {
-                    // token 选取顺序：显式 --token（单目标）> 快照条目 source_token > 24h 内缓存 > 索引条目。
-                    // 严禁把 source_token 塞给 resolve_note_target 的 explicit_token（本分支不走裸 ID 查找）。
+                    // token 优先级：显式 --token（单目标）> 快照条目原始 token > 24h 内新鲜缓存 > 索引条目。
+                    // 注意：expand_ordinal 在快照 token 为空时会回退非 fresh 的 lookup_token，因此这里直接读快照原始 xsec_token，
+                    // 避免过期索引 token 绕过 lookup_token_fresh(24h) 检查（修审查 M-1）。
+                    let ord_idx = trimmed.parse::<usize>().unwrap_or(0).saturating_sub(1);
+                    let snap_tok = crate::token_index::read_last_search(&home_root)
+                        .and_then(|s| s.items.into_iter().nth(ord_idx)).map(|it| it.xsec_token);
                     let tok = explicit_tok.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
-                        .or_else(|| expanded.source_token.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                        .or_else(|| snap_tok.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
                         .or_else(|| crate::token_index::lookup_token_fresh(&home_root, &expanded.note_id, 24 * 3600 * 1000))
                         .or_else(|| crate::token_index::lookup_token_entry(&home_root, &expanded.note_id).map(|e| e.xsec_token))
                         .unwrap_or_default();

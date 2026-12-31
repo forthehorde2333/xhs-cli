@@ -2346,7 +2346,7 @@ fn fetch_ordinal_missing_or_out_of_range_exits_1_zero_connections_and_json_error
     std::fs::create_dir_all(home.join("bin")).unwrap();
     save_fetch_ordinal_rows(&home, &[fetch_ordinal_row("6500000000000000ff00aa01", "tokA1")]);
     let mock = spawn_routed_mock();
-    for target in ["99", "51", "2"] {
+    for target in ["37", "48", "2"] {
         let out = run_fetch_env(
             &home,
             &["--note", target, "--json"],

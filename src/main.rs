@@ -290,19 +290,8 @@ async fn cmd_mcp_args(env: Option<&str>, rest: &[String]) -> i32 {
 /// 其余（裸 note_id / note: 前缀 / URL）委托 `expand_note_target`；失败打 stderr、按需输出 JSON 并返回退 2（0 网络）。
 fn expand_write_target_or_err(raw: &str, env: Option<&str>, json_out: bool) -> Result<String, i32> {
     let home = xhs_cli::config::resolve_home(env);
-    let trimmed = raw.trim();
-    let b = trimmed.as_bytes();
-    let is_ordinal_shape = !b.is_empty() && b.len() <= 2 && b.iter().all(|c| c.is_ascii_digit()) && b[0] != b'0';
-    let result = if is_ordinal_shape {
-        let val: u32 = trimmed.parse().unwrap_or(0);
-        if (1..=50).contains(&val) {
-            xhs_cli::note_target::expand_note_target(trimmed, &home).map(|e| e.note_id)
-        } else {
-            Err(format!("序号 {trimmed} 超出范围（短序号有效范围 1..=50），请先搜索或改用完整 URL / note_id"))
-        }
-    } else {
-        xhs_cli::note_target::expand_note_target(raw, &home).map(|e| e.note_id)
-    };
+    // Spec §4.2 L101：1..=50 由 expand_note_target 按短序号处理，51..=99 及 0/051 等按普通裸 note_id。
+    let result = xhs_cli::note_target::expand_note_target(raw, &home).map(|e| e.note_id);
     match result {
         Ok(id) => Ok(id),
         Err(msg) => {

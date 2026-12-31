@@ -321,10 +321,10 @@ fn ordinal_missing_write_exits_2_and_json_error_and_zero_network() {
     // 已写 cookies（tag 非空）但未写对应序号。
     write_ordinal_cookies(&home);
     for args in [
-        vec!["like", "99"],
-        vec!["comment", "99", "--text", "好"],
+        vec!["like", "37"],
+        vec!["comment", "37", "--text", "好"],
         vec!["like", "2"],
-        vec!["like", "99", "--json"],
+        vec!["like", "37", "--json"],
     ] {
         let (code, so, se) = run_ordinal_bin(&args, &home, Some(mock.port));
         assert_eq!(code, 2, "args={args:?} 应退 2, stdout={so} stderr={se}");
@@ -335,8 +335,8 @@ fn ordinal_missing_write_exits_2_and_json_error_and_zero_network() {
         }
     }
 
-    let (ec, _, ese) = run_ordinal_bin(&["edit", "99", "--title", "新标题"], &home, Some(mock.port));
-    assert_eq!(ec, 2, "edit 99 无该序号应退 2: {ese}");
+    let (ec, _, ese) = run_ordinal_bin(&["edit", "37", "--title", "新标题"], &home, Some(mock.port));
+    assert_eq!(ec, 2, "edit 37 无该序号应退 2: {ese}");
     assert!(!ese.trim().is_empty(), "edit 序号失败 stderr 应有错误文案");
 
     // 快照 token 不被 xsec_index 串扰：索引写 tokB9 后，序号展开仍取快照 tokA1。
@@ -347,6 +347,13 @@ fn ordinal_missing_write_exits_2_and_json_error_and_zero_network() {
 
     std::thread::sleep(std::time::Duration::from_millis(80));
     assert_eq!(mock.requests.lock().unwrap().len(), 0, "序号展开失败必须 0 连接");
+    // Spec §4.2 L101 回归：`51`/`99` 超出 1..=50 序号范围，按普通裸 note_id 处理（合法 ASCII 字母数字裸 ID dry-run 退 0 且 note_oid 为原字符串）
+    for bare in ["51", "99"] {
+        let (c, so, se) = run_ordinal_bin(&["like", bare], &home, Some(mock.port));
+        assert_eq!(c, 0, "{bare} 应按裸 note_id dry-run 退 0: {se}");
+        let v: serde_json::Value = serde_json::from_str(so.trim()).unwrap();
+        assert_eq!(v["preview"]["note_oid"], bare, "裸 ID 不应被当成序号展开");
+    }
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -409,7 +416,7 @@ fn ordinal_edit_dry_run_uses_expanded_id_and_missing_edit_status_exits_2() {
     assert_eq!(v["note_id"], ORD_NOTE_ID, "edit dry-run 必须使用展开后的 note_id: {v}");
     assert!(detail_queries.lock().unwrap().iter().all(|q| q.contains(ORD_NOTE_ID)), "detail 请求必须用展开后的 note_id: {:?}", detail_queries.lock().unwrap());
 
-    let (esc, _, ese) = run_ordinal_bin(&["edit-status", "99"], &home, Some(port));
+    let (esc, _, ese) = run_ordinal_bin(&["edit-status", "37"], &home, Some(port));
     assert_eq!(esc, 2, "edit-status 99 无该序号退 2: {ese}");
     let _ = std::fs::remove_dir_all(&home);
 }
