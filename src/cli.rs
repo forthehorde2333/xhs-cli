@@ -1,6 +1,7 @@
 //! CLI 子命令：search / fetch / check / --selftest。
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Local;
@@ -1062,6 +1063,9 @@ struct PosOutcome {
     /// （缓存命中 / 该位次无可用 URL）。清单 `url` 字段据此填写，
     /// 保证 `resolution == "hd"` 时 `url` 指向真正下载的那个高清地址（§35.2 L3166「url 为原请求 URL」）。
     requested_url: Option<String>,
+    /// 本轮已成功下载字节但**本地落盘失败**（权限 / 磁盘 / 目标被占用等）：
+    /// 此类失败不得触发默认 URL 回退（网络与内容都正常，回退重下毫无意义且多一次请求）。
+    local_write_failed: bool,
 }
 
 impl PosOutcome {
@@ -1077,6 +1081,7 @@ impl PosOutcome {
             resolution: resolution.to_string(),
             warnings: Vec::new(),
             requested_url: None,
+            local_write_failed: false,
         }
     }
 
@@ -1099,6 +1104,7 @@ impl PosOutcome {
             warnings: Vec::new(),
             // 缓存命中：本轮 0 网络请求，没有「实际请求的 URL」可记。
             requested_url: None,
+            local_write_failed: false,
         }
     }
 }
@@ -1130,9 +1136,10 @@ fn validate_and_write(
         };
     };
     let dest = img_dir.join(format!("{safe_id}-{pos:02}.{ext}"));
-    if let Err(e) = std::fs::write(&dest, bytes) {
+    if let Err(e) = crate::token_index::write_bytes_atomic(&dest, bytes) {
         return PosOutcome {
             bytes: bytes.len() as u64,
+            local_write_failed: true,
             ..PosOutcome::failed(format!("写文件失败: {e}"), resolution)
         };
     }
@@ -1158,6 +1165,7 @@ fn validate_and_write(
         warnings,
         // 由调用方 `download_one` 填入本轮实际请求的 URL（脱敏后）。
         requested_url: None,
+        local_write_failed: false,
     }
 }
 
@@ -1169,20 +1177,22 @@ fn probe_cached(img_dir: &Path, safe_id: &str, pos: usize) -> Option<PosOutcome>
         let Ok(bytes) = std::fs::read(&cand) else {
             continue;
         };
-        if bytes.len() < IMAGE_MIN_BYTES || image_format(&bytes).is_none() {
+        if bytes.len() < IMAGE_MIN_BYTES {
             continue;
         }
+        let Some(fmt) = image_format(&bytes) else {
+            continue;
+        };
         let (width, height) = match crate::creator::image_size(&bytes) {
             Some((w, h, _)) => (Some(w), Some(h)),
             None => (None, None),
         };
-        let format = image_format(&bytes).unwrap_or(ext).to_string();
         return Some(PosOutcome::cached(
             to_clean_abs_path(&cand).display().to_string(),
             bytes.len() as u64,
             width,
             height,
-            format,
+            fmt.to_string(),
         ));
     }
     None
@@ -1208,26 +1218,39 @@ async fn download_one(
     out
 }
 
-/// 执行一个批内位次：空位次（无 URL / 已命中缓存）返回 `None`。
-async fn run_slot(
+/// 单个位次的完整下载：有高清候选先下高清；仅当高清失败且**不是本地写盘失败**时，
+/// 才回退默认 URL 1 次（同一张图最多 2 次图片请求）。
+#[allow(clippy::too_many_arguments)]
+async fn download_one_with_fallback(
     client: &wreq::Client,
-    plan: Option<(usize, String, &'static str)>,
     img_dir: &Path,
     safe_id: &str,
+    pos: usize,
+    src: &str,
+    hd: Option<&str>,
     user_agent: &str,
-) -> Option<(usize, &'static str, PosOutcome)> {
-    let (i, url, resolution) = plan?;
-    let out = download_one(
-        client,
-        &url,
-        img_dir,
-        safe_id,
-        i + 1,
-        user_agent,
-        resolution,
-    )
-    .await;
-    Some((i, resolution, out))
+) -> PosOutcome {
+    let Some(hd) = hd else {
+        return download_one(client, src, img_dir, safe_id, pos, user_agent, "default").await;
+    };
+    let out = download_one(client, hd, img_dir, safe_id, pos, user_agent, "hd").await;
+    if out.saved || out.local_write_failed || src.is_empty() {
+        return out;
+    }
+    let hd_err = out.error.unwrap_or_else(|| "未知原因".to_string());
+    let mut out = download_one(client, src, img_dir, safe_id, pos, user_agent, "default").await;
+    if out.saved {
+        // 回退成功：resolution 已是 "default"、requested_url 已是默认 URL，只补提示。
+        out.warnings.push(format!(
+            "第 {pos} 张高清图源不可用（{hd_err}），已回退默认清晰度成功下载"
+        ));
+    } else {
+        let default_err = out.error.unwrap_or_else(|| "未知原因".to_string());
+        out.error = Some(format!(
+            "高清与默认 URL 均失败（高清: {hd_err}；默认: {default_err}）"
+        ));
+    }
+    out
 }
 
 /// 下载一张笔记的全部图片并给出完整报告（§35.2 / Ruling-13）。///
@@ -1235,6 +1258,7 @@ async fn run_slot(
 /// - 位次处理严格按：缓存复用（0 请求）→ 网络下载（`chunks(3)` 三路并发）→
 ///   高清失败时**仅对该位次**串行回退 1 次默认 URL（同一张图最多 2 次图片请求）；
 /// - `manifest_entries` 固定按 `index = 1..=source_total` 升序、元素数恒等于 `images.len()`。
+/// - 所有单图失败记入报告/清单，函数恒返回 `Ok`；保留 `Result` 签名兼容调用方。
 pub async fn download_images_with_report(
     client: &wreq::Client,
     images: &[String],
@@ -1264,65 +1288,72 @@ pub async fn download_images_with_report(
         }
     }
 
-    // Step B：未命中缓存的位次按 chunks(3) 三路并发（保持 max_in_flight <= 3）。
-    // 本批每位次的 URL：有非空高清候选先下高清，否则直接下默认 URL。
-    for (batch_idx, chunk) in images.chunks(3).enumerate() {
-        let base = batch_idx * 3;
-        let plan: Vec<Option<(usize, String, &'static str)>> = chunk
-            .iter()
-            .enumerate()
-            .map(|(j, src)| {
-                let i = base + j;
-                if src.is_empty() || outcomes[i].is_some() {
-                    return None;
-                }
-                match hd_for(i) {
-                    Some(hd) => Some((i, hd.to_string(), "hd")),
-                    None => Some((i, src.clone(), "default")),
-                }
-            })
-            .collect();
-        let slot =
-            |k: usize| -> Option<(usize, String, &'static str)> { plan.get(k).cloned().flatten() };
-        let (ra, rb, rc) = tokio::join!(
-            run_slot(client, slot(0), img_dir, &safe_id, user_agent),
-            run_slot(client, slot(1), img_dir, &safe_id, user_agent),
-            run_slot(client, slot(2), img_dir, &safe_id, user_agent),
-        );
-        let mut hd_failures: Vec<(usize, String)> = Vec::new();
-        for (i, resolution, out) in [ra, rb, rc].into_iter().flatten() {
-            if resolution == "hd" && !out.saved {
-                hd_failures.push((i, out.error.unwrap_or_else(|| "未知原因".to_string())));
-            } else {
-                outcomes[i] = Some(out);
-            }
+    // Step B：3-worker 窗口流水线（保持 max_in_flight <= 3，无批次栅栏）：
+    // 空闲 worker 立刻领取下一个待下载位次，慢项不会阻塞后续位次。
+    // 有非空高清候选先下高清（仅非本地写盘失败才回退 1 次默认 URL），否则直接下默认 URL。
+    let mut queue: Vec<(usize, String, Option<String>)> = Vec::new();
+    for (i, src) in images.iter().enumerate() {
+        if src.is_empty() || outcomes[i].is_some() {
+            continue;
         }
-        // 高清失败的位次：本批返回后**仅对该位次**串行发 1 次默认 URL 兜底
-        // （同一张图最多 2 次图片请求，绝不重试超过 1 次回退）。
-        for (i, hd_err) in hd_failures {
-            let pos = i + 1;
-            let mut out = download_one(
-                client,
-                images[i].as_str(),
-                img_dir,
-                &safe_id,
-                pos,
-                user_agent,
-                "default",
-            )
-            .await;
-            if out.saved {
-                warnings.push(format!(
-                    "第 {pos} 张高清图源不可用（{hd_err}），已回退默认清晰度成功下载"
-                ));
-            } else {
-                let default_err = out.error.unwrap_or_else(|| "未知原因".to_string());
-                out.error = Some(format!(
-                    "高清与默认 URL 均失败（高清: {hd_err}；默认: {default_err}）"
-                ));
+        queue.push((i, src.clone(), hd_for(i).map(str::to_string)));
+    }
+    let expected_jobs = queue.len();
+    if expected_jobs > 0 {
+        let (tx_in, rx_in) = tokio::sync::mpsc::channel::<(usize, String, Option<String>)>(3);
+        let (tx_out, mut rx_out) = tokio::sync::mpsc::unbounded_channel::<(usize, PosOutcome)>();
+        let rx_in = Arc::new(tokio::sync::Mutex::new(rx_in));
+        let feeder = tokio::spawn(async move {
+            for job in queue {
+                if tx_in.send(job).await.is_err() {
+                    break;
+                }
             }
+        });
+        let mut workers = tokio::task::JoinSet::new();
+        for _ in 0..3 {
+            let rx_in = rx_in.clone();
+            let tx_out = tx_out.clone();
+            let client = client.clone();
+            let img_dir = img_dir.to_path_buf();
+            let safe_id = safe_id.clone();
+            let user_agent = user_agent.to_string();
+            workers.spawn(async move {
+                loop {
+                    let job = {
+                        let mut guard = rx_in.lock().await;
+                        guard.recv().await
+                    };
+                    let Some((i, src, hd)) = job else {
+                        break;
+                    };
+                    let out = download_one_with_fallback(
+                        &client,
+                        &img_dir,
+                        &safe_id,
+                        i + 1,
+                        &src,
+                        hd.as_deref(),
+                        &user_agent,
+                    )
+                    .await;
+                    if tx_out.send((i, out)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx_out);
+        let mut received = 0usize;
+        while received < expected_jobs {
+            let Some((i, out)) = rx_out.recv().await else {
+                break;
+            };
             outcomes[i] = Some(out);
+            received += 1;
         }
+        let _ = feeder.await;
+        while workers.join_next().await.is_some() {}
     }
 
     // 汇总：按 pos 升序，元素数恒等于 images.len()。
@@ -1394,15 +1425,6 @@ pub struct FetchedNoteOutcome {
     pub warnings: Vec<String>,
     pub fatal_error: Option<crate::error::ApiError>,
     pub note_id: String,
-}
-
-/// 单篇的评论获取策略。
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommentMode {
-    None,
-    FirstPageTolerant,
-    AllStrict,
 }
 
 /// 评论请求计划（在 cli.rs 用公开 http::get_api_typed 实现页数与总请求预算，
@@ -1957,24 +1979,6 @@ fn floor_char_boundary(s: &str, idx: usize) -> usize {
     let mut i = idx.min(s.len());
     while i > 0 && !s.is_char_boundary(i) { i -= 1; }
     i
-}
-
-#[allow(dead_code)]
-async fn fetch_one_note(
-    session: &mut crate::session::Session,
-    img_client: Option<&wreq::Client>,
-    url: &str,
-    note_id: &str,
-    img_dir: &Path,
-    mode: CommentMode,
-    user_agent: &str,
-) -> Result<FetchedNoteOutcome, crate::error::ApiError> {
-    let plan = match mode {
-        CommentMode::None => CommentPlan::none(),
-        CommentMode::FirstPageTolerant => CommentPlan::first_page(),
-        CommentMode::AllStrict => CommentPlan::full_strict(),
-    };
-    fetch_one_note_with_plan(session, img_client, url, note_id, img_dir, plan, false, None, user_agent).await.map(|(o, _)| o)
 }
 
 #[allow(clippy::too_many_arguments)]

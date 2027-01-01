@@ -1,6 +1,5 @@
 use xhs_cli::cli::{
-    FetchNoteOptions, SearchCommandOpts, cmd_check, cmd_fetch_note, cmd_fetch_with_opts,
-    cmd_search_with_opts, selftest,
+    FetchNoteOptions, SearchCommandOpts, cmd_check, cmd_fetch_note, cmd_search_with_opts, selftest,
 };
 use xhs_cli::cli_args::{ParsedArgs, parse_args};
 use xhs_cli::interact_api::{comment_payload, comment_like_payload, delete_comment_payload, exec_write_post, note_fav_payload, note_like_payload};
@@ -178,7 +177,6 @@ async fn cmd_search_args(env: Option<&str>, rest: &[String]) -> i32 {
 
 async fn cmd_fetch_unified(env: Option<&str>, rest: &[String]) -> i32 {
     let Some(p) = parse_or_report(rest, &xhs_cli::cli_args::FETCH_SPEC, false) else { return 2; };
-    let _ = cmd_fetch_with_opts; // 保留 Task 10 薄包装引用（目录模式改走带 flags 兄弟函数）。
     // Spec §21 参数语义层：拒绝 obsidian/summary/live-photos/video/fields 等本批未接线 flag，
     // 避免 FETCH_SPEC 扩写后这些 flag 能通过 parse_args 却被静默忽略（Ruling-6）。
     if let Err(e) = xhs_cli::semantic_args::validate_semantic_args("fetch", &p) {

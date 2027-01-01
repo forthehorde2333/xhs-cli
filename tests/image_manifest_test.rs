@@ -1538,3 +1538,72 @@ fn dir_mode_without_images_writes_no_manifest_and_makes_zero_image_requests() {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// Task 10：本地写盘失败（落盘错误）绝不回退默认 URL（不额外发图片请求）。
+#[tokio::test]
+async fn local_write_failure_does_not_fallback_to_default_url() {
+    let dir = tmp_dir("local-write-fail");
+    let mock = spawn_image_only(vec![
+        ("/hd/1".to_string(), (200, webp_vp8_bytes(2048, None))),
+        ("/img/1".to_string(), (200, webp_vp8_bytes(2048, None))),
+    ]);
+    // 目标文件名由 safe_note_id_for_file("noteFail") + "-01.webp" 决定；先建同名空目录，
+    // 让原子 rename 覆盖失败，同时 probe_cached 读目录失败会跳过缓存。
+    std::fs::create_dir_all(dir.join("noteFail-01.webp")).unwrap();
+    let images = vec![format!("{}/img/1", mock.base_url)];
+    let hd = vec![format!("{}/hd/1", mock.base_url)];
+    let client = xhs_cli::http::build_client().unwrap();
+    let report = download_images_with_report(&client, &images, Some(&hd), &dir, "noteFail", UA)
+        .await
+        .unwrap();
+    assert_eq!(report.manifest_entries.len(), 1, "{report:?}");
+    let e = &report.manifest_entries[0];
+    assert!(!e.saved, "写盘失败必须记为未保存: {e:?}");
+    let err = e.error.clone().unwrap_or_default();
+    assert!(err.contains("失败"), "错误应含「失败」: {err}");
+    assert!(!err.contains("均失败"), "写盘失败不是双 URL 失败: {err}");
+    assert_eq!(mock.count("/hd/1"), 1, "高清只请求 1 次");
+    assert_eq!(mock.count("/img/1"), 0, "本地写盘失败不得回退默认 URL");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Task 10：3-worker 窗口流水线——慢的第 1 张不阻塞后续位次（旧 chunks(3) 批次栅栏会让 /img/3 等到整批完成）。
+#[tokio::test]
+async fn window_pipeline_slides_past_slow_first_item() {
+    let dir = tmp_dir("window-pipeline");
+    let first_started = Arc::new(AtomicBool::new(false));
+    let fourth_arrived = Arc::new(AtomicBool::new(false));
+    let fourth_before_first_done = Arc::new(AtomicBool::new(false));
+    let fs = first_started.clone();
+    let fa = fourth_arrived.clone();
+    let fb = fourth_before_first_done.clone();
+    let mock = spawn_mock(Arc::new(move |_m: &str, path: &str, _base: &str| {
+        if path.ends_with("/img/0") {
+            fs.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(500));
+            if fa.load(Ordering::SeqCst) {
+                fb.store(true, Ordering::SeqCst);
+            }
+        } else if path.ends_with("/img/3") {
+            fa.store(true, Ordering::SeqCst);
+        }
+        (200, webp_vp8_bytes(2048, None))
+    }));
+    let images: Vec<String> = (0..5).map(|i| format!("{}/img/{i}", mock.base_url)).collect();
+    let client = xhs_cli::http::build_client().unwrap();
+    let report = download_images_with_report(&client, &images, None, &dir, "noteWin", UA)
+        .await
+        .unwrap();
+    assert!(first_started.load(Ordering::SeqCst), "第 1 张应已开始");
+    assert!(
+        fourth_before_first_done.load(Ordering::SeqCst),
+        "第 4 张（/img/3）应在第 1 张（/img/0）完成前就已发起——窗口流水线不得被慢项阻塞"
+    );
+    assert_eq!(report.ok.len(), 5, "{report:?}");
+    let idx: Vec<usize> = report.manifest_entries.iter().map(|e| e.index).collect();
+    assert_eq!(idx, vec![1, 2, 3, 4, 5], "清单严格保序");
+    for e in &report.manifest_entries {
+        assert!(e.saved, "{e:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
