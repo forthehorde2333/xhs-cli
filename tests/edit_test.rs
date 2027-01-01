@@ -958,6 +958,16 @@ fn run_edit_cli(args: &[&str], mock: &CliMock, home_tag: &str) -> (i32, serde_js
         home.join("bin").join("cookies.json"),
         r#"{"cookies":[{"name":"a1","value":"test-a1-value"},{"name":"gid","value":"test-gid"},{"name":"web_session","value":"test-web-session"},{"name":"webBuild","value":"6.32.2"}]}"#,
     ).unwrap();
+    // 预写 ds 缓存：CLI 子进程 signed_request_params 会走 ds_pair()，无缓存时会回源真实
+    // https://as.xiaohongshu.com/api/sec/v1/ds（CI 上超时）。此 mock 未提供 /ds 路由，故用缓存。
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    std::fs::write(
+        home.join("bin").join("ds_cache.json"),
+        format!(r#"{{"dsl":"1700000000000","fetched_at_ms":{now_ms},"dsllt":{now_ms}}}"#),
+    ).unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_xhs-cli"))
         .args(args)
         .env("XHS_HOME", &home)

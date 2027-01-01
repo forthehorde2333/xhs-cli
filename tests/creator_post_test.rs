@@ -57,6 +57,10 @@ fn spawn_backend(upload_fails_second: bool, post_status: &str, post_body: &str) 
             let first = text.lines().next().unwrap_or("").to_string();
             let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
             let body_str = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+            if path.contains("/api/sec/v1/ds") {
+                respond(&mut stream, "200 OK", r#"<html><script>function getdss() { return '1700000000000'; }</script></html>"#);
+                continue;
+            }
             if path.contains("/user/me") {
                 ev.lock().unwrap().push("GET user/me".to_string());
                 respond(&mut stream, "200 OK", r#"{"code":0,"success":true,"data":{"user_id":"u-test"}}"#);
@@ -125,7 +129,8 @@ fn run_post(args: &[&str], port: u16) -> (i32, String) {
         .args(args)
         .env("XHS_HOME", &tmp)
         .env("XHS_EDITH_BASE_URL_OVERRIDE", &base)
-        .env("XHS_ROS_BASE_URL_OVERRIDE", base)
+        .env("XHS_DS_BASE_URL_OVERRIDE", format!("{base}/api/sec/v1/ds?appId=xhs-pc-web"))
+        .env("XHS_ROS_BASE_URL_OVERRIDE", &base)
         .output().unwrap();
     (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
 }

@@ -8,6 +8,9 @@ fn temp_home(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("xhs_rev2_{}_{}_{}", tag, std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
     std::fs::create_dir_all(d.join("bin")).unwrap();
     std::fs::write(d.join("bin/cookies.json"), r#"{"cookies":[{"name":"a1","value":"test_a1_value"},{"name":"web_session","value":"orig_session"},{"name":"gid","value":"test_gid_123"}]}"#).unwrap();
+    // 预写 ds 缓存，避免子进程 signed_request_params 回源真实 https://as.xiaohongshu.com/api/sec/v1/ds
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    std::fs::write(d.join("bin/ds_cache.json"), format!(r#"{{"dsl":"1700000000000","fetched_at_ms":{now_ms},"dsllt":{now_ms}}}"#)).unwrap();
     d
 }
 
