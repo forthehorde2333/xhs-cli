@@ -684,7 +684,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
     #[test]
-    #[test]
     fn single_guard_heartbeat_prevents_stale_takeover_for_3_3s() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let home = tmp_dir("lock-single-guard-hb");
@@ -715,8 +714,8 @@ mod tests {
         assert!(!home.join("bin").join("xsec_index.lock").exists());
         let _ = std::fs::remove_dir_all(&home);
     }
-
-    fn lock_owner_token_has_pid_and_unique_suffix() {
+    #[test]
+fn lock_owner_token_has_pid_and_unique_suffix() {
         let a = lock_owner_token();
         let b = lock_owner_token();
         let prefix = format!("{}-", std::process::id());
