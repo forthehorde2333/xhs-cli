@@ -360,6 +360,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
                     && total_business_requests >= MAX_TOTAL_SEARCH_REQUESTS
                     && out.pages_fetched > 0
                     && !out.last_page_explicit_empty
+                    && !out.last_page_has_more_explicit_false
                     && out.rows.len() < opts.count
                 {
                     warnings.push(format!(
