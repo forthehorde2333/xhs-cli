@@ -3164,3 +3164,332 @@ fn t9_fetch_ordinal_precheck_still_zero_network_on_bad_ordinal() {
     assert_eq!(mock.conns.load(Ordering::SeqCst), 0, "序号展开失败总连接数必须为 0");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// Spec §6 属性测试：固定种子 XorShift64。
+struct PropXorShift(u64);
+
+impl PropXorShift {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next_u64() % n as u64) as usize
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CommentRespSpec {
+    Ok { has_more: bool, sub_more: bool },
+    Http500,
+    Biz500,
+}
+
+/// 生成 50 组响应脚本（每组 260 条，足够覆盖 200 预算 + 多余请求）；每条同时存下 has_more/sub_more。
+fn comment_budget_scripts() -> Vec<Vec<CommentRespSpec>> {
+    let mut rng = PropXorShift(0x2027_0102_5A5A_1234);
+    let mut scripts = Vec::new();
+    for case in 0..50 {
+        let mut script = Vec::with_capacity(260);
+        for _ in 0..260 {
+            // 加权混合三种普通响应，保证大量 case 能持续推进直至逼近或触发预算。
+            let pick = rng.below(10);
+            let spec = if pick < 6 {
+                CommentRespSpec::Ok {
+                    has_more: rng.below(5) != 0,
+                    sub_more: rng.below(2) == 0,
+                }
+            } else if pick < 8 {
+                CommentRespSpec::Http500
+            } else {
+                CommentRespSpec::Biz500
+            };
+            script.push(spec);
+        }
+        // 前 5 组强制第 1 页 has_more=true 且带 sub，避免纯随机偶发第一页直接停止。
+        if case < 5 {
+            script[0] = CommentRespSpec::Ok { has_more: true, sub_more: true };
+        }
+        scripts.push(script);
+    }
+    scripts
+}
+
+fn render_comment_script_resp(spec: CommentRespSpec, seq: usize) -> (u16, Vec<(String, String)>, String) {
+    match spec {
+        CommentRespSpec::Http500 => (
+            500,
+            vec![],
+            "{\"success\":false,\"code\":500000,\"msg\":\"mock http 500\"}".to_string(),
+        ),
+        CommentRespSpec::Biz500 => (
+            200,
+            vec![],
+            "{\"success\":false,\"code\":500,\"msg\":\"mock biz 500\"}".to_string(),
+        ),
+        CommentRespSpec::Ok { has_more, sub_more } => {
+            let rows: Vec<_> = (0..5)
+                .map(|i| {
+                    let k = seq * 5 + i;
+                    serde_json::json!({
+                        "id": format!("r{k}"),
+                        "content": format!("评论{k}"),
+                        "sub_comment_has_more": sub_more,
+                        "sub_comment_cursor": "sc0",
+                        "user_info": {"nickname": "u", "user_id": format!("u{k}")}
+                    })
+                })
+                .collect();
+            (
+                200,
+                vec![],
+                serde_json::json!({
+                    "success": true,
+                    "code": 0,
+                    "data": {"has_more": has_more, "cursor": format!("c{seq}"), "comments": rows}
+                })
+                .to_string(),
+            )
+        }
+    }
+}
+
+/// 单跑一个 (case, flag) 组合：服务端用原子计数器记录实际收到的 page / sub/page 请求总数。
+fn run_one_comment_budget_case(
+    case: usize,
+    script: Vec<CommentRespSpec>,
+    flag: &str,
+    budget: usize,
+) {
+    let home = tmp_home(&format!("prop-budget-{case}-{}", if budget == 40 { "r" } else { "f" }));
+    write_valid_cookies(&home);
+    let comment_hits = Arc::new(AtomicUsize::new(0));
+    let hits2 = Arc::clone(&comment_hits);
+    let mock = spawn_raw_mock(move |_m, path, _b| {
+        if path.starts_with("/api/sns/web/v2/user/me") {
+            return (200, vec![], user_me_body());
+        }
+        if path.starts_with("/api/sns/web/v1/feed") {
+            return (200, vec![], w6_feed_body("68abc123"));
+        }
+        if path.starts_with("/api/sns/web/v2/comment/page")
+            || path.starts_with("/api/sns/web/v2/comment/sub/page")
+        {
+            let idx = hits2.fetch_add(1, Ordering::SeqCst) as usize;
+            if idx < script.len() {
+                return render_comment_script_resp(script[idx], idx);
+            }
+            // 超出预生成脚本后仍返回 has_more=true 成功响应，若预算失效也只会暴露超限而非提前自然结束。
+            return render_comment_script_resp(
+                CommentRespSpec::Ok { has_more: true, sub_more: true },
+                idx,
+            );
+        }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    let out_dir = home.join("out");
+    let out = run_fetch_env(
+        &home,
+        &[
+            "--note",
+            "https://www.xiaohongshu.com/explore/68abc123?xsec_token=ABxyz",
+            flag,
+            "--json",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ],
+        &mock.base_url,
+        &[
+            ("XHS_COMMENT_DELAY_MS", "0"),
+            ("XHS_FETCH_NOTE_GAP_MS", "0"),
+            ("XHS_SEARCH_PAGE_GAP_MS", "0"),
+            ("XHS_SEARCH_KEYWORD_GAP_MS", "0"),
+        ],
+    );
+    // 给少量迟到连接 50ms 落账窗口后再核对服务端计数，避免漏计极晚期到达的请求。
+    std::thread::sleep(Duration::from_millis(50));
+    let total = comment_hits.load(Ordering::SeqCst);
+    let code = out.status.code();
+    assert!(
+        matches!(code, Some(0) | Some(1)),
+        "case {case} {flag}: 普通失败不得退风控/登录码 3/5，实际 {code:?}, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        total <= budget,
+        "case {case} {flag}: 服务端实收评论请求 {total} 超过预算 {budget}"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn prop_comment_http_total_budget_50_scripts_parallel() {
+    let started = std::time::Instant::now();
+    let scripts = comment_budget_scripts();
+    assert_eq!(scripts.len(), 50);
+
+    // 25 组 --replies (max_total_requests=40) + 25 组 --full-comments (max_total_requests=200)。
+    let mut jobs: Vec<(usize, Vec<CommentRespSpec>, &'static str, usize)> = Vec::new();
+    for (i, s) in scripts.into_iter().enumerate() {
+        if i < 25 {
+            jobs.push((i, s, "--replies", 40));
+        } else {
+            jobs.push((i, s, "--full-comments", 200));
+        }
+    }
+
+    // 固定 8 个 worker 并行执行 CLI 子进程，避免 50 个进程同时 spawn 造成资源尖峰。
+    let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(jobs)));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let q = Arc::clone(&queue);
+        handles.push(std::thread::spawn(move || {
+            loop {
+                let job = { q.lock().unwrap().pop_front() };
+                match job {
+                    Some((case, script, flag, budget)) => {
+                        run_one_comment_budget_case(case, script, flag, budget);
+                    }
+                    None => break,
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("budget worker panicked");
+    }
+    let elapsed = started.elapsed();
+    eprintln!("prop_comment_http_total_budget_50_scripts_parallel elapsed={elapsed:?}");
+    assert!(elapsed.as_secs() < 90, "50 组预算测试耗时 {:?} 超过 90s", elapsed);
+}
+
+#[test]
+fn comment_risk_461_and_300013_stop_immediately_no_further_comment_requests() {
+    for mode in ["http_461", "biz_300013"] {
+        let home = tmp_home(&format!("risk-stop-{mode}"));
+        write_valid_cookies(&home);
+        let comment_total = Arc::new(AtomicUsize::new(0));
+        let hits_at_risk = Arc::new(AtomicUsize::new(usize::MAX));
+        let total_c = Arc::clone(&comment_total);
+        let risk_c = Arc::clone(&hits_at_risk);
+        let mock = spawn_raw_mock(move |_m, path, _b| {
+            if path.starts_with("/api/sns/web/v2/user/me") {
+                return (200, vec![], user_me_body());
+            }
+            if path.starts_with("/api/sns/web/v1/feed") {
+                return (200, vec![], w6_feed_body("68abc123"));
+            }
+            if path.starts_with("/api/sns/web/v2/comment/sub/page") {
+                let n = total_c.fetch_add(1, Ordering::SeqCst) + 1;
+                return (
+                    200,
+                    vec![],
+                    serde_json::json!({
+                        "success": true, "code": 0,
+                        "data": {"has_more": false, "cursor": format!("sc{n}"), "comments": [{"id": format!("sub{n}"), "content": "子评"}]}
+                    })
+                    .to_string(),
+                );
+            }
+            if path.starts_with("/api/sns/web/v2/comment/page") {
+                let n = total_c.fetch_add(1, Ordering::SeqCst) + 1;
+                let cursor = path
+                    .split("cursor=")
+                    .nth(1)
+                    .and_then(|s| s.split('&').next())
+                    .unwrap_or("");
+                if cursor.is_empty() {
+                    // 第一页正常返回 2 条带子评论的根评论，诱导后续 sub/page 请求。
+                    let rows: Vec<_> = (0..2)
+                        .map(|i| {
+                            serde_json::json!({
+                                "id": format!("root{i}"),
+                                "content": "根评论",
+                                "sub_comment_has_more": true,
+                                "sub_comment_cursor": "sc0",
+                                "user_info": {"nickname": "u", "user_id": format!("u{i}")}
+                            })
+                        })
+                        .collect();
+                    return (
+                        200,
+                        vec![],
+                        serde_json::json!({
+                            "success": true, "code": 0,
+                            "data": {"has_more": true, "cursor": "page2", "comments": rows}
+                        })
+                        .to_string(),
+                    );
+                }
+                // 首次返回风控响应时，冻结当时的累计评论请求数（含本次）。
+                let _ = risk_c.compare_exchange(usize::MAX, n, Ordering::SeqCst, Ordering::SeqCst);
+                if mode == "http_461" {
+                    return (
+                        461,
+                        vec![("verifytype".into(), "60".into()), ("verifyuuid".into(), "vu-stop".into())],
+                        "{\"success\":false}".to_string(),
+                    );
+                }
+                return (
+                    200,
+                    vec![],
+                    "{\"success\":false,\"code\":300013,\"msg\":\"访问频次异常\"}".to_string(),
+                );
+            }
+            (200, vec![], "{\"success\":true,\"data\":{}}".into())
+        });
+        // 不传 --images 避免图片请求干扰计数；传 --full-comments 预算 200，若不止血必继续打满。
+        let out_dir = home.join("out");
+        let out = run_fetch_env(
+            &home,
+            &[
+                "--note",
+                "https://www.xiaohongshu.com/explore/68abc123?xsec_token=ABxyz",
+                "--full-comments",
+                "--json",
+                "--out",
+                out_dir.to_str().unwrap(),
+            ],
+            &mock.base_url,
+            &[
+                ("XHS_COMMENT_DELAY_MS", "0"),
+                ("XHS_FETCH_NOTE_GAP_MS", "0"),
+            ],
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        let reqs = mock.requests.lock().unwrap();
+        let page_reqs = reqs
+            .iter()
+            .filter(|(_, p)| p.starts_with("/api/sns/web/v2/comment/page"))
+            .count();
+        let sub_reqs = reqs
+            .iter()
+            .filter(|(_, p)| p.starts_with("/api/sns/web/v2/comment/sub/page"))
+            .count();
+        assert_eq!(
+            out.status.code(),
+            Some(5),
+            "{mode}: 风控必须退 5，stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(page_reqs, 2, "{mode}: 第 2 页触发风控后不得再发一级评论请求");
+        let at_risk = hits_at_risk.load(Ordering::SeqCst);
+        let final_total = comment_total.load(Ordering::SeqCst);
+        assert!(at_risk >= 2 && at_risk < 200, "{mode}: 风控前请求计数异常 at_risk={at_risk}");
+        assert_eq!(
+            final_total, at_risk,
+            "{mode}: 风控响应后仍新增了 {} 次评论请求（at_risk={at_risk}, final={final_total}）",
+            final_total.saturating_sub(at_risk)
+        );
+        assert!(sub_reqs < 200, "{mode}: sub/page 次数异常");
+        drop(reqs);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
