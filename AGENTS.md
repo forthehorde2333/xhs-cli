@@ -3,7 +3,7 @@
 xhs-cli（原名 xhs-search）是小红书社区搜索与互动的 Rust 单文件 exe（Windows x64，不依赖 Python/Node/Spider_XHS），支持 search / fetch / check / --selftest / login send / login verify / comment / like / fav / delete-comment / like-comment / upload / post / risk-verify。
 
 ## 结构
-- `src/`：`cli.rs`、`cli_args.rs`、`config.rs`、`doctor.rs`、`http.rs`、`headers.rs`、`session.rs`、`error.rs`、`interact_api.rs`、`creator.rs`、`edit_api.rs`、`mcp.rs`、`risk_verify.rs`、`ds.rs`、`login.rs`、`profile.rs`、`token_index.rs`、`websectiga.rs`、`state.rs`、`signcfg.rs`、`output.rs`；`sign/`（mns、xs、xs_common、b1、rap、aes、deflate、state）；`crypto/`（a1、des、ssk）；`api/`（search / feed / comment）
+- `src/`：`cli.rs`、`cli_args.rs`、`config.rs`、`doctor.rs`、`http.rs`、`headers.rs`、`session.rs`、`error.rs`、`interact_api.rs`、`creator.rs`、`edit_api.rs`、`mcp.rs`、`risk_verify.rs`、`ds.rs`、`login.rs`、`profile.rs`、`token_index.rs`、`websectiga.rs`、`state.rs`、`signcfg.rs`、`output.rs`、`note_target.rs`（短序号与目标解析）、`search_extra.rs`（搜索筛选解析）、`semantic_args.rs`（语义参数校验）、`csv_safe.rs`（CSV 公式注入防护）、`sanitize.rs`（终端/控制字符清洗）；`sign/`（mns、xs、xs_common、b1、rap、aes、deflate、state）；`crypto/`（a1、des、ssk）；`api/`（search / feed / comment / drift 响应漂移检测）
 - `assets/`：签名常量与指纹模板（含发布用 RAP 指纹模板，来源 Spider_XHS，MIT）；`tests/`：离线测试与 golden fixtures
 - `Cargo.toml`：bin 名 `xhs-cli`，edition 2024；`XHS_HOME` 缺省 `~/.xhs-search`（数据目录名保持不变）
 

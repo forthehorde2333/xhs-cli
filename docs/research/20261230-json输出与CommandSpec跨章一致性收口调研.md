@@ -5,7 +5,7 @@
 
 ## 背景：从 npm/GitHub 代码包参考转向 Spec 内部自动交叉审计
 - 本轮 GitHub REST API 匿名配额（60 次/小时）在前几轮检索中耗尽（`rate_limit` 实测 `remaining: 0`，需等待约 22 分钟至重置点 `1798628066`），本机 7890 代理未开、raw.githubusercontent.com 存在 DNS 污染（前序轮已实测确认）。
-- 改用**不占 GitHub API 配额的 npm registry 官方直连**下载解包了两个新发现的包到 `C:/Users/13106/AppData/Local/Temp/npm-xhs-73/`：
+- 改用**不占 GitHub API 配额的 npm registry 官方直连**下载解包了两个新发现的包到 `<TEMP>/npm-xhs-73/`：
   - `xhs-cli@1.4.2`（GitHub `joohw/xhs-cli`，Puppeteer 创作者工具）：`postValidate.js` 验证了「标题长度 ≤20、正文 10~1000 字、标签 ≤10 个且单个 ≤50 字、图片 1..18 张、上传前本地文件存在性与可读性检查」——其中图片数量/文件大小和文案长度我们 Spec §9/§16/§43 已做；它是浏览器填表路线，对我们的纯 API 工具借鉴有限，但其 `get_metrics` 对页面未返回指标的处理（关键词匹配不到直接 `findMetric` 回退字符串 `"0"`）恰好是一个**反面教材**：平台没返回的数据被硬填成 `"0"` 会让运营者误以为自己笔记零阅读/零涨粉，印证了我们 §74.2 `note-stats`「缺失指标一律输出 `null` 不填 0」设计的正确性。
   - `xhs-mcp@0.9.0`（GitHub `algovate/xhs-mcp` / `mafanding/xhs-mcp`）：文档明确写出 `CommentRejected`（平台明确拒绝）与 `CommentUnconfirmed`（发出后未确认）区分、双目标参数同时传入时 ID 必须一致否则报错、`--local` 本地会话文件状态检查（`present`/`missing`/`unreadable`）——经核对本仓库 Spec §14 已有 `UNCERTAIN_POST` 与 §36 `created_comment_id` 覆盖，且 MCP `status` 类工具不在严格 10 工具白名单内，不重复添加。
 - 随后转向对本仓库 74 章巨型 Spec 做**脚本化跨章自动交叉审计**（直接读取当前磁盘 `D:/Atlas/Project/xhs-cli` 的 `src/cli_args.rs`、`src/cli.rs`、`src/main.rs`、`src/interact_api.rs` 与 Spec 全文做正则/集合比对），发现以下 6 个按 Spec 写代码**必然导致测试失败或全 null 错误输出**的真实冲突。
