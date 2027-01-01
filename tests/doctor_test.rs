@@ -14,6 +14,9 @@ fn tmp_home(tag: &str) -> PathBuf {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     ));
     std::fs::create_dir_all(dir.join("bin")).unwrap();
+    // 预写 ds 缓存：doctor --check-network 探针签名会走 ds_pair()，无缓存时会回源真实 DS 接口超时。
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    std::fs::write(dir.join("bin/ds_cache.json"), format!(r#"{{"dsl":"1700000000000","fetched_at_ms":{now_ms},"dsllt":{now_ms}}}"#)).unwrap();
     dir
 }
 
