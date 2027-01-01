@@ -132,30 +132,33 @@ fn fresh_held_lock_times_out_after_about_3_5s() {
     std::fs::create_dir_all(&bin).unwrap();
     let lock = bin.join("xsec_index.lock");
     std::fs::write(&lock, "other-owner").unwrap();
-    // 模拟活跃持锁者不断刷新锁新鲜度（mtime），使锁在 3.5s 等待期间不成为陈旧锁。
+
+    // external_writer_refresh 刻意模拟「外部非协作进程」（不走本库 IndexLockGuard 心跳、只手动刷新 mtime 的进程），
+    // 验证面对这类外部持锁者时本库 acquire_index_lock 不会误判 stale、会等待约 3.5s 超时且不删他人锁。
+    // 本库 IndexLockGuard 自身心跳保活由新增的 real_heartbeat_lock_holds_mutex_beyond_stale_window 覆盖（不依赖手搓刷 mtime）。
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop2 = stop.clone();
+    let stop2 = std::sync::Arc::clone(&stop);
     let lock2 = lock.clone();
-    let keeper = std::thread::spawn(move || {
+    let external_writer_refresh = std::thread::spawn(move || {
         while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
             if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&lock2) {
-                let _ = f.set_modified(std::time::SystemTime::now());
+                let _ = f.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()));
             }
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            std::thread::sleep(std::time::Duration::from_millis(150));
         }
     });
 
     let start = std::time::Instant::now();
     let err = save_search_tokens(&home, &[row("note-timeout", "tok")]).unwrap_err();
     let elapsed = start.elapsed();
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = keeper.join();
     assert!(err.contains("超时") && err.contains("锁"), "超时错误文案: {err}");
     assert!(elapsed >= std::time::Duration::from_millis(3_200), "应等待接近 3.5s 超时，实际 {elapsed:?}");
     assert!(elapsed < std::time::Duration::from_secs(6), "不应远超 3.5s 超时，实际 {elapsed:?}");
     assert!(lock.exists(), "超时不应误删他人的新鲜锁");
     assert_eq!(std::fs::read_to_string(&lock).unwrap().trim(), "other-owner");
     assert!(load_index(&home).is_empty());
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = external_writer_refresh.join();
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -530,6 +533,8 @@ fn save_last_search_lock_timeout_returns_err_without_overwriting() {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop2 = stop.clone();
     let lock2 = lock_path.clone();
+    // 保留手搓刷 mtime 的 keeper（Spec §4.3 允许的外部非协作持锁者模拟）：此处测试对象是「外部进程手动刷 mtime 长期占锁」时
+    // 快照写/清的超时与降级行为，非 IndexLockGuard 自身心跳（自身心跳已由 real_heartbeat_lock_holds_mutex_beyond_stale_window 覆盖）。
     let keeper = std::thread::spawn(move || {
         while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
             if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&lock2) {
@@ -558,6 +563,8 @@ fn clear_last_search_lock_timeout_still_clears_snapshot() {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop2 = stop.clone();
     let lock2 = lock_path.clone();
+    // 保留手搓刷 mtime 的 keeper（Spec §4.3 允许的外部非协作持锁者模拟）：此处测试对象是「外部进程手动刷 mtime 长期占锁」时
+    // 快照写/清的超时与降级行为，非 IndexLockGuard 自身心跳（自身心跳已由 real_heartbeat_lock_holds_mutex_beyond_stale_window 覆盖）。
     let keeper = std::thread::spawn(move || {
         while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
             if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&lock2) {
@@ -623,4 +630,77 @@ fn save_search_results_and_snapshot_writes_both_under_single_pass() {
     assert!(xhs_cli::token_index::load_index(&home).contains_key("note3333"));
     assert!(read_last_search(&home).unwrap().items.is_empty());
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn real_heartbeat_lock_holds_mutex_beyond_stale_window() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let total_start = std::time::Instant::now();
+    let home = std::sync::Arc::new(tmp_home("lock-hb-mutex"));
+    let lock_path = home.join("bin").join("xsec_index.lock");
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+
+    // 4 个写线程并发调用公开 API save_search_tokens 持续 3.6s（跨过 3.0s stale 阈值，覆盖 3.3s 窗口），
+    // 全程由库内真实 IndexLockGuard 心跳保活。判据：
+    // 1) 监控线程观测锁文件存续期间 mtime 始终新鲜（age < 2.5s，心跳 300ms 刷新有效，未被误判 stale 抢锁）；
+    // 2) 每个线程写入的一组互不相同的键（总计 < MAX_ENTRIES=500，不触发容量淘汰）最终全部存在于索引中
+    //    —— 若心跳失效导致锁被 stale 抢占或临界区重叠，load_index→merge→写回会发生读改写丢失。
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let stale_heartbeat_observed = std::sync::Arc::new(AtomicBool::new(false));
+
+    let monitor = std::thread::spawn({
+        let lp = lock_path.clone();
+        let stop = std::sync::Arc::clone(&stop);
+        let stale = std::sync::Arc::clone(&stale_heartbeat_observed);
+        move || {
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok(md) = std::fs::metadata(&lp) {
+                    if let Ok(mtime) = md.modified() {
+                        if let Ok(age) = mtime.elapsed() {
+                            if age.as_millis() > 2_500 {
+                                stale.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    });
+
+    let mut handles = Vec::new();
+    for t in 0..4u32 {
+        let h = std::sync::Arc::clone(&home);
+        let stop_c = std::sync::Arc::clone(&stop);
+        handles.push(std::thread::spawn(move || {
+            let my_ids: Vec<String> = (0..20u32).map(|i| format!("w{t}-k{i:02}")).collect();
+            let mut rounds = 0u32;
+            while !stop_c.load(Ordering::Relaxed) {
+                for (idx, id) in my_ids.iter().enumerate() {
+                    // 外部锁超时（3.5s）时单次 Err 允许重试（属正常互斥拒绝），但不能出现部分写入或锁外并发覆盖。
+                    let _ = save_search_tokens(&h, &[row(id, &format!("tok-{t}-{rounds}-{idx}"))]);
+                }
+                rounds += 1;
+            }
+            (rounds >= 1, my_ids)
+        }));
+    }
+
+    std::thread::sleep(std::time::Duration::from_millis(3_600));
+    stop.store(true, Ordering::Relaxed);
+    monitor.join().unwrap();
+    let results: Vec<(bool, Vec<String>)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let elapsed = total_start.elapsed();
+
+    assert!(elapsed >= std::time::Duration::from_millis(3_300), "观察窗口应 >= 3.3s，实际 {elapsed:?}");
+    assert!(!stale_heartbeat_observed.load(Ordering::Relaxed), "心跳保活期间锁文件 mtime 不应超过 2.5s 未刷新");
+    let idx = load_index(&home);
+    for (ok, ids) in &results {
+        assert!(*ok, "每个写线程在 3.6s 内至少完成一轮重试");
+        for id in ids {
+            assert!(idx.contains_key(id), "真实心跳锁下键 {id} 不得丢失（互斥被击穿导致读改写覆盖）");
+        }
+    }
+    assert!(!lock_path.exists(), "全部守卫释放后锁文件应被清理");
+    let _ = std::fs::remove_dir_all(home.as_ref());
 }
