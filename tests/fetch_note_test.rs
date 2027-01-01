@@ -114,7 +114,9 @@ fn spawn_mock_with_feed(
                     r2.lock()
                         .unwrap()
                         .push((method.clone(), format!("{path} BODY={body_str}")));
-                    let body = if path.starts_with("/api/sns/web/v2/user/me") {
+                    let body = if path.starts_with("/api/sec/v1/ds") {
+                        serde_json::Value::String("<html><script>function getdss() { return '1700000000000'; }</script></html>".to_string())
+                    } else if path.starts_with("/api/sns/web/v2/user/me") {
                         serde_json::json!({"success": true, "data": {"user_id": "mock-user-1"}})
                     } else if path.starts_with("/api/sns/web/v1/feed")
                         && feed_body == "__DEFAULT_NOTE__"
@@ -201,6 +203,8 @@ fn run_fetch(home: &Path, args: &[&str], override_url: Option<&str>) -> std::pro
     cmd.env_remove("XHS_EDITH_BASE_URL_OVERRIDE");
     if let Some(u) = override_url {
         cmd.env("XHS_EDITH_BASE_URL_OVERRIDE", u);
+        // 同步 DS 路由到本地 mock，避免 signed_request_params 回源真实 as.xiaohongshu.com（CI 超时）。
+        cmd.env("XHS_DS_BASE_URL_OVERRIDE", format!("{u}/api/sec/v1/ds?appId=xhs-pc-web"));
     }
     cmd.output().expect("run xhs-cli fetch")
 }
@@ -627,7 +631,11 @@ where
                     r2.lock()
                         .unwrap()
                         .push((method.clone(), format!("{path} BODY={body_str}")));
-                    let (status, body, extra) = handler(&method, &path, &body_str);
+                    let (status, body, extra) = if path.starts_with("/api/sec/v1/ds") {
+                        (200, "<html><script>function getdss() { return '1700000000000'; }</script></html>".to_string(), Vec::new())
+                    } else {
+                        handler(&method, &path, &body_str)
+                    };
                     let status_line = match status {
                         200 => "200 OK".to_string(),
                         461 => "461 Precondition Required".to_string(),
@@ -710,6 +718,7 @@ fn run_fetch_dir(home: &Path, dir: &Path, picks: &str, override_url: &str) -> st
     cmd.env("HOME", home);
     cmd.env_remove("XHS_EDITH_BASE_URL_OVERRIDE");
     cmd.env("XHS_EDITH_BASE_URL_OVERRIDE", override_url);
+    cmd.env("XHS_DS_BASE_URL_OVERRIDE", format!("{override_url}/api/sec/v1/ds?appId=xhs-pc-web"));
     cmd.output().expect("run xhs-cli fetch dir")
 }
 
@@ -721,6 +730,7 @@ fn run_search(home: &Path, keyword: &str, count: &str, override_url: &str) -> st
     cmd.env("HOME", home);
     cmd.env_remove("XHS_EDITH_BASE_URL_OVERRIDE");
     cmd.env("XHS_EDITH_BASE_URL_OVERRIDE", override_url);
+    cmd.env("XHS_DS_BASE_URL_OVERRIDE", format!("{override_url}/api/sec/v1/ds?appId=xhs-pc-web"));
     cmd.output().expect("run xhs-cli search")
 }
 
