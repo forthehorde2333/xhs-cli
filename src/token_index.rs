@@ -684,6 +684,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
     #[test]
+    #[test]
+    fn single_guard_heartbeat_prevents_stale_takeover_for_3_3s() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let home = tmp_dir("lock-single-guard-hb");
+        let g = acquire_index_lock(&home).expect("主线程应能获取真实锁");
+        let acquired_by_others = std::sync::Arc::new(AtomicUsize::new(0));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut competitors = Vec::new();
+        for _ in 0..3 {
+            let h = home.clone();
+            let cnt = std::sync::Arc::clone(&acquired_by_others);
+            let stop_c = std::sync::Arc::clone(&stop);
+            competitors.push(std::thread::spawn(move || {
+                while !stop_c.load(Ordering::Relaxed) {
+                    if let Ok(g2) = acquire_index_lock(&h) {
+                        cnt.fetch_add(1, Ordering::Relaxed);
+                        drop(g2);
+                    }
+                }
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(3_300));
+        assert_eq!(acquired_by_others.load(Ordering::Relaxed), 0, "真实心跳保活下 3.3s 内不得被竞争者抢锁");
+        stop.store(true, Ordering::Relaxed);
+        drop(g);
+        for c in competitors { let _ = c.join(); }
+        let g_after = acquire_index_lock(&home).expect("释放后应能重新获取锁");
+        drop(g_after);
+        assert!(!home.join("bin").join("xsec_index.lock").exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     fn lock_owner_token_has_pid_and_unique_suffix() {
         let a = lock_owner_token();
         let b = lock_owner_token();
