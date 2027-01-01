@@ -62,8 +62,8 @@ fn plain_text_is_returned_unchanged() {
 
 #[test]
 fn replaces_u2028_and_u2029_with_single_space() {
-    let sep1 = char::from_u32(0x2028).unwrap();
-    let sep2 = char::from_u32(0x2029).unwrap();
+    let sep1 = '\u{2028}';
+    let sep2 = '\u{2029}';
     let input = format!("标题一{sep1}标题二{sep2}尾");
     assert_eq!(xhs_cli::sanitize::sanitize_single_line(&input), "标题一 标题二 尾");
 }

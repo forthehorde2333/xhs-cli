@@ -86,15 +86,21 @@ fn search_json_conflicts_with_non_text_format() {
 }
 
 #[test]
-fn search_quality_conflicts_with_csv_and_jsonl() {
-    assert!(
-        validate_semantic_args("search", &args(&["咖啡", "--quality", "--format", "csv"])).is_err()
-    );
-    assert!(
-        validate_semantic_args("search", &args(&["咖啡", "--quality", "--format", "jsonl"]))
-            .is_err()
-    );
-    assert!(validate_semantic_args("search", &args(&["咖啡", "--quality", "--compact"])).is_err());
+fn search_quality_is_rejected_as_unwired_with_any_format() {
+    // `--quality` 仍在 SEARCH_UNWIRED 中，reject_unwired 最先拦截，
+    // 无论与何种 --format / --compact 组合均报「后续版本提供」。
+    for argv in [
+        vec!["咖啡", "--quality", "--format", "csv"],
+        vec!["咖啡", "--quality", "--format", "jsonl"],
+        vec!["咖啡", "--quality", "--compact"],
+        vec!["咖啡", "--quality"],
+    ] {
+        let e = err_of("search", &argv);
+        assert!(
+            e.contains("--quality 该参数将在后续版本提供"),
+            "argv={argv:?} err={e}"
+        );
+    }
 }
 
 #[test]
@@ -132,16 +138,15 @@ fn search_format_is_case_insensitive() {
     assert!(
         validate_semantic_args("search", &args(&["咖啡", "--json", "--format", "Jsonl"])).is_err()
     );
-    // `--quality` 与 csv/jsonl 互斥：归一后仍须拒绝（不能因大写漏判）。
-    // 注意：本批 `quality` 仍在 SEARCH_UNWIRED 内，`reject_unwired` 先命中，
-    // 因此此处断言的是 `is_err()`；互斥文案要等 Task 4/6 把 `quality` 从未接线名单移除后才生效。
-    assert!(
-        validate_semantic_args("search", &args(&["咖啡", "--quality", "--format", "Jsonl"]))
-            .is_err()
-    );
-    assert!(
-        validate_semantic_args("search", &args(&["咖啡", "--quality", "--format", "CSV"])).is_err()
-    );
+    // `--quality` 与任意 `--format`（含大写值）同传均先被 `reject_unwired` 拦截：
+    // 报「后续版本提供」而非互斥文案。
+    for fmt in ["Jsonl", "CSV"] {
+        let e = err_of("search", &["咖啡", "--quality", "--format", fmt]);
+        assert!(
+            e.contains("--quality 该参数将在后续版本提供"),
+            "fmt={fmt} err={e}"
+        );
+    }
 }
 
 #[test]

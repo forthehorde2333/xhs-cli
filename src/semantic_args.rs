@@ -50,10 +50,6 @@ fn validate_search(p: &ParsedArgs) -> Result<(), String> {
             "--json 与 --format {format} 不能同时使用（--json 仅支持文本格式）"
         ));
     }
-    // §21 L2385：`--quality` 与 `--format csv`/`--format jsonl` 互斥（与 `--compact` 允许同用）。
-    if p.flag("quality") && (format == "csv" || format == "jsonl") {
-        return Err(format!("--quality 与 --format {format} 不能同时使用"));
-    }
     Ok(())
 }
 
