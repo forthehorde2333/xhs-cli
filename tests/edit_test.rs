@@ -574,6 +574,16 @@ fn make_session(tag: &str) -> Session {
         dir.join("bin").join("cookies.json"),
         r#"{"cookies":[{"name":"a1","value":"test-a1"},{"name":"gid","value":"test-gid"}]}"#,
     ).unwrap();
+    // 预写新鲜 ds 缓存，避免 signed_request_params 的 ds_pair() 回源真实
+    // https://as.xiaohongshu.com/api/sec/v1/ds（CI 上会超时）。测试全程只打本地 mock。
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    std::fs::write(
+        dir.join("bin").join("ds_cache.json"),
+        format!(r#"{{"dsl":"1700000000000","fetched_at_ms":{now_ms},"dsllt":{now_ms}}}"#),
+    ).unwrap();
     build_session(Some(dir.to_str().unwrap())).expect("build_session")
 }
 

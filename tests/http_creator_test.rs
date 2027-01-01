@@ -109,6 +109,18 @@ fn make_session(tag: &str) -> (Session, std::path::PathBuf) {
         r#"{"cookies":[{"name":"a1","value":"test-a1"},{"name":"gid","value":"test-gid"}]}"#,
     )
     .unwrap();
+    // 预写新鲜 ds 缓存：signed_request_params 会调 ds_pair()，若缓存缺失就会向真实的
+    // https://as.xiaohongshu.com/api/sec/v1/ds 发 GET（CI 上超时导致 3 个 PUT 测试失败）。
+    // 这里写一份 5 分钟有效内的缓存，让所有测试完全离线、只打本地 mock。
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    std::fs::write(
+        dir.join("bin").join("ds_cache.json"),
+        format!(r#"{{"dsl":"1700000000000","fetched_at_ms":{now_ms},"dsllt":{now_ms}}}"#),
+    )
+    .unwrap();
     let s = build_session(Some(dir.to_str().unwrap())).expect("build_session");
     assert!(s.fingerprint_ready);
     (s, dir)
