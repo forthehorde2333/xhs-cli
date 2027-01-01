@@ -1451,6 +1451,19 @@ async fn comment_sleep() {
     if ms > 0 { tokio::time::sleep(Duration::from_millis(ms)).await; }
 }
 
+/// 篇间节流覆盖：XHS_FETCH_NOTE_GAP_MS 为合法 u64（含 "0"）优先；否则 XHS_COMMENT_DELAY_MS 解析为整数等于 0 时返回 Some(0)；都无则 None（调用方走默认节流）。
+pub fn note_gap_override_ms(fetch_gap: Option<&str>, comment_delay: Option<&str>) -> Option<u64> {
+    if let Some(v) = fetch_gap.and_then(|s| s.trim().parse::<u64>().ok()) {
+        return Some(v);
+    }
+    if let Some(v) = comment_delay.and_then(|s| s.trim().parse::<i64>().ok()) {
+        if v == 0 {
+            return Some(0);
+        }
+    }
+    None
+}
+
 fn next_cursor_value(data: &serde_json::Value, prev: &str) -> Option<String> {
     let has_more = data.get("has_more").and_then(|v| v.as_bool()).unwrap_or(false);
     if !has_more { return None; }
@@ -1481,10 +1494,14 @@ async fn fetch_comments_plan(
     let mut all_rows: Vec<serde_json::Value> = Vec::new();
     let mut requests_used = 0usize;
     let mut truncated_by_budget = false;
+    let mut budget_stopped = false;
+    let mut stop_all_comments = false;
+    let mut first_comment_req = true;
     let mut global_root_idx = 0usize;
     let mut cursor = String::new();
 
     for _page in 0..plan.max_pages {
+        if stop_all_comments { break; }
         if requests_used >= plan.max_total_requests {
             truncated_by_budget = true;
             break;
@@ -1497,13 +1514,15 @@ async fn fetch_comments_plan(
             ("xsec_token", xsec_token),
         ]);
         let api = format!("/api/sns/web/v2/comment/page?{query}");
-        comment_sleep().await;
+        if !first_comment_req { comment_sleep().await; }
+        first_comment_req = false;
+        requests_used += 1;
         let v = match crate::http::get_api_typed(session, &api).await {
-            Ok(v) => { requests_used += 1; v }
+            Ok(v) => v,
             Err(e) => {
                 let code = crate::error::exit_code_of(&e);
                 if code == 3 || code == 5 {
-                    let mut c = crate::api::map_comments(&serde_json::json!({"data": {"comments": all_rows}}));
+                    let mut c = crate::api::comment::map_comment_rows(&all_rows);
                     c.sort_by_key(|x| std::cmp::Reverse(x.likes));
                     return (c, warnings, Some(e));
                 }
@@ -1515,6 +1534,7 @@ async fn fetch_comments_plan(
         let empty = Vec::new();
         let rows = data.and_then(|d| d.get("comments")).and_then(|c| c.as_array()).map(|a| a.as_slice()).unwrap_or(&empty);
         for row in rows {
+            if stop_all_comments || budget_stopped { break; }
             let current_root_idx = global_root_idx;
             global_root_idx += 1;
             let mut r = row.clone();
@@ -1524,16 +1544,21 @@ async fn fetch_comments_plan(
                 if !sub_id.is_empty() {
                     let mut sub_cursor = r.get("sub_comment_cursor").and_then(|x| x.as_str()).unwrap_or("").to_string();
                     let mut sub_rows: Vec<serde_json::Value> = r.get("sub_comments").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                    let mut sub_req_idx = 0usize;
                     for _sp in 0..plan.max_sub_pages {
                         if requests_used >= plan.max_total_requests {
+                            budget_stopped = true;
                             truncated_by_budget = true;
+                            stop_all_comments = true;
                             break;
                         }
-                        comment_sleep().await;
+                        if sub_req_idx > 0 { comment_sleep().await; }
+                        sub_req_idx += 1;
+                        requests_used += 1;
                         let sq = urlencode(&[
                             ("note_id", note_id),
                             ("root_comment_id", sub_id.as_str()),
-                            ("num", "10"),
+                            ("num", "30"),
                             ("cursor", sub_cursor.as_str()),
                             ("image_formats", "jpg,webp,avif"),
                             ("top_comment_id", ""),
@@ -1542,9 +1567,8 @@ async fn fetch_comments_plan(
                         let sub_api = format!("/api/sns/web/v2/comment/sub/page?{sq}");
                         match crate::http::get_api_typed(session, &sub_api).await {
                             Ok(sv) => {
-                                requests_used += 1;
                                 if let Some(arr) = sv.get("data").and_then(|d| d.get("comments")).and_then(|c| c.as_array()) {
-                                    sub_rows.extend(arr.iter().cloned());
+                                    crate::api::comment::push_rows_dedup(&mut sub_rows, arr);
                                 }
                                 if let Some(sd) = sv.get("data") {
                                     match next_cursor_value(sd, &sub_cursor) {
@@ -1557,8 +1581,8 @@ async fn fetch_comments_plan(
                                 let code = crate::error::exit_code_of(&e);
                                 if code == 3 || code == 5 {
                                     if let Some(obj) = r.as_object_mut() { obj.insert("sub_comments".to_string(), serde_json::Value::Array(sub_rows)); }
-                                    all_rows.push(r);
-                                    let mut c = crate::api::map_comments(&serde_json::json!({"data": {"comments": all_rows}}));
+                                    crate::api::comment::push_rows_dedup(&mut all_rows, std::slice::from_ref(&r));
+                                    let mut c = crate::api::comment::map_comment_rows(&all_rows);
                                     c.sort_by_key(|x| std::cmp::Reverse(x.likes));
                                     return (c, warnings, Some(e));
                                 }
@@ -1572,7 +1596,7 @@ async fn fetch_comments_plan(
                     }
                 }
             }
-            all_rows.push(r);
+            crate::api::comment::push_rows_dedup(&mut all_rows, std::slice::from_ref(&r));
         }
         let has_more_now = data.and_then(|d| d.get("has_more")).and_then(|x| x.as_bool()).unwrap_or(false);
         match data.and_then(|d| next_cursor_value(d, &cursor)) {
@@ -1589,7 +1613,7 @@ async fn fetch_comments_plan(
     if truncated_by_budget {
         warnings.push("truncated_by_budget: true（达到评论页数或请求预算上限，已优雅停止）".to_string());
     }
-    let mut comments = crate::api::map_comments(&serde_json::json!({"data": {"comments": all_rows}}));
+    let mut comments = crate::api::comment::map_comment_rows(&all_rows);
     comments.sort_by_key(|x| std::cmp::Reverse(x.likes));
     (comments, warnings, None)
 }
@@ -2091,9 +2115,10 @@ fn write_note_item_files(
     outcome: &FetchedNoteOutcome,
     redact: bool,
     account_tag: &str,
+    fetched_at_ms: u64,
 ) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
     let comments: Vec<Comment> = if redact { outcome.comments.iter().map(redact_comment).collect() } else { outcome.comments.clone() };
-    write_note_artifacts_with_tag(dir, &outcome.note_id, &outcome.note, &comments, &outcome.big, &outcome.warnings, now_ms(), account_tag)
+    write_note_artifacts_with_tag(dir, &outcome.note_id, &outcome.note, &comments, &outcome.big, &outcome.warnings, fetched_at_ms, account_tag)
 }
 
 /// 目录挑选模式（新兄弟入口）：默认 FirstPageTolerant，每篇恰 1 个评论请求、0 sub 请求；
@@ -2170,7 +2195,9 @@ pub async fn cmd_fetch_dir_with_flags(env: Option<&str>, dir: &str, picks: &str,
 
     for (idx, n) in picks.iter().enumerate() {
         if idx > 0 {
-            let gap = std::env::var("XHS_FETCH_NOTE_GAP_MS").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or_else(|| rand::random_range(2000..=4000));
+            let gap_env = std::env::var("XHS_FETCH_NOTE_GAP_MS").ok();
+            let delay_env = std::env::var("XHS_COMMENT_DELAY_MS").ok();
+            let gap = note_gap_override_ms(gap_env.as_deref(), delay_env.as_deref()).unwrap_or_else(|| rand::random_range(2000..=4000));
             if gap > 0 { tokio::time::sleep(Duration::from_millis(gap)).await; }
         }
         let row = &feeds[n - 1];
@@ -2190,7 +2217,7 @@ pub async fn cmd_fetch_dir_with_flags(env: Option<&str>, dir: &str, picks: &str,
             row_source.as_deref(),
             &ua,
         ).await;
-        let (outcome, image_report) = match fetched {
+        let (mut outcome, image_report) = match fetched {
             Ok(v) => v,
             Err(e) => {
                 let code = crate::error::exit_code_of(&e);
@@ -2206,7 +2233,8 @@ pub async fn cmd_fetch_dir_with_flags(env: Option<&str>, dir: &str, picks: &str,
         };
         // 先落盘本篇文件与汇总 Markdown（在下方统一写汇总），遇 fatal_error 也先落盘再止损。
         let mut saved_ok = true;
-        match write_note_item_files(&sub_dir, &outcome, flags.redact, &account_tag) {
+        let fetched_at_ms = now_ms();
+        match write_note_item_files(&sub_dir, &outcome, flags.redact, &account_tag, fetched_at_ms) {
             Ok(_) => {
                 if let Some(report) = &image_report {
                     let file_name = format!("images_manifest-{}.json", safe_note_id_for_file(&outcome.note_id));
@@ -2218,11 +2246,15 @@ pub async fn cmd_fetch_dir_with_flags(env: Option<&str>, dir: &str, picks: &str,
                 if flags.comment_images && let Some(cic) = &comment_img_client {
                         match download_comment_images(cic, &ua, &sub_dir, &outcome.note_id, &outcome.comments).await {
                             Ok(rep) => {
-                                if rep.total_collected > MAX_COMMENT_IMAGES_PER_NOTE {
-                                    eprintln!("[warn] 评论图片已达单次上限 {MAX_COMMENT_IMAGES_PER_NOTE} 张，其余仅保留链接");
-                                }
-                                if rep.failed > 0 {
-                                    eprintln!("[warn] 有 {} 张评论图片未保存", rep.failed);
+                                let ci_warnings = comment_image_warnings(&rep);
+                                if !ci_warnings.is_empty() {
+                                    let comments_for_md: Vec<Comment> = if flags.redact { outcome.comments.iter().map(redact_comment).collect() } else { outcome.comments.clone() };
+                                    let mut md_warnings = outcome.warnings.clone();
+                                    md_warnings.extend(ci_warnings.iter().cloned());
+                                    if let Err(e) = write_note_markdown_file(&sub_dir, &outcome.note_id, &outcome.note, &comments_for_md, &outcome.big, fetched_at_ms, &md_warnings) {
+                                        eprintln!("[warn] 重写笔记.md 失败（不影响本篇正文）: {e}");
+                                    }
+                                    outcome.warnings.extend(ci_warnings);
                                 }
                             }
                             Err(e) => eprintln!("[warn] 评论图片处理失败（不影响本篇正文）: {e}"),
@@ -2451,6 +2483,20 @@ fn write_note_artifacts_with_tag(
     }))?;
     let json_path = dir.join("note.json");
     write_file_atomic(&json_path, &note_json)?;
+    let md_path = write_note_markdown_file(dir, note_id, note, comments, big, fetched_at_ms, warnings)?;
+    Ok((json_path, md_path))
+}
+
+/// 原子重写/首次写入 笔记.md（供首次落盘与评论图 warnings 合并后重写共用；绝不改写 note.json）。
+fn write_note_markdown_file(
+    dir: &Path,
+    _note_id: &str,
+    note: &Note,
+    comments: &[Comment],
+    big: &[(String, u64)],
+    _fetched_at_ms: u64,
+    warnings: &[String],
+) -> Result<std::path::PathBuf, String> {
     let mut md = note_to_markdown(note, comments, 1, big);
     if !warnings.is_empty() {
         md.push_str("\n\n## 抓取警告\n");
@@ -2458,7 +2504,7 @@ fn write_note_artifacts_with_tag(
     }
     let md_path = dir.join("笔记.md");
     write_file_atomic(&md_path, &md)?;
-    Ok((json_path, md_path))
+    Ok(md_path)
 }
 
 /// 公开纯本地落盘函数（§11.3）：写 note.json（固定 5 键）与 笔记.md（warnings 非空时追加抓取警告段），
@@ -2515,6 +2561,8 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
     let default_source = if opts.html { "pc_feed" } else { "pc_search" };
     let mut resolved: Vec<(String, String, String)> = Vec::with_capacity(opts.targets.len());
     let single_target = opts.targets.len() == 1;
+    let snap_res = crate::token_index::read_last_search_checked(&home_root);
+    let index_map = crate::token_index::load_index(&home_root);
     for target in &opts.targets {
         let trimmed = target.trim();
         // Spec §4.2 L101：只有 ^[1-9][0-9]?$ 且 1..=50 才是短序号；51..=99、0、051 按裸 note_id。
@@ -2525,13 +2573,13 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
 
         if is_short_ordinal {
             let mut source: String = opts.source.as_deref().map(str::to_string).unwrap_or_else(|| default_source.to_string());
-            match crate::note_target::expand_note_target(trimmed, &home_root) {
+            match crate::note_target::expand_note_target_with_ctx(trimmed, &current_tag, &snap_res, &index_map) {
                 Ok(expanded) => {
                     // 优先级：显式 --token > 快照条目非空 token > 同账号缓存（select_cached_token 同源 source）。
                     let ord_idx = trimmed.parse::<usize>().unwrap_or(0).saturating_sub(1);
-                    let snap_item = crate::token_index::read_last_search(&home_root).and_then(|s| s.items.into_iter().nth(ord_idx));
+                    let snap_item: Option<crate::token_index::LastSearchItem> = snap_res.as_ref().ok().and_then(|s| s.as_ref()).and_then(|s| s.items.get(ord_idx)).cloned();
                     let snap_tok = snap_item.as_ref().map(|it| it.xsec_token.trim().to_string()).filter(|s| !s.is_empty());
-                    let cached_pair = lookup_cached_token_for_account(&home_root, &expanded.note_id, &current_tag);
+                    let cached_pair = crate::token_index::select_cached_token(&index_map, &expanded.note_id, &current_tag);
 
                     let (tok, picked_source) = if let Some(ex) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
                         // 显式 --token：target 非 URL，source 默认 default_source
@@ -2567,7 +2615,7 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
         }
 
         // 非短序号：先经 expand_note_target 支持 note:<id> 前缀与 App 分享文案抽 URL（纯本地 0 网络）。
-        let expanded = match crate::note_target::expand_note_target(trimmed, &home_root) {
+        let expanded = match crate::note_target::expand_note_target_with_ctx(trimmed, &current_tag, &snap_res, &index_map) {
             Ok(e) => e,
             Err(msg) => {
                 // xhslink.com / rednote.com / 非法 ID 或非法字符：非法目标退 2（0 网络）。
@@ -2587,7 +2635,7 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
             None => trimmed.to_string(),
         };
         let cache_key = expanded.note_id.clone();
-        let cached_pair = lookup_cached_token_for_account(&home_root, &cache_key, &current_tag);
+        let cached_pair = crate::token_index::select_cached_token(&index_map, &cache_key, &current_tag);
         let cached_tok = cached_pair.as_ref().map(|(t, _)| t.as_str());
         let url_source = clean_url.and_then(query_xsec_source).filter(|s| !s.is_empty());
 
@@ -2661,7 +2709,13 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
         return code;
     }
     let account_tag = crate::token_index::current_account_tag(&session);
-    let img_client = if opts.images || opts.comment_images {
+    let note_img_client = if opts.images {
+        match build_image_client() {
+            Ok(c) => Some(c),
+            Err(e) => { eprintln!("{e}"); return 1; }
+        }
+    } else { None };
+    let comment_img_client = if opts.comment_images {
         match build_image_client() {
             Ok(c) => Some(c),
             Err(e) => { eprintln!("{e}"); return 1; }
@@ -2682,7 +2736,9 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
 
     for (i, (note_id, token, xsec_source)) in resolved.iter().enumerate() {
         if i > 0 {
-            let gap = std::env::var("XHS_FETCH_NOTE_GAP_MS").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(2000);
+            let gap_env = std::env::var("XHS_FETCH_NOTE_GAP_MS").ok();
+            let delay_env = std::env::var("XHS_COMMENT_DELAY_MS").ok();
+            let gap = note_gap_override_ms(gap_env.as_deref(), delay_env.as_deref()).unwrap_or(2000);
             if gap > 0 { tokio::time::sleep(Duration::from_millis(gap)).await; }
         }
         let url_query = crate::api::urlencode(&[("xsec_token", token.as_str()), ("xsec_source", xsec_source.as_str())]);
@@ -2696,8 +2752,8 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
         };
         let img_dir = dir.join("images");
         let ua = session.user_agent.clone();
-        let fetched = fetch_one_note_with_plan(&mut session, img_client.as_ref(), &url, note_id, &img_dir, plan.clone(), opts.html, Some(xsec_source.as_str()), &ua).await;
-        let (outcome, image_report) = match fetched {
+        let fetched = fetch_one_note_with_plan(&mut session, note_img_client.as_ref(), &url, note_id, &img_dir, plan.clone(), opts.html, Some(xsec_source.as_str()), &ua).await;
+        let (mut outcome, image_report) = match fetched {
             Ok(v) => v,
             Err(e) => {
                 let code = crate::error::exit_code_of(&e);
@@ -2726,7 +2782,8 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
             }
         };
 
-        let write_result = write_note_item_files(&dir, &outcome, opts.redact, &account_tag);
+        let fetched_at_ms = now_ms();
+        let write_result = write_note_item_files(&dir, &outcome, opts.redact, &account_tag, fetched_at_ms);
         match write_result {
             Ok((json_path, md_path)) => {
                 if let Some(report) = &image_report {
@@ -2735,14 +2792,18 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
                         Err(e) => eprintln!("[warn] {e}（不影响本篇正文）"),
                     }
                 }
-                if opts.comment_images && let Some(cic) = &img_client {
+                if opts.comment_images && let Some(cic) = &comment_img_client {
                         match download_comment_images(cic, &ua, &dir, note_id, &outcome.comments).await {
                             Ok(rep) => {
-                                if rep.total_collected > MAX_COMMENT_IMAGES_PER_NOTE {
-                                    eprintln!("[warn] 评论图片已达单次上限 {MAX_COMMENT_IMAGES_PER_NOTE} 张，其余仅保留链接");
-                                }
-                                if rep.failed > 0 {
-                                    eprintln!("[warn] 有 {} 张评论图片未保存", rep.failed);
+                                let ci_warnings = comment_image_warnings(&rep);
+                                if !ci_warnings.is_empty() {
+                                    let comments_for_md: Vec<Comment> = if opts.redact { outcome.comments.iter().map(redact_comment).collect() } else { outcome.comments.clone() };
+                                    let mut md_warnings = outcome.warnings.clone();
+                                    md_warnings.extend(ci_warnings.iter().cloned());
+                                    if let Err(e) = write_note_markdown_file(&dir, &outcome.note_id, &outcome.note, &comments_for_md, &outcome.big, fetched_at_ms, &md_warnings) {
+                                        eprintln!("[warn] 重写笔记.md 失败（不影响本篇正文）: {e}");
+                                    }
+                                    outcome.warnings.extend(ci_warnings);
                                 }
                             }
                             Err(e) => eprintln!("[warn] 评论图片处理失败（不影响本篇正文）: {e}"),
@@ -2860,6 +2921,20 @@ pub struct CommentImagesReport {
     pub total_entries: usize,
     /// 收集到的图片 URL 总数（含超过 30 张上限未下载、仅保留链接的部分）。
     pub total_collected: usize,
+    /// 超出单次 30 张上限、未下载仅保留链接的图片数（不计入 failed）。
+    pub skipped_by_limit: usize,
+}
+
+/// 按 §3.3 生成评论图片两条可选 warning 文案。
+fn comment_image_warnings(rep: &CommentImagesReport) -> Vec<String> {
+    let mut out = Vec::new();
+    if rep.skipped_by_limit > 0 {
+        out.push(format!("评论图片已达单次上限 {} 张，其余 {} 张仅保留链接", MAX_COMMENT_IMAGES_PER_NOTE, rep.skipped_by_limit));
+    }
+    if rep.failed > 0 {
+        out.push(format!("有 {} 张评论图片未保存", rep.failed));
+    }
+    out
 }
 
 /// §57.3 评论晒图下载与清单（顺序下载，并发 1 ≤ 上限 2）：
@@ -2900,20 +2975,30 @@ pub async fn download_comment_images(
         std::fs::create_dir_all(&cdir).map_err(|e| format!("创建 comment_images 目录失败: {e}"))?;
         let safe_id = safe_note_id_for_file(note_id);
         for (idx, (cidx, cid, iidx, url)) in flat.iter().enumerate() {
+            if idx >= MAX_COMMENT_IMAGES_PER_NOTE {
+                out.skipped_by_limit += 1;
+                entries.push(serde_json::json!({
+                    "comment_index": cidx,
+                    "comment_id": cid,
+                    "image_index": iidx,
+                    "path": serde_json::Value::Null,
+                    "url": crate::http::redact_url(url),
+                    "saved": false,
+                }));
+                continue;
+            }
             let mut saved_path: Option<String> = None;
-            if idx < MAX_COMMENT_IMAGES_PER_NOTE {
-                // 顺序下载（并发 1 ≤ 上限 2）；复用正文图片的 fetch_image（同一 client + Referer + UA）。
-                match fetch_image(client, url, user_agent).await {
-                    Ok(bytes) if bytes.len() >= IMAGE_MIN_BYTES => {
-                        if let Some(ext) = image_format(&bytes) {
-                            let dest = cdir.join(format!("{safe_id}-c{cidx:02}-{iidx:02}.{ext}"));
-                            if std::fs::write(&dest, &bytes).is_ok() {
-                                saved_path = Some(to_clean_abs_path(&dest).to_string_lossy().to_string());
-                            }
+            // 顺序下载（并发 1 ≤ 上限 2）；复用正文图片的 fetch_image（同一 client + Referer + UA）。
+            match fetch_image(client, url, user_agent).await {
+                Ok(bytes) if bytes.len() >= IMAGE_MIN_BYTES => {
+                    if let Some(ext) = image_format(&bytes) {
+                        let dest = cdir.join(format!("{safe_id}-c{cidx:02}-{iidx:02}.{ext}"));
+                        if crate::token_index::write_bytes_atomic(&dest, &bytes).is_ok() {
+                            saved_path = Some(to_clean_abs_path(&dest).to_string_lossy().to_string());
                         }
                     }
-                    _ => {}
                 }
+                _ => {}
             }
             if saved_path.is_some() {
                 out.downloaded += 1;
@@ -2933,7 +3018,7 @@ pub async fn download_comment_images(
     out.total_entries = entries.len();
     if !entries.is_empty() {
         let text = to_pretty_one_space(&serde_json::Value::Array(entries))?;
-        write_file_atomic(&dir.join("comment_images_manifest.json"), &text)?;
+        crate::token_index::write_bytes_atomic(&dir.join("comment_images_manifest.json"), text.as_bytes())?;
     }
     Ok(out)
 }
@@ -2946,15 +3031,6 @@ pub fn format_api_error_brief(e: &crate::error::ApiError) -> String {
         s.push_str(&format!(" verify_type={}", clean_vt.trim()));
     }
     s
-}
-
-/// 按当前账号 tag 过滤本地索引缓存，返回 (token, 缓存条目同源 source)。
-fn lookup_cached_token_for_account(home_root: &Path, note_id: &str, current_tag: &str) -> Option<(String, String)> {
-    if !is_valid_bare_note_id(note_id) {
-        return None;
-    }
-    let map = crate::token_index::load_index(home_root);
-    crate::token_index::select_cached_token(&map, note_id, current_tag)
 }
 
 /// 提取含分享文案在内的 http(s) URL 子串（从 http/https 起至第一个空白字符）。

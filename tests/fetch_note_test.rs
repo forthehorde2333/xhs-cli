@@ -2869,3 +2869,232 @@ fn fix2_row_line_sanitizes_terminal_control_in_title() {
     r.title = "\u{1b}[31m\u{1b}[0m".to_string();
     assert!(xhs_cli::output::row_line(2, &r).ends_with("| (无标题)"), "清洗后为空的标题应回退占位符");
 }
+
+// ===================== Task 9: fetch 评论与图片硬化 =====================
+
+#[test]
+fn t9_comment_images_alone_does_not_download_note_images() {
+    let home = tmp_home("t9-ci-only");
+    write_valid_cookies(&home);
+    let img_mock = spawn_image_mock();
+    let note_a = format!("{}/note-a.webp", img_mock.base_url);
+    let note_b = format!("{}/note-b.webp", img_mock.base_url);
+    let comment_img = format!("{}/comment-1.webp", img_mock.base_url);
+    let images_for_feed = vec![note_a, note_b];
+    let comment_for_page = comment_img.clone();
+    let mock = spawn_raw_mock(move |_m, path, _b| {
+        if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/api/sns/web/v1/feed") { return (200, vec![], feed_ok_json("68abc123", "带图标题", &images_for_feed)); }
+        if path.starts_with("/api/sns/web/v2/comment/page") {
+            return (200, vec![], serde_json::json!({
+                "success": true, "code": 0,
+                "data": {"has_more": false, "cursor": "", "comments": [{
+                    "id": "c1", "content": "晒图评论", "like_count": 1,
+                    "user_info": {"nickname": "甲"},
+                    "images": [comment_for_page]
+                }]}
+            }).to_string());
+        }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    let out_dir = home.join("out");
+    let out = run_fetch_env(
+        &home,
+        &["--note", "https://www.xiaohongshu.com/explore/68abc123?xsec_token=T", "--comment-images", "--json", "--out", out_dir.to_str().unwrap()],
+        &mock.base_url,
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stdout={stdout} stderr={stderr}");
+    assert!(out_dir.join("comment_images_manifest.json").is_file(), "--comment-images 应写清单: stdout={stdout} stderr={stderr}");
+    assert!(out_dir.join("comment_images").is_dir(), "应创建评论图目录");
+    assert!(!out_dir.join("images_manifest.json").exists(), "未传 --images 不得写正文图清单");
+    assert!(!out_dir.join("images").exists(), "未传 --images 不得创建正文图目录");
+    // 正文 2 张图 0 请求，仅评论图 1 次请求。
+    let img_reqs = img_mock.user_agents.lock().unwrap().len();
+    assert_eq!(img_reqs, 1, "只应下载 1 张评论图且正文图 0 请求，实际图片请求数={img_reqs}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("stdout 应为 JSON ({e}): {stdout}"));
+    assert!(v.get("truncated_by_budget").is_none(), "第一页 plan 恰好打满预算但自然结束不应误报 truncated: {v}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn t9_comment_budget_never_exceeded_with_mixed_failures() {
+    let home = tmp_home("t9-budget");
+    write_valid_cookies(&home);
+    let sub_counter = Arc::new(AtomicUsize::new(0));
+    let sub_counter2 = Arc::clone(&sub_counter);
+    let mock = spawn_raw_mock(move |_m, path, _b| {
+        if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/api/sns/web/v1/feed") { return (200, vec![], w6_feed_body("68abc123")); }
+        if path.starts_with("/api/sns/web/v2/comment/page") {
+            let rows: Vec<_> = (0..60).map(|i| serde_json::json!({
+                "id": format!("r{i}"), "content": "根", "sub_comment_has_more": true,
+                "sub_comment_cursor": "c0", "user_info": {"nickname": "u", "user_id": format!("u{i}")}
+            })).collect();
+            return (200, vec![], serde_json::json!({"success": true, "data": {"has_more": false, "comments": rows}}).to_string());
+        }
+        if path.starts_with("/api/sns/web/v2/comment/sub/page") {
+            let n = sub_counter2.fetch_add(1, Ordering::SeqCst) + 1;
+            if n <= 30 {
+                return (500, vec![], "{\"success\":false,\"code\":500000,\"msg\":\"mock 普通失败\"}".into());
+            }
+            let cur = path.split("cursor=").nth(1).and_then(|s| s.split('&').next()).unwrap_or("");
+            let num: usize = cur.trim_start_matches('c').parse().unwrap_or(0);
+            return (200, vec![], serde_json::json!({
+                "success": true, "code": 0,
+                "data": {"has_more": true, "cursor": format!("c{}", num + 1), "comments": []}
+            }).to_string());
+        }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    let out_dir = home.join("out");
+    let out = run_fetch_env(
+        &home,
+        &["--note", "https://www.xiaohongshu.com/explore/68abc123?xsec_token=T", "--full-comments", "--json", "--out", out_dir.to_str().unwrap()],
+        &mock.base_url,
+        &[],
+    );
+    let code = out.status.code();
+    assert!(matches!(code, Some(0) | Some(1)), "普通 500 失败不得退 3/5，实际 {code:?}: stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(out_dir.join("note.json").is_file(), "正常落盘 note.json");
+    let server_total = mock.requests.lock().unwrap()
+        .iter()
+        .filter(|(_, p)| p.starts_with("/api/sns/web/v2/comment/"))
+        .count();
+    assert!(server_total <= 200, "服务端实收评论请求总数不得突破 max_total_requests=200，实际 {server_total}");
+    assert!(server_total >= 199, "测试应真实逼近预算上限以验证计数，实际 {server_total}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn t9_sub_comments_preview_and_page_dedup_and_num_30() {
+    let home = tmp_home("t9-dedup-num30");
+    write_valid_cookies(&home);
+    let mock = spawn_raw_mock(|_m, path, _b| {
+        if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/api/sns/web/v1/feed") { return (200, vec![], w6_feed_body("68abc123")); }
+        if path.starts_with("/api/sns/web/v2/comment/page") {
+            return (200, vec![], serde_json::json!({
+                "success": true, "code": 0,
+                "data": {"has_more": false, "comments": [{
+                    "id": "r1", "content": "根评论", "like_count": 1, "user_info": {"nickname": "甲"},
+                    "sub_comment_has_more": true, "sub_comment_cursor": "cur1",
+                    "sub_comments": [{"id": "s1", "content": "预览", "user_info": {"nickname": "u1"}}]
+                }]}
+            }).to_string());
+        }
+        if path.starts_with("/api/sns/web/v2/comment/sub/page") {
+            return (200, vec![], serde_json::json!({
+                "success": true, "code": 0,
+                "data": {"has_more": false, "comments": [
+                    {"id": "s1", "content": "预览", "user_info": {"nickname": "u1"}},
+                    {"id": "s2", "content": "第二页", "user_info": {"nickname": "u2"}}
+                ]}
+            }).to_string());
+        }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    let out_dir = home.join("out");
+    let out = run_fetch_env(
+        &home,
+        &["--note", "https://www.xiaohongshu.com/explore/68abc123?xsec_token=T", "--replies", "--out", out_dir.to_str().unwrap(), "--json"],
+        &mock.base_url,
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(out_dir.join("note.json")).unwrap()).unwrap();
+    let sub = &v["comments"][0]["sub"];
+    let s1_count = sub.as_array().unwrap().iter().filter(|x| x["id"] == "s1").count();
+    assert_eq!(s1_count, 1, "预览与分页重复的 s1 应去重为 1 条: {sub}");
+    assert!(sub.as_array().unwrap().iter().any(|x| x["id"] == "s2"), "分页新子评论 s2 应保留");
+    let sub_reqs: Vec<String> = mock.requests.lock().unwrap().iter().filter(|(_, p)| p.starts_with("/api/sns/web/v2/comment/sub/page")).map(|(_, p)| p.clone()).collect();
+    assert_eq!(sub_reqs.len(), 1, "应实际发起 1 次 sub/page 请求: {sub_reqs:?}");
+    assert!(sub_reqs[0].contains("num=30"), "sub/page 请求必须带 num=30: {}", sub_reqs[0]);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn t9_note_gap_override_pure_logic() {
+    use xhs_cli::cli::note_gap_override_ms;
+    assert_eq!(note_gap_override_ms(Some("0"), None), Some(0));
+    assert_eq!(note_gap_override_ms(None, Some("0")), Some(0));
+    assert_eq!(note_gap_override_ms(Some("120"), Some("0")), Some(120));
+    assert_eq!(note_gap_override_ms(None, Some("1500")), None);
+    assert_eq!(note_gap_override_ms(Some("bad"), None), None);
+}
+
+#[tokio::test]
+async fn t9_comment_images_limit_and_failures_in_json_and_md_warnings() {
+    // A) 库入口直接传 http:// 的 35 张评论图：只下载前 30 张，skipped_by_limit=5、failed=0。
+    let home = tmp_home("t9-ci-limit");
+    write_valid_cookies(&home);
+    let img_mock = spawn_image_mock();
+    let urls: Vec<String> = (0..35).map(|i| format!("{}/m{i}.webp", img_mock.base_url)).collect();
+    let mut cm = w6_comment();
+    cm.images = urls;
+    let client = xhs_cli::http::build_client().unwrap();
+    let unit_dir = home.join("unit-many");
+    let report = xhs_cli::cli::download_comment_images(&client, "TestUA/1.0", &unit_dir, "68abc123", &[cm]).await.unwrap();
+    assert_eq!(report.total_collected, 35, "共收集 35 张链接");
+    assert_eq!(report.downloaded, 30, "只下载前 30 张");
+    assert_eq!(report.skipped_by_limit, 5, "超配额 5 张仅计 skipped_by_limit");
+    assert_eq!(report.failed, 0, "超配额不得计入 failed");
+    let img_reqs = img_mock.user_agents.lock().unwrap().len();
+    assert_eq!(img_reqs, 30, "最多下载前 30 张评论图，实际图片请求数={img_reqs}");
+
+    // B) CLI 路径：评论图指向快速失败的已关闭端口（https 连接被拒），
+    //    stdout JSON warnings 与 笔记.md 抓取警告段都应报未保存，note.json 仍严格 5 键。
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let bad_url = format!("https://127.0.0.1:{port}/bad.webp");
+    let mock = spawn_raw_mock(move |_m, path, _b| {
+        if path.starts_with("/api/sns/web/v2/user/me") { return (200, vec![], user_me_body()); }
+        if path.starts_with("/api/sns/web/v1/feed") { return (200, vec![], w6_feed_body("68abc123")); }
+        if path.starts_with("/api/sns/web/v2/comment/page") {
+            return (200, vec![], serde_json::json!({
+                "success": true, "code": 0,
+                "data": {"has_more": false, "comments": [{
+                    "id": "c1", "content": "坏图", "like_count": 1, "user_info": {"nickname": "甲"},
+                    "images": [bad_url]
+                }]}
+            }).to_string());
+        }
+        (200, vec![], "{\"success\":true,\"data\":{}}".into())
+    });
+    let out_dir = home.join("out-bad");
+    let out = run_fetch_env(&home, &["--note", "https://www.xiaohongshu.com/explore/68abc123?xsec_token=T", "--comment-images", "--json", "--out", out_dir.to_str().unwrap()], &mock.base_url, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "评论图失败不改退出码: stderr={stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("stdout JSON ({e}): {stdout}"));
+    let warns: Vec<String> = v["warnings"].as_array().expect("warnings 数组").iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+    assert!(warns.iter().any(|w| w.contains("未保存")), "失败应报未保存: {warns:?}");
+    let md = std::fs::read_to_string(out_dir.join("笔记.md")).unwrap();
+    assert!(md.contains("未保存"), "笔记.md 抓取警告段应含未保存: {md}");
+    let nj: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(out_dir.join("note.json")).unwrap()).unwrap();
+    let keys: std::collections::BTreeSet<&str> = nj.as_object().unwrap().keys().map(|s| s.as_str()).collect();
+    let expect: std::collections::BTreeSet<&str> = ["account_tag", "comments", "fetched_at_ms", "note", "note_id"].into_iter().collect();
+    assert_eq!(keys, expect, "note.json 顶层严格 5 键: {nj}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn t9_fetch_ordinal_precheck_still_zero_network_on_bad_ordinal() {
+    let home = tmp_home("t9-ord-bad");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    save_fetch_ordinal_rows(&home, &[fetch_ordinal_row("6500000000000000ff00aa01", "tokA1")]);
+    let mock = spawn_routed_mock();
+    let out = run_fetch_env(&home, &["--note", "5", "--json"], &mock.base_url, &[]);
+    assert_eq!(out.status.code(), Some(1), "序号 5 超出快照长度应退 1: stderr={}", String::from_utf8_lossy(&out.stderr));
+    let so = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(so.trim()).unwrap_or_else(|e| panic!("--json stdout 应为错误 JSON ({e}): {so}"));
+    assert_eq!(v["ok"], false, "v={v}");
+    let feed_reqs = mock.requests.lock().unwrap().iter().filter(|(_, p)| p.starts_with("/api/sns/web/v1/feed")).count();
+    assert_eq!(feed_reqs, 0, "序号展开失败不得发 /feed 请求");
+    assert_eq!(mock.conns.load(Ordering::SeqCst), 0, "序号展开失败总连接数必须为 0");
+    let _ = std::fs::remove_dir_all(&home);
+}
