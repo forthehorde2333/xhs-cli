@@ -30,8 +30,8 @@ const DEFAULT_XSEC_SOURCE: &str = "pc_search";
 /// 短序号上限（与 `last_search.json` 最多 50 条自洽）。
 const MAX_ORDINAL: u32 = 50;
 
-/// 合法的纯 note_id：长度 1..=32 且全部为 ASCII 字母数字（与 `src/cli.rs` 的同名私有函数一致）。
-fn is_valid_bare_note_id(s: &str) -> bool {
+/// 合法的纯 note_id：长度 1..=32 且全部为 ASCII 字母数字。
+pub(crate) fn is_valid_bare_note_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 32 && s.chars().all(|c| c.is_ascii_alphanumeric())
 }
 

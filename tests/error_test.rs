@@ -1,4 +1,4 @@
-use xhs_cli::error::{ErrorKind, classify_response, exit_code_of};
+use xhs_cli::error::{ApiError, ErrorKind, classify_response, exit_code_of};
 
 #[test]
 fn http_461_is_risk_blocked_and_reads_verify_headers() {
@@ -232,6 +232,25 @@ fn header_value_with_control_chars_is_ignored() {
     let e = classify_response(461, "{}", &headers).unwrap_err();
     assert_eq!(e.verify_type, None, "含 \\r\\n 的响应头不得读取");
     assert_eq!(e.verify_uuid, None, "含 ESC 的响应头不得读取");
+}
+
+#[test]
+fn format_api_error_brief_redacts_signature_xml_and_xsec_token() {
+    for msg in [
+        "请求失败 <Signature>sigLEAK123</Signature> 重试",
+        "请求失败 \"xsec_token\":\"tokLEAK\" 重试",
+    ] {
+        let e = ApiError {
+            kind: ErrorKind::Business,
+            code: Some(500),
+            message: msg.to_string(),
+            verify_type: None,
+            verify_uuid: None,
+        };
+        let brief = xhs_cli::cli::format_api_error_brief(&e);
+        assert!(!brief.contains("sigLEAK123"), "brief 不得泄露 XML 签名: {brief}");
+        assert!(!brief.contains("tokLEAK"), "brief 不得泄露 xsec_token: {brief}");
+    }
 }
 
 

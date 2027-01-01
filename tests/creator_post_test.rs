@@ -136,6 +136,22 @@ fn creator_rap_fingerprint_is_436_bytes() {
 }
 
 #[test]
+fn image_size_png_zero_dimension_returns_none() {
+    for (w, h) in [(0u32, 0u32), (0, 480), (640, 0)] {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend_from_slice(&[0, 0, 0, 13, b'I', b'H', b'D', b'R']);
+        bytes.extend_from_slice(&w.to_be_bytes());
+        bytes.extend_from_slice(&h.to_be_bytes());
+        assert_eq!(xhs_cli::creator::image_size(&bytes), None, "PNG {w}x{h} 应返回 None");
+    }
+    let mut valid = b"\x89PNG\r\n\x1a\n".to_vec();
+    valid.extend_from_slice(&[0, 0, 0, 13, b'I', b'H', b'D', b'R']);
+    valid.extend_from_slice(&640u32.to_be_bytes());
+    valid.extend_from_slice(&480u32.to_be_bytes());
+    assert_eq!(xhs_cli::creator::image_size(&valid), Some((640, 480, "image/png")));
+}
+
+#[test]
 fn post_validation_errors_exit_2() {
     let tmp = std::env::temp_dir().join(format!("xhs-post-v-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).ok();

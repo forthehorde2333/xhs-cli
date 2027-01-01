@@ -11,6 +11,7 @@ use crate::api::{
     Comment, Note, SearchRow, SubComment, get_note_typed, parse_note_url,
 };
 use crate::config::{read_cookies, resolve_home, resolve_paths};
+use crate::note_target::is_valid_bare_note_id;
 use crate::output::{note_to_markdown, now_stamp, parse_picks, row_line, safe_name, url_of};
 use crate::session::build_session;
 use crate::state::now_ms;
@@ -925,8 +926,6 @@ fn safe_note_id_for_file(id: &str) -> String {
 /// `"jpg"`（`FF D8 FF`）/ `"png"`（`89 50 4E 47 0D 0A 1A 0A`）/
 /// `"webp"`（长度 ≥12、`RIFF` 开头且 `[8..12] == b"WEBP"`）；GIF 及其它格式一律 `None`。
 ///
-/// 注：Spec §35.2 把本函数放在 `src/creator.rs`，该文件不在本任务写作用域内，
-/// 故暂放 `src/cli.rs`（主线程已批准，记为 Spec 偏差待修）。
 pub fn image_format(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
         return Some("jpg");
@@ -1070,6 +1069,7 @@ struct PosOutcome {
 
 impl PosOutcome {
     fn failed(error: String, resolution: &str) -> Self {
+        let error = crate::error::sanitize_error_text(&error).chars().take(200).collect::<String>();
         Self {
             saved: false,
             path: None,
@@ -1246,16 +1246,15 @@ async fn download_one_with_fallback(
         ));
     } else {
         let default_err = out.error.unwrap_or_else(|| "未知原因".to_string());
-        out.error = Some(format!(
-            "高清与默认 URL 均失败（高清: {hd_err}；默认: {default_err}）"
-        ));
+        let combined = format!("高清与默认 URL 均失败（高清: {hd_err}；默认: {default_err}）");
+        out.error = Some(crate::error::sanitize_error_text(&combined).chars().take(200).collect());
     }
     out
 }
 
 /// 下载一张笔记的全部图片并给出完整报告（§35.2 / Ruling-13）。///
 /// - `hd_candidates` 为 `None`、长度与 `images` 不匹配或对应项为空串时，该图直接走 `images[i]`；
-/// - 位次处理严格按：缓存复用（0 请求）→ 网络下载（`chunks(3)` 三路并发）→
+/// - 位次处理严格按：缓存复用（0 请求）→ 网络下载（3-worker 滑动窗口流水，峰值并发 ≤3）→
 ///   高清失败时**仅对该位次**串行回退 1 次默认 URL（同一张图最多 2 次图片请求）；
 /// - `manifest_entries` 固定按 `index = 1..=source_total` 升序、元素数恒等于 `images.len()`。
 /// - 所有单图失败记入报告/清单，函数恒返回 `Ok`；保留 `Result` 签名兼容调用方。
@@ -2351,11 +2350,6 @@ pub async fn cmd_fetch_dir_with_flags(env: Option<&str>, dir: &str, picks: &str,
     }
     if ok.len() == total && failures.is_empty() { 0 } else { 1 }
 }
-/// 合法的纯 note_id：长度 1..=32 且全部为 ASCII 字母数字。
-fn is_valid_bare_note_id(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 32 && s.chars().all(|c| c.is_ascii_alphanumeric())
-}
-
 fn looks_like_http_url(target: &str) -> bool {
     let lower = target.to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
@@ -2432,6 +2426,7 @@ pub struct FetchNoteOptions {
 
 /// 对评论做本地脱敏：非空 user_id 转为 SHA-1 前 4 字节小写 hex（u_<8hex>），ip 置空。
 /// 返回新克隆，绝不修改传入评论，也不触碰 note.user 或内部 token 缓存。
+/// 非幂等，禁止对已脱敏结果二次调用；各出口必须对未脱敏 `outcome.comments` 分别克隆调用。
 pub fn redact_comment(c: &Comment) -> Comment {
     use sha1::{Digest, Sha1};
     fn mask(uid: &str) -> String {
@@ -3051,7 +3046,7 @@ pub async fn download_comment_images(
 
 pub fn format_api_error_brief(e: &crate::error::ApiError) -> String {
     // Standards-I4：清洗 e.message（去 ANSI/Bidi/控制符/换行），去掉 verify_uuid 长 token 拼接，仅保留 verify_type。
-    let mut s = crate::sanitize::sanitize_single_line(&e.message);
+    let mut s = crate::error::sanitize_error_text(&e.message);
     if let Some(vt) = &e.verify_type {
         let clean_vt = crate::sanitize::sanitize_single_line(vt);
         s.push_str(&format!(" verify_type={}", clean_vt.trim()));

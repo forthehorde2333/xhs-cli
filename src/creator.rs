@@ -40,7 +40,9 @@ pub fn image_size(bytes: &[u8]) -> Option<(u32, u32, &'static str)> {
     if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
         let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-        return Some((w, h, "image/png"));
+        if w > 0 && h > 0 {
+            return Some((w, h, "image/png"));
+        }
     }
     if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
         let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
