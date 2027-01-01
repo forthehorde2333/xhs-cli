@@ -2913,6 +2913,27 @@ fn write_images_manifest(
 
 pub const MAX_COMMENT_IMAGES_PER_NOTE: usize = 30;
 
+/// 测试/离线 mock 用：当设置非空 `XHS_IMAGE_BASE_URL_OVERRIDE` 时，把图片请求的 scheme+host+port
+/// 重写为该基址（保留原 path 与 query）；未设置时原样返回。仅影响实际下载请求，清单仍写原始脱敏 URL。
+fn image_url_for_override(url: &str) -> String {
+    match std::env::var("XHS_IMAGE_BASE_URL_OVERRIDE") {
+        Ok(base) if !base.trim().is_empty() => {
+            let base = base.trim().trim_end_matches('/');
+            let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+            let cut = rest.find(['/', '?']).unwrap_or(rest.len());
+            let path = &rest[cut..];
+            if path.starts_with('/') {
+                format!("{base}{path}")
+            } else if path.is_empty() {
+                base.to_string()
+            } else {
+                format!("{base}/{path}")
+            }
+        }
+        _ => url.to_string(),
+    }
+}
+
 /// 评论图片下载汇总统计（供调用方 stderr 汇总提示）。
 #[derive(Debug, Clone, Default)]
 pub struct CommentImagesReport {
@@ -2989,7 +3010,8 @@ pub async fn download_comment_images(
             }
             let mut saved_path: Option<String> = None;
             // 顺序下载（并发 1 ≤ 上限 2）；复用正文图片的 fetch_image（同一 client + Referer + UA）。
-            match fetch_image(client, url, user_agent).await {
+            let fetch_url = image_url_for_override(url);
+            match fetch_image(client, &fetch_url, user_agent).await {
                 Ok(bytes) if bytes.len() >= IMAGE_MIN_BYTES => {
                     if let Some(ext) = image_format(&bytes) {
                         let dest = cdir.join(format!("{safe_id}-c{cidx:02}-{iidx:02}.{ext}"));
