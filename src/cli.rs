@@ -355,6 +355,19 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
                 for w in &out.warnings {
                     warnings.push(w.clone());
                 }
+                // 在 `out.rows.drain(..)` 前记录行数：已发请求但总预算耗尽导致未拉满预期页数。
+                if out.business_requests > 0
+                    && total_business_requests >= MAX_TOTAL_SEARCH_REQUESTS
+                    && out.pages_fetched > 0
+                    && !out.last_page_explicit_empty
+                    && out.rows.len() < opts.count
+                {
+                    warnings.push(format!(
+                        "关键词「{kw}」因单次搜索总请求预算 {} 次仅完成部分翻页（已抓 {} 条），其余页未请求",
+                        MAX_TOTAL_SEARCH_REQUESTS,
+                        out.rows.len()
+                    ));
+                }
                 for mut row in out.rows.drain(..) {
                     if row.id.is_empty() || !seen_ids.insert(row.id.clone()) {
                         continue;

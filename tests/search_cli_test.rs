@@ -1053,3 +1053,164 @@ fn zero_result_suggests_parses_string_items() {
     let sugg = v["suggests"].as_array().expect("suggests 数组");
     assert!(sugg.iter().any(|s| s == "手冲甲"), "字符串元素应被解析: {v}");
 }
+
+// ===================== Wave 2 Task 3 修复测试 =====================
+
+#[test]
+fn multi_keyword_partial_page_budget_warning_and_snapshot_query() {
+    // 词甲、词乙各拉满 10 页（各 10 请求）拿满 200 条；词丙分到剩余 10 次预算拉满 10 页，
+    // 但前 9 页每页仅 1 张卡（共 9 条）+ 第 10 页 20 张卡 = 29 条 < count(200)，has_more 仍为 true，
+    // 此时累计请求达 30 次上限，词丙属「已发请求但因总预算耗尽未拉满预期页数」。
+    let mock = spawn_mock(|_seq, _method, body| {
+        let v: Value = serde_json::from_str(body).unwrap();
+        let kw = v["keyword"].as_str().unwrap_or("");
+        let page = v["page"].as_u64().unwrap_or(1);
+        if kw == "词丙" && page < 10 {
+            return page_with(cards_for(&format!("bing-p{page}"), 1), true);
+        }
+        let tag = match kw {
+            "词甲" => "jia",
+            "词乙" => "yi",
+            "词丙" => "bing",
+            _ => "other",
+        };
+        page_with(cards_for(&format!("{tag}-p{page}"), 20), true)
+    });
+    let home = tmp_home("partial-page-budget");
+    let _g = TempDirGuard(home.clone());
+    let out = run_search(
+        &home,
+        &mock,
+        &["词甲", "200", "--keyword", "词乙", "--keyword", "词丙", "--keyword", "词丁", "--json"],
+    );
+    assert_eq!(code_of(&out), 0, "stdout={} stderr={}", stdout_of(&out), stderr_of(&out));
+    assert_eq!(mock.search_count(), 30, "总业务请求应恰好 30 次");
+
+    let v: Value = serde_json::from_str(stdout_of(&out).trim()).expect("stdout 应为合法 JSON");
+    let warnings = v["warnings"].as_array().expect("warnings 数组");
+    let partial_warn = warnings
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|w| w.contains("词丙") && w.contains("预算") && w.contains("部分翻页"));
+    assert!(partial_warn.is_some(), "应输出词丙的部分翻页预算 warning，实际 warnings={warnings:?}");
+    assert!(
+        !warnings.iter().filter_map(Value::as_str).any(|w| w.contains("词甲") && w.contains("部分翻页")),
+        "词甲并非被总预算打断，不应报部分翻页 budget warning: {warnings:?}"
+    );
+
+    let snap_raw = std::fs::read_to_string(home.join("bin/last_search.json")).expect("读 last_search.json");
+    let snap: Value = serde_json::from_str(&snap_raw).unwrap();
+    let query = snap["query"].as_str().unwrap_or("");
+    assert!(query.contains("词甲") && query.contains("词乙") && query.contains("词丙"), "快照 query 应含已执行词: {query}");
+    assert!(!query.contains("词丁"), "快照 query 不应包含未执行的词丁: {query}");
+    let executed: Vec<&str> = v["keywords"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(executed, vec!["词甲", "词乙", "词丙"], "已执行关键词列表应只含前三个词");
+}
+
+static LIB_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct LibEnvGuard {
+    prev: Vec<(&'static str, Option<String>)>,
+}
+impl LibEnvGuard {
+    fn install(pairs: &[(&'static str, &str)]) -> Self {
+        let mut prev = Vec::new();
+        unsafe {
+            for (k, v) in pairs {
+                prev.push((*k, std::env::var(k).ok()));
+                std::env::set_var(k, v);
+            }
+        }
+        Self { prev }
+    }
+}
+impl Drop for LibEnvGuard {
+    fn drop(&mut self) {
+        unsafe {
+            for (k, old) in self.prev.drain(..) {
+                match old {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+}
+
+fn lib_env_pairs(profile_root: &Path, base_url: &str) -> Vec<(&'static str, String)> {
+    // resolve_home(None) 取 USERPROFILE/.xhs-search，故预置该目录下的 cookies。
+    let home = profile_root.join(".xhs-search");
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    std::fs::copy(profile_root.join("bin/cookies.json"), home.join("bin/cookies.json")).unwrap();
+    let home_s = home.to_string_lossy().into_owned();
+    let profile_s = profile_root.to_string_lossy().into_owned();
+    vec![
+        ("XHS_HOME", home_s),
+        ("USERPROFILE", profile_s),
+        ("XHS_EDITH_BASE_URL_OVERRIDE", base_url.to_string()),
+        ("XHS_DS_BASE_URL_OVERRIDE", format!("{base_url}/api/sec/v1/ds?appId=xhs-pc-web")),
+        ("XHS_SEARCH_PAGE_GAP_MS", "0".into()),
+        ("XHS_SEARCH_KEYWORD_GAP_MS", "0".into()),
+        ("XHS_SUGGEST_GAP_MS", "0".into()),
+    ]
+}
+
+#[tokio::test]
+async fn lib_entry_normalizes_sort_latest_to_time_descending() {
+    let _lock = LIB_ENV_LOCK.lock().await;
+    let mock = spawn_mock(|_seq, _method, _body| ok_page(cards_for("lib-sort", 5)));
+    let home = tmp_home("lib-sort-latest");
+    let _g = TempDirGuard(home.clone());
+    let owned = lib_env_pairs(&home, &mock.base_url);
+    let refs: Vec<(&'static str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let _env = LibEnvGuard::install(&refs);
+
+    let opts = xhs_cli::cli::SearchCommandOpts {
+        keywords: vec!["排序归一词".to_string()],
+        count: 5,
+        filters: xhs_cli::api::search::SearchFilterOpts {
+            sort: "latest".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let code = xhs_cli::cli::cmd_search_with_opts(None, opts).await;
+    assert_eq!(code, 0);
+    let bodies: Vec<Value> = {
+        let reqs = mock.requests.lock().unwrap();
+        reqs.iter()
+            .filter(|r| r.method == "POST" && r.path.starts_with(SEARCH_PATH))
+            .map(|r| serde_json::from_str(&r.body).unwrap())
+            .collect()
+    };
+    assert!(!bodies.is_empty(), "应发出搜索 POST 请求");
+    for b in &bodies {
+        assert_eq!(b["sort"], "time_descending", "latest 应归一化为 time_descending: {b}");
+    }
+}
+
+#[tokio::test]
+async fn lib_entry_negative_min_likes_precheck_returns_2_without_network() {
+    let _lock = LIB_ENV_LOCK.lock().await;
+    let mock = spawn_mock(|_seq, _method, _body| ok_page(cards_for("lib-precheck", 5)));
+    let home = tmp_home("lib-min-likes-neg");
+    let _g = TempDirGuard(home.clone());
+    let owned = lib_env_pairs(&home, &mock.base_url);
+    let refs: Vec<(&'static str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let _env = LibEnvGuard::install(&refs);
+
+    let opts = xhs_cli::cli::SearchCommandOpts {
+        keywords: vec!["预检词".to_string()],
+        count: 5,
+        filters: xhs_cli::api::search::SearchFilterOpts::default(),
+        local: xhs_cli::search_extra::LocalFilterOpts {
+            min_likes: Some(-5),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let code = xhs_cli::cli::cmd_search_with_opts(None, opts).await;
+    assert_eq!(code, 2, "负 min_likes 预检失败应返回退出码 2");
+    let req_count = mock.requests.lock().unwrap().len();
+    assert_eq!(req_count, 0, "预检失败应 0 网络请求（实际发出 {req_count} 个请求）");
+}

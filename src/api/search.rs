@@ -405,6 +405,15 @@ fn filtered_items(v: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// 与 [`filtered_items`] 过滤规则相同，但只收集 `&Value` 引用，避免临时深拷贝。
+fn valid_card_refs(v: &Value) -> Vec<&Value> {
+    v.get("data")
+        .and_then(|d| d.get("items"))
+        .and_then(|i| i.as_array())
+        .map(|arr| arr.iter().filter(|it| is_valid_note_search_item(it)).collect())
+        .unwrap_or_default()
+}
+
 /// 单页抓取：`search_body` → **恰好 1 次** `post_api_typed`（不重试、不换域名）→ 漂移优先。
 ///
 /// 返回 `(响应体, has_more)`。`search_id` / `session_id` 由调用方原样传入，本函数**不生成**。
@@ -565,7 +574,7 @@ pub async fn search_notes_with_budget(
         has_more = more;
         out.last_page_has_more_explicit_false = is_has_more_explicit_false(&v);
         let raw_len = parse_search_raw_count(&v);
-        let raw_items = filtered_items(&v);
+        let raw_items = valid_card_refs(&v);
         if !raw_items.is_empty() {
             out.saw_note_candidates = true;
         }
@@ -610,7 +619,7 @@ pub async fn search_notes_with_budget(
         if raw_len > 0 {
             out.saw_non_note_or_empty_items = true;
         }
-        let page_rows = map_card_rows(raw_items.iter());
+        let page_rows = map_card_rows(raw_items.iter().copied());
         for (idx, row) in page_rows.into_iter().enumerate() {
             if row.id.is_empty() {
                 continue;
