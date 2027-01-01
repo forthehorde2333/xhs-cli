@@ -89,8 +89,9 @@ xhs-cli --selftest                              # 纯函数自检（不联网）
 ```
 
 - **短序号复用**：最近一次**成功（退出码 0）**的搜索会在 `$XHS_HOME/bin/last_search.json` 保存最多 50 条序号快照（绑定当前账号 tag，防跨账号误用）。写命令（`like 1`、`comment 1 --text ...`、`edit 1`）与 `fetch --note 1` 可直接用序号 1..=50（序号只匹配 1..=50，`51`/`99` 等按普通裸 note_id）。序号无效时写命令本地退 2、`fetch` 退 1，均 0 网络。非退出码 0 的搜索会把快照序号清空，防止沿用旧序号。
+- **多关键词与 `--count`**：`--count`（或第 2 个位置参数）对**每个关键词各自生效**——`search "甲" --keyword "乙" 20` 里词甲、词乙各自最多取 20 条（不再把 20 当跨词共享额度）；跨词按笔记 `id` 首次去重展示，整条命令所有关键词累加的搜索 POST 仍有 **30 次**硬上限。预算中途耗尽或前序中止导致某词一次都没发出请求时，退出码仍可为 0（前面有结果），`warnings` 会写明哪些关键词未执行，`--json` 额外给 `requested_keywords`（清洗后全部输入词）与 `skipped_keywords`（未执行词）；`keywords` 键只列**实际执行过**的词，`last_search.json` 快照的 `query` 也只用实际执行词（零结果/中断信封同样带这两个键）。
 - **搜索筛选与格式**：`--sort`（输入值 `general`/`latest`/`liked`/`comments`/`collected`）、`--type`/`--time`/`--scope`/`--location`（`nearby`/`city` 需配 `--lat`/`--lng` 预检）、`--min-likes N`（非负整数）与 `--exclude` 本地过滤。输出支持 `--format csv`（UTF-8 BOM、公式注入防护）/ `jsonl` / 默认 JSON；`--json` 时 stdout 只输出单个 JSON 对象（含 `warnings` 数组键），提示走 stderr。未接线的后续版本参数（`--quality`、`--fields`、`--max-per-author`、`--unique-authors`、`--obsidian`、`--summary`、`--video`、`--live-photos`）会明确报错退 2，绝不静默忽略。
-- **读帖落盘顺序与评论参数**：只要正文拉到就立即落盘 `note.json`（固定 5 键 `{note,comments,note_id,fetched_at_ms,account_tag}`）和 `笔记.md`，随后评论阶段遇风控 5 / 登录失效 3 先保存正文再退出 5/3，已落盘成果不丢。`--all-comments` 只翻一级评论（默认预算 20 页/40 请求，达预算记 `truncated_by_budget` 且退 0），**不展开楼中楼**；展开楼中楼用 `--replies`（默认展开前 3 条一级评论、每条最多 3 页；`--max-roots N` 可指定 1..=20 条根评论，每条最多 5 页子评论；总请求硬上限 40）。目录模式 `--full-comments` 走严格全量评论（单批 >10 篇本地退 2）。
+- **读帖落盘顺序与评论参数**：只要正文拉到就立即落盘 `note.json`（固定 5 键 `{note,comments,note_id,fetched_at_ms,account_tag}`）和 `笔记.md`，随后评论阶段遇风控 5 / 登录失效 3 先保存正文再退出 5/3，已落盘成果不丢。`--all-comments` 只翻一级评论（默认预算 20 页/40 请求，达预算记 `truncated_by_budget` 且退 0），**不展开楼中楼**；展开楼中楼用 `--replies`（默认展开前 3 条一级评论、每条最多 3 页；`--max-roots N` 可指定 1..=20 条根评论，每条最多 5 页子评论；总请求硬上限 40）。**评论预算按服务端实收 HTTP 请求数严格封顶**：一级页与子页无论成功或普通失败都计数，打满 `max_total_requests` 立即停止全部后续 root/页，绝不突破 40（或 `--full-comments` 的 200）；楼中楼每页 `sub/page` 的 `num=30`，并按非空评论 `id` 跨页去重（无 `id` 的评论绝不误删、楼中楼仍保持盖楼时间顺序）。目录模式 `--full-comments` 走严格全量评论（单批 >10 篇本地退 2）。
 - **缺 token 与 `--html` 兜底**：`fetch --note` 缺 token 时默认本地退 1 且 0 网络。加 `--html` 后，有 token 先试 `/feed` 接口、仅普通业务失败（非 3/5）才发 1 次网页 HTML 兜底；完全缺 token 则直接抓网页 HTML。HTML 兜底严格校验返回笔记 ID 与目标一致（防降级推荐页张冠李戴），仅 1 次 GET、不跟随重定向。`--redact` 对输出 JSON/Markdown 中的评论 `user_id`（含楼中楼）做哈希脱敏并清空 `ip`，不改动本地 token 索引。
 
 ### 评论与互动（写操作，默认预览）
@@ -141,7 +142,7 @@ xhs-cli mcp                    # 默认预算 100 次/会话、最小间隔 3 �
 xhs-cli mcp --max-requests 50  # 调小预算（硬上限 500，传更大也会被钳到 500）
 ```
 
-- **仅开放两个工具**：`search_notes(keyword, count)` 与 `read_note_basic(url_or_id, xsec_token?)`。写工具（评论、点赞、发帖、编辑等）一律拒绝。
+- **仅开放两个工具**：`search_notes(keyword, count)` 与 `read_note_basic(url_or_id, xsec_token?)`。写工具（评论、点赞、发帖、编辑等）一律拒绝。`search_notes` 的 `keyword` 经清洗后上限 **50 字**（schema `maxLength: 50`），输入超过 100 字会先被原始载荷闸门拒绝；`read_note_basic` 走本地缓存 token 时只取**当前账号**同源条目并保留 `xsec_source`。
 - **`read_note_basic` 约束**：只返回 `note_id`、标题、正文（最多 4000 字符）、互动计数（点赞/收藏/评论）与图片链接列表，不挖评论、不下图、不落盘；纯 `note_id` 缺 `xsec_token` 时直接返回错误提示补链接/token，不发网络请求。
 - **强制限速与熔断**：同一 MCP 进程内两次工具调用至少间隔 3 秒；一旦遇到风控（461/471/300012/300015）立即熔断，本会话后续所有工具调用均被本地拒绝，需停止操作并人工检查账号。
 - **首次预检与预算**：MCP 首次调用前的 `user/me` 登录预检同样受最小间隔 3 秒约束（不占工具预算）；`read_note_basic` 纯 `note_id` 缺 `xsec_token` 的本地预检失败不消耗预算、也不发网络请求。
@@ -210,7 +211,7 @@ xhs-cli risk-verify [--verify-uuid <uuid>] [--verify-type <type>] [--verify-biz 
 - `图/`：下载的笔记大图（小于 60000 字节的封面小图下载后不保留（不落盘））
 - `笔记-<目录名>.md`：详情、评论与图片路径汇总（有抓取警告时末尾追加「## 抓取警告」段）
 
-传 `fetch --images` 下载正文图片时，落盘目录内会生成图片清单：单篇 `fetch --note` 为 `images_manifest.json`，目录批量模式为避免多篇互相覆盖按笔记分文件命名为 `images_manifest-<note_id>.json`。清单含每张图实际请求的脱敏 URL、保存路径与分辨率来源（默认/高清/缓存/失败）。传 `--comment-images` 时额外生成 `comment_images/` 目录与 `comment_images_manifest.json`（单次最多下载 30 张评论图片）。
+传 `fetch --images` 下载正文图片时，落盘目录内会生成图片清单：单篇 `fetch --note` 为 `images_manifest.json`，目录批量模式为避免多篇互相覆盖按笔记分文件命名为 `images_manifest-<note_id>.json`。清单含每张图实际请求的脱敏 URL、保存路径与分辨率来源（默认/高清/缓存/失败）。传 `--comment-images` 时额外生成 `comment_images/` 目录与 `comment_images_manifest.json`（单次最多下载 30 张评论图片）。**`--comment-images` 与 `--images` 是完全独立的两套开关**：只传 `--comment-images`（不传 `--images`）只下评论晒图、不请求也不落盘任何正文图、不写 `images_manifest.json`；`--images` 的正文图数量与 `--comment-images` 的 30 张配额互不影响。评论图新增/超配额/失败信息也会进入 `--json` 的 `warnings` 与 `笔记.md` 的「## 抓取警告」。
 
 数据目录 `$XHS_HOME/bin/` 下还会生成：`cookies.json`（登录态）、`xsec_index.json`（token 索引，条目绑定账号 tag）、`last_search.json`（最近成功搜索的序号快照）、`ds_cache.json`（`_dsl` 磁盘缓存，5 分钟 TTL，未过期可跨进程复用；读到过期缓存即丢弃并回源；同一 Session 已持有旧 `_dsl` 时，过期回源失败后 30 秒内退避并复用内存旧值；首次无缓存回源失败返回错误）。
 

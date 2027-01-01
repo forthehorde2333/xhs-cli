@@ -69,7 +69,7 @@ feeds-index.txt      精简清单（编号 + 收藏/赞/评/图 + 标题，单�
 
 **搜索新参数与交付控制**：
 - `--out <目录>` 指定落盘位置（非空目录会自动在其下新建带时间戳的子目录防覆盖；目录不存在会创建）；`--format csv` 额外产出带 UTF-8 BOM、防公式注入的 `feeds.csv`（列序 `rank,title,author,id,user_id,type,liked,collected,shared,comments,publish_time_text,url`），`--format jsonl` 产出 `feeds.jsonl`。
-- 筛选用 `--sort latest|liked|comments|collected`（默认综合 general）、`--type video|image`、`--time day|week|halfyear`等、`--min-likes N`（纯非负整数）、`--exclude 词`；多关键词用 `--keyword 词1 --keyword 词2`（总搜索请求硬上限 30 次）。带 `--json` 时 stdout 是**单个 JSON 对象**（含 `warnings` 数组），提示都走 stderr，可直接解析。未上线参数（`--quality`/`--fields`/`--max-per-author`/`--unique-authors`/`--obsidian`/`--summary`/`--video`/`--live-photos`）会直接报错退 2，别传。
+- 筛选用 `--sort latest|liked|comments|collected`（默认综合 general）、`--type video|image`、`--time day|week|halfyear`等、`--min-likes N`（纯非负整数）、`--exclude 词`；多关键词用 `--keyword 词1 --keyword 词2`（单个命令总搜索 POST 硬上限 30 次）。**`--count`（或第 2 个位置参数）对每个关键词各自生效**：`search "甲" --keyword "乙" 20` 里两个词各自最多取 20 条，跨词按笔记 `id` 去重；预算耗尽导致某词完全没发请求时，`warnings` 会点名未执行词，`--json` 多出 `requested_keywords`（全部输入词）与 `skipped_keywords`（未执行词），而 `keywords` 只列实际执行过的词，序号快照 `query` 同样只含实际执行词——**别把 `skipped_keywords` 里的词当成已搜过**。带 `--json` 时 stdout 是**单个 JSON 对象**（含 `warnings` 数组），提示都走 stderr，可直接解析。未上线参数（`--quality`/`--fields`/`--max-per-author`/`--unique-authors`/`--obsidian`/`--summary`/`--video`/`--live-photos`）会直接报错退 2，别传。
 - **短序号 1..50**：最近一次**成功（退 0）**的搜索会把前 50 条存进 `$XHS_HOME/bin/last_search.json` 序号快照，后续命令可以直接用序号代替长链接/note_id：`fetch --note 1`、`fetch --note 2 --images`、以及写命令 `like 1` / `comment 1 --text ...`（写命令仍须先预览再加 `--yes`）。序号只在 **1..50** 内是序号（`51`、`99` 按普通 note_id）。搜索零结果/失败会把旧序号清空，序号无效时本地拒绝（写命令退 2、`fetch` 退 1，0 网络）。`fetch` 目标也支持 `note:<id>` 前缀消歧与整段 App 分享文案自动抽链接。
 
 **交付形态**：落盘 → 挑最相关几条 → 取详情 → **读图转文字** → 整理成可用的东西给用户，并说明哪些没做（比如"还剩两张图没读"）。
@@ -85,7 +85,7 @@ feeds-index.txt      精简清单（编号 + 收藏/赞/评/图 + 标题，单�
 
 - **优先传带 `xsec_token` 参数的完整笔记链接，或直接传上次成功搜索的序号**：`xhs-cli.exe fetch --note 1 --comments --images --out <临时目录>`（序号）或 `xhs-cli.exe fetch --note "<完整链接>" ...`。也支持 `note:<id>` 前缀与整段 App 分享文案。
 - 纯 `note_id` 依赖本地 `xsec_index.json` 已缓存**当前账号**可用的 token（跨账号缓存 token 会自动拒绝防串号）；查不到 token 报错退出（1）且不发网络请求。`--token` 可显式补，`--source`（如 `pc_feed`）可显式指定来源（token 来自缓存时自动配该缓存条目的 `xsec_source`）。
-- 评论：`--comments` 只拉首屏一级评论；`--all-comments` 翻一级评论（最多 20 页/40 请求预算）；`--replies` 展开楼中楼（默认前 3 条一级评论、`--max-roots 1..=20` 指定根数）。传了 `--comment-images` 会自动开首屏评论并把评论晒图下载到 `comment_images/`（单次最多 30 张，写 `comment_images_manifest.json`，单张失败只警告不影响退码）。
+- 评论：`--comments` 只拉首屏一级评论；`--all-comments` 翻一级评论（最多 20 页/40 请求预算）；`--replies` 展开楼中楼（默认前 3 条一级评论、`--max-roots 1..=20` 指定根数）。评论预算按**真实 HTTP 请求数**封顶（成功与失败都计数，打满即停，绝不突破 40/200）；楼中楼 `sub/page` 每页 `num=30`，并按非空评论 `id` 跨页去重（保持盖楼时间顺序，无 `id` 的评论不会误删）。传了 `--comment-images` 会自动开首屏评论并把评论晒图下载到 `comment_images/`（单次最多 30 张，写 `comment_images_manifest.json`）；**`--comment-images` 与 `--images` 完全独立**，只传 `--comment-images` 时不下正文图、不写 `images_manifest.json`，评论图配额也不占用正文图。评论图超出配额/失败会进 `--json` 的 `warnings` 与 `笔记.md` 的「## 抓取警告」。
 - **正文先落盘、图片清单**：正文拿到后立即写 `note.json`（5 键 `{note,comments,note_id,fetched_at_ms,account_tag}`）与 `笔记.md`，随后遇风控 5/登录失效 3 会先保住正文再退 5/3（`--json` 时 stdout 输出带 `partial`/`saved_dir` 的单个 JSON 对象）。加 `--images` 下图会写 `images_manifest.json`（目录批量模式按笔记分文件写 `images_manifest-<note_id>.json`），含高清图优选与降级来源。`--redact` 会把评论 `user_id`（含子评论）哈希为 `u_<8hex>`、`ip` 清空后再落盘。
 - **缺 token 的 `--html` 网页兜底（仅 `fetch --note`）**：无 token 且不想先搜索时加 `--html` 直接抓网页 HTML（缺 `--html` 仍 0 网络退 1，stderr 会提示可加 `--html`）；有 token 时先试 `/feed` 接口、普通业务失败才兜底抓 HTML（遇 461/5 不兜底直接退 5）。HTML 兜底严格校验返回笔记身份，若网页降级成别的笔记会退 1 拒绝落盘。
 
@@ -110,6 +110,7 @@ feeds-index.txt      精简清单（编号 + 收藏/赞/评/图 + 标题，单�
 - `xhs-cli mcp` 启动 stdio MCP 服务，**只读**：`tools/list` 仅有 `search_notes` 与 `read_note_basic` 两个工具，不支持评论/发帖/改笔记。
 - 服务端已强制：串行调用、两次工具请求最小间隔 3 秒、会话预算默认 100 次（`--max-requests` 可调小，上限 500）、遇风控自动熔断。
 - 首次调用前的 `user/me` 预检同样受最小间隔 3 秒约束（不占工具预算）；`read_note_basic` 纯 `note_id` 缺 token 的本地预检失败不消耗预算、不发网络请求。
+- **关键词长度**：`search_notes` 的 `keyword` 清洗后上限 **50 字**（schema `maxLength: 50`），超长会被本地工具参数错误拒绝（0 网络 0 预算），别拿整段话当关键词。
 - **给 AI 客户端的提醒**：即便服务端有限速，也要主动控制调用频率（不批量并发刷关键词）；一旦 MCP 返回「已触发风控熔断」或类似错误，立即停止本会话所有小红书 MCP 调用并告知用户，不要换工具重试。
 
 ## 三、已知边界
