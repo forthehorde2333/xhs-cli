@@ -3190,37 +3190,28 @@ enum CommentRespSpec {
     Biz500,
 }
 
-/// 生成 50 组响应脚本（每组 260 条，足够覆盖 200 预算 + 多余请求）；每条同时存下 has_more/sub_more。
 fn comment_budget_scripts() -> Vec<Vec<CommentRespSpec>> {
     let mut rng = PropXorShift(0x2027_0102_5A5A_1234);
     let mut scripts = Vec::new();
-    for case in 0..50 {
-        let mut script = Vec::with_capacity(260);
-        for _ in 0..260 {
-            // 加权混合三种普通响应，保证大量 case 能持续推进直至逼近或触发预算。
-            let pick = rng.below(10);
-            let spec = if pick < 6 {
-                CommentRespSpec::Ok {
-                    has_more: rng.below(5) != 0,
-                    sub_more: rng.below(2) == 0,
-                }
-            } else if pick < 8 {
+    for _ in 0..50 {
+        let mut script = Vec::with_capacity(300);
+        for _ in 0..300 {
+            // 普通失败主要注入 sub/page（40% 失败），只 break 子循环不终止一级分页。
+            let spec = if rng.below(10) < 6 {
+                CommentRespSpec::Ok { has_more: rng.below(3) != 0, sub_more: true }
+            } else if rng.below(2) == 0 {
                 CommentRespSpec::Http500
             } else {
                 CommentRespSpec::Biz500
             };
             script.push(spec);
         }
-        // 前 5 组强制第 1 页 has_more=true 且带 sub，避免纯随机偶发第一页直接停止。
-        if case < 5 {
-            script[0] = CommentRespSpec::Ok { has_more: true, sub_more: true };
-        }
         scripts.push(script);
     }
     scripts
 }
 
-fn render_comment_script_resp(spec: CommentRespSpec, seq: usize) -> (u16, Vec<(String, String)>, String) {
+fn render_sub_script_resp(spec: CommentRespSpec, seq: usize) -> (u16, Vec<(String, String)>, String) {
     match spec {
         CommentRespSpec::Http500 => (
             500,
@@ -3232,40 +3223,58 @@ fn render_comment_script_resp(spec: CommentRespSpec, seq: usize) -> (u16, Vec<(S
             vec![],
             "{\"success\":false,\"code\":500,\"msg\":\"mock biz 500\"}".to_string(),
         ),
-        CommentRespSpec::Ok { has_more, sub_more } => {
-            let rows: Vec<_> = (0..5)
-                .map(|i| {
-                    let k = seq * 5 + i;
-                    serde_json::json!({
-                        "id": format!("r{k}"),
-                        "content": format!("评论{k}"),
-                        "sub_comment_has_more": sub_more,
-                        "sub_comment_cursor": "sc0",
-                        "user_info": {"nickname": "u", "user_id": format!("u{k}")}
-                    })
-                })
-                .collect();
-            (
-                200,
-                vec![],
-                serde_json::json!({
-                    "success": true,
-                    "code": 0,
-                    "data": {"has_more": has_more, "cursor": format!("c{seq}"), "comments": rows}
-                })
-                .to_string(),
-            )
-        }
+        CommentRespSpec::Ok { has_more, sub_more } => (
+            200,
+            vec![],
+            serde_json::json!({
+                "success": true,
+                "code": 0,
+                "data": {
+                    "has_more": has_more && sub_more,
+                    "cursor": format!("sc{seq}"),
+                    "comments": [{"id": format!("sub{seq}"), "content": "子评论"}]
+                }
+            })
+            .to_string(),
+        ),
     }
 }
 
-/// 单跑一个 (case, flag) 组合：服务端用原子计数器记录实际收到的 page / sub/page 请求总数。
+/// 一级 page 始终稳定推进（每页 20 个带楼中楼的 root 且 has_more=true，cursor 持续前进），
+/// 使一级分页不会普通失败 break 或因 has_more=false 提前自然终止。
+fn render_root_page_ok(seq: usize) -> (u16, Vec<(String, String)>, String) {
+    let page_idx = seq / 20;
+    let rows: Vec<_> = (0..20)
+        .map(|i| {
+            let k = page_idx * 20 + i;
+            serde_json::json!({
+                "id": format!("r{k}"),
+                "content": format!("根评论{k}"),
+                "sub_comment_has_more": true,
+                "sub_comment_cursor": "sc0",
+                "user_info": {"nickname": "u", "user_id": format!("u{k}")}
+            })
+        })
+        .collect();
+    (
+        200,
+        vec![],
+        serde_json::json!({
+            "success": true,
+            "code": 0,
+            "data": {"has_more": true, "cursor": format!("page{page_idx}"), "comments": rows}
+        })
+        .to_string(),
+    )
+}
+
+/// 单跑一个 (case, flag) 组合：服务端用原子计数器记录实际收到的 page / sub/page 请求总数，返回 total。
 fn run_one_comment_budget_case(
     case: usize,
     script: Vec<CommentRespSpec>,
     flag: &str,
     budget: usize,
-) {
+) -> usize {
     let home = tmp_home(&format!("prop-budget-{case}-{}", if budget == 40 { "r" } else { "f" }));
     write_valid_cookies(&home);
     let comment_hits = Arc::new(AtomicUsize::new(0));
@@ -3277,32 +3286,36 @@ fn run_one_comment_budget_case(
         if path.starts_with("/api/sns/web/v1/feed") {
             return (200, vec![], w6_feed_body("68abc123"));
         }
-        if path.starts_with("/api/sns/web/v2/comment/page")
-            || path.starts_with("/api/sns/web/v2/comment/sub/page")
-        {
+        // 注意匹配顺序：sub/page 与 page 都以 /comment/page? 前缀区分。
+        if path.starts_with("/api/sns/web/v2/comment/sub/page") {
             let idx = hits2.fetch_add(1, Ordering::SeqCst) as usize;
-            if idx < script.len() {
-                return render_comment_script_resp(script[idx], idx);
-            }
-            // 超出预生成脚本后仍返回 has_more=true 成功响应，若预算失效也只会暴露超限而非提前自然结束。
-            return render_comment_script_resp(
-                CommentRespSpec::Ok { has_more: true, sub_more: true },
-                idx,
-            );
+            let spec = script.get(idx).copied().unwrap_or(CommentRespSpec::Http500);
+            return render_sub_script_resp(spec, idx);
+        }
+        if path.starts_with("/api/sns/web/v2/comment/page") {
+            let idx = hits2.fetch_add(1, Ordering::SeqCst) as usize;
+            return render_root_page_ok(idx);
         }
         (200, vec![], "{\"success\":true,\"data\":{}}".into())
     });
     let out_dir = home.join("out");
+    let mut args = vec![
+        "--note".to_string(),
+        "https://www.xiaohongshu.com/explore/68abc123?xsec_token=ABxyz".to_string(),
+        flag.to_string(),
+        "--json".to_string(),
+        "--out".to_string(),
+        out_dir.to_str().unwrap().to_string(),
+    ];
+    // --replies 默认 max_sub_roots=3，子请求最多 9 次打不到预算 40；显式给 max-roots 20 提高子级抓取深度，预算仍 40。
+    if flag == "--replies" {
+        args.push("--max-roots".to_string());
+        args.push("20".to_string());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = run_fetch_env(
         &home,
-        &[
-            "--note",
-            "https://www.xiaohongshu.com/explore/68abc123?xsec_token=ABxyz",
-            flag,
-            "--json",
-            "--out",
-            out_dir.to_str().unwrap(),
-        ],
+        &arg_refs,
         &mock.base_url,
         &[
             ("XHS_COMMENT_DELAY_MS", "0"),
@@ -3311,7 +3324,6 @@ fn run_one_comment_budget_case(
             ("XHS_SEARCH_KEYWORD_GAP_MS", "0"),
         ],
     );
-    // 给少量迟到连接 50ms 落账窗口后再核对服务端计数，避免漏计极晚期到达的请求。
     std::thread::sleep(Duration::from_millis(50));
     let total = comment_hits.load(Ordering::SeqCst);
     let code = out.status.code();
@@ -3325,6 +3337,7 @@ fn run_one_comment_budget_case(
         "case {case} {flag}: 服务端实收评论请求 {total} 超过预算 {budget}"
     );
     let _ = std::fs::remove_dir_all(&home);
+    total
 }
 
 #[test]
@@ -3345,15 +3358,18 @@ fn prop_comment_http_total_budget_50_scripts_parallel() {
 
     // 固定 8 个 worker 并行执行 CLI 子进程，避免 50 个进程同时 spawn 造成资源尖峰。
     let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(jobs)));
+    let totals = Arc::new(Mutex::new(Vec::<(usize, usize, &'static str, usize)>::new()));
     let mut handles = Vec::new();
     for _ in 0..8 {
         let q = Arc::clone(&queue);
+        let totals_c = Arc::clone(&totals);
         handles.push(std::thread::spawn(move || {
             loop {
                 let job = { q.lock().unwrap().pop_front() };
                 match job {
                     Some((case, script, flag, budget)) => {
-                        run_one_comment_budget_case(case, script, flag, budget);
+                        let total = run_one_comment_budget_case(case, script, flag, budget);
+                        totals_c.lock().unwrap().push((case, total, flag, budget));
                     }
                     None => break,
                 }
@@ -3363,9 +3379,17 @@ fn prop_comment_http_total_budget_50_scripts_parallel() {
     for h in handles {
         h.join().expect("budget worker panicked");
     }
-    let elapsed = started.elapsed();
-    eprintln!("prop_comment_http_total_budget_50_scripts_parallel elapsed={elapsed:?}");
-    assert!(elapsed.as_secs() < 90, "50 组预算测试耗时 {:?} 超过 90s", elapsed);
+    let mut rows = totals.lock().unwrap().clone();
+    rows.sort_by_key(|r| r.0);
+    let replies_totals: Vec<usize> = rows.iter().filter(|r| r.3 == 40).map(|r| r.1).collect();
+    let full_totals: Vec<usize> = rows.iter().filter(|r| r.3 == 200).map(|r| r.1).collect();
+    let hit_budget = rows.iter().filter(|r| r.1 == r.3).count();
+    eprintln!(
+        "prop_comment_http_total_budget_50_scripts_parallel replies={replies_totals:?} full={full_totals:?} hit_budget={hit_budget} elapsed={:?}",
+        started.elapsed()
+    );
+    assert!(hit_budget >= 5, "至少应有 5 组实际打满预算以防测试空转，实际 hit_budget={hit_budget}");
+    assert!(started.elapsed().as_secs() < 240, "50 组预算测试耗时 {:?} 超过 240s", started.elapsed());
 }
 
 #[test]
