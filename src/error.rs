@@ -73,14 +73,19 @@ fn redact_xml_secret_tags(raw: &str) -> String {
                 cursor = name_start.min(bytes.len());
                 continue;
             }
+            // 字节安全定位标签名结尾：char_indices 返回相对字节偏移，
+            // 避免把字符计数当成字节下标（全角空格 U+3000/NBSP U+00A0 会切在非 char 边界）。
             let after_name = raw[name_start..]
-                .find(|c: char| c.is_whitespace() || c == '>')
-                .map(|d| name_start + d)
-                .unwrap_or(bytes.len());
+                .char_indices()
+                .find(|&(_, c)| c.is_whitespace() || c == '>')
+                .map(|(d, _)| name_start + d)
+                .unwrap_or(raw.len());
             let tag_name = raw[name_start..after_name].to_ascii_lowercase();
             let local = tag_name.rsplit(':').next().unwrap_or("");
             if !tags.contains(&local) {
-                cursor = after_name + 1;
+                // after_name 已是合法 char 边界且 <= raw.len()；不得 +1，
+                // 否则短尾部（如 "a<b"）会越界或在多字节字符中间切片 panic。
+                cursor = after_name;
                 continue;
             }
             // 扫描开标签结束 '>'：允许任意属性，忽略单双引号内部的 '>'

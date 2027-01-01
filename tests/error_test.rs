@@ -318,3 +318,70 @@ fn redact_unclosed_quoted_value_preserves_following_fields() {
     assert!(direct.contains("\"code\":123"), "后续 code 字段不得被吞: {direct}");
     assert!(direct.contains("\"success\":true"), "后续 success 字段不得被吞: {direct}");
 }
+
+#[test]
+fn redact_xml_short_truncated_and_non_ascii_boundaries_never_panic() {
+    // 终审 Critical-1 回归：标签名截断到 EOF、< 后跟多字节空白或非字母时，
+    // cursor 推进不得越过 char 边界或字符串末尾（旧实现 cursor = after_name + 1 会 panic）。
+    let passthrough = [
+        "a<b",
+        "hello <abc",
+        "HTTP 500: <html",
+        "<div\u{3000}class=y",
+        "<div\u{00a0}class=y",
+        "<a<nb",
+        "<b",
+        "<",
+        "foo<",
+        "<a <b",
+        "<<",
+        "中文<abc",
+        "emoji 😀<abc",
+        "多字节前缀\u{3000}<div",
+    ];
+    for input in passthrough {
+        let out = xhs_cli::error::sanitize_error_text(input);
+        assert_eq!(out, input, "非敏感文本须原样保留且不得 panic: {input:?} => {out:?}");
+    }
+    // 尾部 Unicode 空白会被 sanitize_error_text 的既有 trim 去掉，只断言不 panic 且前缀保留。
+    for (input, expect) in [("<\u{3000}", "<"), ("<a>\u{3000}", "<a>"), ("<div\u{3000}", "<div")] {
+        let out = xhs_cli::error::sanitize_error_text(input);
+        assert_eq!(out, expect, "尾部全角空白仅按既有 trim 处理且不得 panic: {input:?}");
+    }
+}
+
+#[test]
+fn redact_xml_boundaries_keep_sensitive_tag_redaction_and_multibyte_prefix() {
+    // 边界修复不得改变正路径：多字节前缀保留，敏感标签正文仍打码，自闭合标签原样。
+    assert_eq!(
+        xhs_cli::error::sanitize_error_text("<Signature>SECRET</Signature>"),
+        "<Signature>***</Signature>"
+    );
+    assert_eq!(
+        xhs_cli::error::sanitize_error_text("中文<Signature>SECRET</Signature>"),
+        "中文<Signature>***</Signature>"
+    );
+    let self_closing = xhs_cli::error::sanitize_error_text("<Signature/>");
+    assert_eq!(self_closing, "<Signature/>");
+    assert!(!self_closing.contains("SECRET"));
+    let after_broken = xhs_cli::error::sanitize_error_text("a<b <SecurityToken>tokSECRET88</SecurityToken>");
+    assert!(!after_broken.contains("tokSECRET88"), "截断标签后仍须脱敏后续敏感标签: {after_broken}");
+}
+
+#[test]
+fn classify_response_does_not_panic_on_malformed_lt_in_body_and_msg() {
+    let e = classify_response(500, "HTTP 500: <html", &[]).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Business);
+    assert!(e.message.contains("HTTP 500: <html"), "非敏感正文原样保留: {}", e.message);
+
+    let e = classify_response(500, "<div\u{3000}class=y", &[]).unwrap_err();
+    assert!(e.message.contains("<div\u{3000}class=y"), "全角空格后截断不得 panic: {}", e.message);
+
+    let body = serde_json::json!({"success": false, "code": 1, "msg": "hello <abc"}).to_string();
+    let e = classify_response(200, &body, &[]).unwrap_err();
+    assert!(e.message.contains("hello <abc"), "业务 msg 含 < 不得 panic: {}", e.message);
+
+    let body = serde_json::json!({"success": false, "code": 1, "msg": "<Signature>SECRET</Signature>"}).to_string();
+    let e = classify_response(200, &body, &[]).unwrap_err();
+    assert!(!e.message.contains("SECRET"), "业务 msg 中敏感标签仍须脱敏: {}", e.message);
+}
