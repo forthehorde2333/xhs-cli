@@ -61,27 +61,12 @@ fn numeric_flag_with_unparsable_value_falls_back_to_string_flow() {
     assert_eq!(csv_escape_cell("a,b", true), "\"a,b\"");
 }
 
-/// 固定种子 XorShift64，用于可复现的属性测试输入生成。
-struct XorShift64(u64);
-
-impl XorShift64 {
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        (self.next_u64() % n as u64) as usize
-    }
-}
+mod common;
+use common::XorShift;
 
 #[test]
 fn url_of_share_special_chars_roundtrip_parse_note_url_300_cases() {
-    let mut rng = XorShift64(0x9E37_79B9_7F4A_7C15);
+    let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
     let special = ['&', '=', '#', '%', '?', ' '];
     let pool = [
         '&', '=', '#', '%', '?', ' ', 'a', 'Z', '0', '9', 'x', 'Q', '7', '中', '文', '词',
@@ -90,13 +75,13 @@ fn url_of_share_special_chars_roundtrip_parse_note_url_300_cases() {
 
     for case in 0..300 {
         // 保证每组都包含全部 6 个目标特殊字符，再混入随机字符并打乱顺序。
-        let len = 6 + rng.below(35);
+    let len = 6 + rng.below_usize(35);
         let mut chars: Vec<char> = special.to_vec();
         for _ in 6..len {
-            chars.push(pool[rng.below(pool.len())]);
+        chars.push(pool[rng.below_usize(pool.len())]);
         }
         for i in (1..chars.len()).rev() {
-            let j = rng.below(i + 1);
+        let j = rng.below_usize(i + 1);
             chars.swap(i, j);
         }
         let share: String = chars.into_iter().collect();

@@ -15,24 +15,9 @@ use xhs_cli::cli::download_images_with_report;
 use xhs_cli::sanitize::is_deleted_format_char;
 use xhs_cli::search_extra::clean_search_keyword;
 
-// ---------- 手写 XorShift（固定种子，零新依赖） ----------
-
-struct XorShift(u64);
-
-impl XorShift {
-    fn next(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
-    }
-
-    fn range(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-}
+// ---------- 手写 XorShift（固定种子，零新依赖）：共享实现见 tests/common/mod.rs ----------
+mod common;
+use common::XorShift;
 
 // ---------- Test 1: 关键词清洗幂等性与字符集 ----------
 

@@ -8,24 +8,9 @@ use xhs_cli::sanitize::sanitize_single_line;
 
 const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// 标准 64 位移位异或三式 XorShift（手写，零依赖）。
-struct XorShift(u64);
-
-impl XorShift {
-    fn next(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
-    }
-
-    fn below(&mut self, n: u64) -> u64 {
-        assert!(n > 0, "below(n) 要求 n >= 1");
-        self.next() % n
-    }
-}
+// 共享实现见 tests/common/mod.rs（手写，零依赖）。
+mod common;
+use common::XorShift;
 
 const SECRET_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
 

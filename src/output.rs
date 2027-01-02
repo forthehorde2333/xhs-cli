@@ -25,9 +25,9 @@ pub fn safe_name(s: &str) -> String {
     out
 }
 
-/// 由 id + share 拼出笔记 URL。
+/// 由 id + share 拼出笔记 URL（清单/输出场景：不带 `xsec_source`，与 `build_note_feed_url` 共用同一实现）。
 pub fn url_of(id: &str, share: &str) -> String {
-    format!("https://www.xiaohongshu.com/explore/{}?xsec_token={}", crate::token_index::percent_encode(id), crate::token_index::percent_encode(share))
+    crate::token_index::note_explore_url(id, share, None)
 }
 
 /// 搜索清单一行（宽度与 JS padStart 对齐）。

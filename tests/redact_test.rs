@@ -2,22 +2,8 @@
 
 use xhs_cli::http::{redact_url, scrub_url};
 
-struct XorShift(u64);
-
-impl XorShift {
-    fn next(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
-    }
-
-    fn range(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-}
+mod common;
+use common::XorShift;
 
 fn token(rng: &mut XorShift, len: usize) -> String {
     const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
@@ -282,4 +268,3 @@ fn redact_comment_cli_writes_redacted_files_and_leaves_token_caches_untouched() 
     assert_eq!(std::fs::read_to_string(home.join("xsec_index.json")).unwrap(), xsec_index, "xsec_index.json 逐字节不变");
     let _ = std::fs::remove_dir_all(&home);
 }
-

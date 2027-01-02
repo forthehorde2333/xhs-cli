@@ -3175,23 +3175,9 @@ fn t9_fetch_ordinal_precheck_still_zero_network_on_bad_ordinal() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// Spec §6 属性测试：固定种子 XorShift64。
-struct PropXorShift(u64);
-
-impl PropXorShift {
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        (self.next_u64() % n as u64) as usize
-    }
-}
+/// Spec §6 属性测试：固定种子 XorShift64（共享实现见 tests/common/mod.rs）。
+mod common;
+use common::XorShift as PropXorShift;
 
 #[derive(Clone, Copy)]
 enum CommentRespSpec {
@@ -3207,9 +3193,9 @@ fn comment_budget_scripts() -> Vec<Vec<CommentRespSpec>> {
         let mut script = Vec::with_capacity(300);
         for _ in 0..300 {
             // 普通失败主要注入 sub/page（40% 失败），只 break 子循环不终止一级分页。
-            let spec = if rng.below(10) < 6 {
-                CommentRespSpec::Ok { has_more: rng.below(3) != 0, sub_more: true }
-            } else if rng.below(2) == 0 {
+        let spec = if rng.below_usize(10) < 6 {
+            CommentRespSpec::Ok { has_more: rng.below_usize(3) != 0, sub_more: true }
+        } else if rng.below_usize(2) == 0 {
                 CommentRespSpec::Http500
             } else {
                 CommentRespSpec::Biz500
@@ -3526,4 +3512,3 @@ fn comment_risk_461_and_300013_stop_immediately_no_further_comment_requests() {
         let _ = std::fs::remove_dir_all(&home);
     }
 }
-

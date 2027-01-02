@@ -477,17 +477,29 @@ pub(crate) fn percent_encode(raw: &str) -> String {
     out
 }
 
+/// 拼笔记 explore URL 的唯一实现：`source` 为 `None` 时不带 `xsec_source` 查询参数（输出/清单场景），
+/// 为 `Some` 时空串兜底 `pc_search`（详情抓取场景）。
+/// 参数都做百分号编码，token / source 里的 `&` `=` `#` `?` `%` 空格 `+` 无法注入额外查询参数。
+pub(crate) fn note_explore_url(note_id: &str, token: &str, source: Option<&str>) -> String {
+    let base = format!(
+        "https://www.xiaohongshu.com/explore/{}?xsec_token={}",
+        percent_encode(note_id),
+        percent_encode(token)
+    );
+    match source {
+        None => base,
+        Some(source) => {
+            let source = if source.trim().is_empty() { INDEX_SOURCE } else { source };
+            format!("{base}&xsec_source={}", percent_encode(source))
+        }
+    }
+}
+
 /// 拼笔记详情 URL（`source` 空兜底 `pc_search`）。
 /// 三个参数都做百分号编码，token / source 里的 `&` `=` `#` `?` `%` 空格 `+` 无法注入额外查询参数。
 /// 字符集白名单校验（`xsec_source` 只允许 `[A-Za-z0-9_]`）仍留在 CLI 入口，本函数只编码不拒绝。
 pub fn build_note_feed_url(note_id: &str, token: &str, source: &str) -> String {
-    let source = if source.trim().is_empty() { INDEX_SOURCE } else { source };
-    format!(
-        "https://www.xiaohongshu.com/explore/{}?xsec_token={}&xsec_source={}",
-        percent_encode(note_id),
-        percent_encode(token),
-        percent_encode(source)
-    )
+    note_explore_url(note_id, token, Some(source))
 }
 
 /// 由最终展示列表构造快照条目：过滤空 id、按首次出现去重、最多 50 条（序号由数组下标 + 1 派生）。
