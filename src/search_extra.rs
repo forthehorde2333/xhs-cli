@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::api::search::SearchFilterOpts;
 use crate::cli_args::ParsedArgs;
-use crate::sanitize::sanitize_single_line;
+use crate::sanitize::{is_deleted_format_char, sanitize_single_line};
 
 /// 单个关键词的最大 Unicode 字符数（§70.3，按 `char` 计而非字节）。
 const MAX_KEYWORD_CHARS: usize = 50;
@@ -161,21 +161,6 @@ fn display_raw(trimmed: &str) -> String {
         .chars()
         .take(WARNING_RAW_MAX_CHARS)
         .collect()
-}
-
-/// 需要**直接删除**（不替换为空格）的零宽 / 格式 / Bidi 控制字符。
-fn is_deleted_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200b}'
-            | '\u{2060}'
-            | '\u{feff}'
-            | '\u{00ad}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}'
-    )
 }
 
 // ---------- Task 4: 搜索筛选解析（Spec §5.2 L182-195 / §28.2 / §73.2） ----------

@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use xhs_cli::api::search::parse_search_has_more;
 use xhs_cli::cli::download_images_with_report;
+use xhs_cli::sanitize::is_deleted_format_char;
 use xhs_cli::search_extra::clean_search_keyword;
 
 // ---------- 手写 XorShift（固定种子，零新依赖） ----------
@@ -112,21 +113,6 @@ fn prop_keyword_clean_idempotent_and_charset_clean() {
             "iter {iter}: 清洗结果含连续两个空格 cleaned={cleaned:?} raw={raw:?}"
         );
     }
-}
-
-/// 与 `src/search_extra.rs:167` `is_deleted_format_char` 同步的判定集合，用于复核输出。
-fn is_deleted_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200b}'
-            | '\u{2060}'
-            | '\u{feff}'
-            | '\u{00ad}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}'
-    )
 }
 
 // ---------- Test 2: parse_search_has_more 规则 ----------
