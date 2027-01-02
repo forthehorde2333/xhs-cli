@@ -122,21 +122,10 @@ fn precheck_out_path(out: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-fn url_encode_component(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.as_bytes() {
-        match *b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*b as char),
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
-}
-
 /// 发起最多 1 次只读联想词请求（`GET /api/sns/web/v1/sug/recommend`）。
 /// 返回 `(建议词列表, 风控错误码 Option)`。
 async fn fetch_search_suggests(session: &mut crate::session::Session, keyword: &str) -> (Vec<String>, Option<i32>) {
-    let api = format!("/api/sns/web/v1/sug/recommend?keyword={}", url_encode_component(keyword));
+    let api = format!("/api/sns/web/v1/sug/recommend?keyword={}", crate::token_index::percent_encode(keyword));
     match crate::http::get_api_typed(session, &api).await {
         Ok(v) => (extract_suggests(&v), None),
         Err(e) => {
