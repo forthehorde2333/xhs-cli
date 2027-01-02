@@ -235,7 +235,7 @@ fn search_empty_envelope_with_warnings(
         "dir": serde_json::Value::Null,
         "suggests": suggests,
         "msg": msg,
-        "warnings": warnings,
+        "warnings": sanitize_warnings(&warnings),
         "requested_keywords": requested_keywords,
         "skipped_keywords": skipped_keywords,
     })
@@ -309,7 +309,9 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
         if json {
             emit_search_json(&serde_json::json!({
                 "ok": false, "msg": brief, "exit_code": code, "partial": false,
-                "items": [], "count": 0, "dir": serde_json::Value::Null, "warnings": clean_warnings,
+                "items": [], "count": 0, "dir": serde_json::Value::Null, "warnings": sanitize_warnings(&clean_warnings),
+                "requested_keywords": keywords,
+                "skipped_keywords": keywords.clone(),
             }));
         } else {
             eprintln!("{brief}");
@@ -353,7 +355,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
                     executed_keywords.push(kw.clone());
                 }
                 for w in &out.warnings {
-                    warnings.push(w.clone());
+                    warnings.push(sanitize_warning_text(w));
                 }
                 // 在 `out.rows.drain(..)` 前记录行数：已发请求但总预算耗尽导致未拉满预期页数。
                 if out.business_requests > 0
@@ -363,11 +365,11 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
                     && !out.last_page_has_more_explicit_false
                     && out.rows.len() < opts.count
                 {
-                    warnings.push(format!(
+                    warnings.push(sanitize_warning_text(&format!(
                         "关键词「{kw}」因单次搜索总请求预算 {} 次仅完成部分翻页（已抓 {} 条），其余页未请求",
                         MAX_TOTAL_SEARCH_REQUESTS,
                         out.rows.len()
-                    ));
+                    )));
                 }
                 for mut row in out.rows.drain(..) {
                     if row.id.is_empty() || !seen_ids.insert(row.id.clone()) {
@@ -401,7 +403,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
                     // 第 2 页起普通错误（code=1）：记 warning 与错误标记，继续下一关键词。
                     had_biz_error = true;
                     let brief = out.abort_error.as_ref().map(format_api_error_brief).unwrap_or_else(|| "部分页请求失败".to_string());
-                    warnings.push(format!("关键词「{kw}」搜索中途普通错误（已保留已抓结果并继续后续关键词）: {brief}"));
+                    warnings.push(sanitize_warning_text(&format!("关键词「{kw}」搜索中途普通错误（已保留已抓结果并继续后续关键词）: {brief}")));
                     if let Some(e) = out.abort_error.as_ref() {
                         eprintln!("{}", format_api_error_brief(e));
                     }
@@ -418,7 +420,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
                 if code == 1 {
                     // 普通 1 类错误不 break：记 warning 并继续下一关键词；最终统一退 1。
                     had_biz_error = true;
-                    warnings.push(format!("关键词「{kw}」搜索失败（已跳过该关键词，继续后续关键词）: {}", format_api_error_brief(&e)));
+                    warnings.push(sanitize_warning_text(&format!("关键词「{kw}」搜索失败（已跳过该关键词，继续后续关键词）: {}", format_api_error_brief(&e))));
                     continue;
                 }
                 // 风控 5 / 登录失效 3：无已抓结果直接退对应码（开头已 clear_last_search），有已抓结果走部分结果收尾。
@@ -432,7 +434,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
                             .collect();
                         emit_search_json(&serde_json::json!({
                             "ok": false, "msg": brief, "exit_code": code, "partial": false,
-                            "items": [], "count": 0, "dir": serde_json::Value::Null, "warnings": warnings,
+                            "items": [], "count": 0, "dir": serde_json::Value::Null, "warnings": sanitize_warnings(&warnings),
                             "requested_keywords": all_requested,
                             "skipped_keywords": skipped_kw,
                         }));
@@ -442,7 +444,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
                 any_abort = true;
                 abort_code = Some(code);
                 abort_err_msg = Some(format_api_error_brief(&e));
-                warnings.push(format!("关键词「{kw}」搜索失败（已保留前序结果）: {}", format_api_error_brief(&e)));
+                warnings.push(sanitize_warning_text(&format!("关键词「{kw}」搜索失败（已保留前序结果）: {}", format_api_error_brief(&e))));
                 break;
             }
         }
@@ -454,10 +456,10 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
         .cloned()
         .collect();
     if !skipped_keywords.is_empty() {
-        warnings.push(format!(
+        warnings.push(sanitize_warning_text(&format!(
             "未执行搜索的关键词：{}（已达单次搜索总请求预算 30 次或因前序请求中止）",
             skipped_keywords.join("、")
-        ));
+        )));
     }
     if !json {
         // clean_warnings 已在 build_session 前逐条打过 stderr，这里只补打后续新增的 warning。
@@ -520,7 +522,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
                 "keywords": executed_keywords,
                 "requested_keywords": all_requested,
                 "skipped_keywords": skipped_keywords,
-                "warnings": warnings,
+                "warnings": sanitize_warnings(&warnings),
                 "exit_code": 1,
                 "msg": msg,
             }));
@@ -566,7 +568,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
                 "keywords": executed_keywords,
                 "requested_keywords": all_requested,
                 "skipped_keywords": skipped_keywords,
-                "warnings": warnings,
+                "warnings": sanitize_warnings(&warnings),
                 "exit_code": exit_code,
                 "msg": abort_err_msg.unwrap_or_else(|| "搜索中途异常中断，已保留部分结果".to_string()),
             }));
@@ -667,7 +669,7 @@ pub async fn cmd_search_with_opts(env: Option<&str>, opts: SearchCommandOpts) ->
             "count": all_rows.len(),
             "items": all_rows,
             "dir": dir.to_string_lossy(),
-            "warnings": warnings,
+            "warnings": sanitize_warnings(&warnings),
         }));
     } else {
         print_search_text_summary(&dir, &all_rows, multi, t0, 0);
@@ -1163,9 +1165,9 @@ fn validate_and_write(
     };
     let mut warnings = Vec::new();
     if width.is_none() {
-        warnings.push(format!(
+        warnings.push(sanitize_warning_text(&format!(
             "第 {pos} 张图片尺寸未知（无法解析宽高），已照常落盘"
-        ));
+        )));
     }
     PosOutcome {
         saved: true,
@@ -1255,9 +1257,9 @@ async fn download_one_with_fallback(
     let mut out = download_one(client, src, img_dir, safe_id, pos, user_agent, "default").await;
     if out.saved {
         // 回退成功：resolution 已是 "default"、requested_url 已是默认 URL，只补提示。
-        out.warnings.push(format!(
+        out.warnings.push(sanitize_warning_text(&format!(
             "第 {pos} 张高清图源不可用（{hd_err}），已回退默认清晰度成功下载"
-        ));
+        )));
     } else {
         let default_err = out.error.unwrap_or_else(|| "未知原因".to_string());
         let combined = format!("高清与默认 URL 均失败（高清: {hd_err}；默认: {default_err}）");
@@ -1379,7 +1381,7 @@ pub async fn download_images_with_report(
             // 记 `redact_url(src)` 只是占位（空串），清单读者应以 `error` 文本识别此分支。
             None => PosOutcome::failed("缺少可用的图片 URL".to_string(), "default"),
         };
-        warnings.extend(out.warnings.iter().cloned());
+        warnings.extend(out.warnings.iter().map(|w| sanitize_warning_text(w)));
         // `url` 必须是本轮**实际请求**的地址（§35.2 L3166）：高清命中记高清地址，
         // 否则记默认地址；两者都经 `redact_url` 脱敏，token 类 query 值不落盘。
         // 本轮未发起请求的位次（缓存命中 / 无可用 URL）没有实际请求地址，退化记默认地址，
@@ -1406,7 +1408,7 @@ pub async fn download_images_with_report(
         .filter(|e| !e.saved)
         .map(|e| (e.index, e.url.clone(), e.error.clone().unwrap_or_default()))
     {
-        warnings.push(format!("第 {pos} 张图片未保存（{reason}）"));
+        warnings.push(sanitize_warning_text(&format!("第 {pos} 张图片未保存（{reason}）")));
     }
     Ok(DownloadImagesReport::from_entries(entries, warnings))
 }
@@ -1561,7 +1563,7 @@ async fn fetch_comments_plan(
                     c.sort_by_key(|x| std::cmp::Reverse(x.likes));
                     return (c, warnings, Some(e));
                 }
-                warnings.push(format!("拉取评论失败（{note_id}）: {}", format_api_error_brief(&e)));
+                warnings.push(sanitize_warning_text(&format!("拉取评论失败（{note_id}）: {}", format_api_error_brief(&e))));
                 break;
             }
         };
@@ -1621,7 +1623,7 @@ async fn fetch_comments_plan(
                                     c.sort_by_key(|x| std::cmp::Reverse(x.likes));
                                     return (c, warnings, Some(e));
                                 }
-                                warnings.push(format!("楼中楼评论部分拉取失败（root {sub_id}）: {}", format_api_error_brief(&e)));
+                                warnings.push(sanitize_warning_text(&format!("楼中楼评论部分拉取失败（root {sub_id}）: {}", format_api_error_brief(&e))));
                                 break;
                             }
                         }
@@ -2030,7 +2032,7 @@ async fn fetch_one_note_with_plan(
     // 图片阶段自身的任何失败只进 warnings，绝不升级退出码。
     if fatal_error.is_none() && let Some(client) = img_client {
         if !note.images.is_empty() && let Err(e) = std::fs::create_dir_all(img_dir) {
-            warnings.push(format!("创建图片目录失败 {}: {e}", img_dir.display()));
+            warnings.push(sanitize_warning_text(&format!("创建图片目录失败 {}: {e}", img_dir.display())));
         }
         match download_images_with_report(client, &note.images, Some(&note.image_hd_urls), img_dir, note_id, user_agent).await {
             Ok(report) => {
@@ -2040,7 +2042,7 @@ async fn fetch_one_note_with_plan(
                 }
                 image_report = Some(report);
             }
-            Err(e) => warnings.push(format!("图片下载失败（{note_id}）: {e}")),
+            Err(e) => warnings.push(sanitize_warning_text(&format!("图片下载失败（{note_id}）: {e}"))),
         }
     }
     Ok((FetchedNoteOutcome { note, comments, big, warnings, fatal_error, note_id: note_id.to_string() }, image_report))
@@ -2117,7 +2119,7 @@ fn note_json_item(v: &FetchedNoteOutcome, dir: &Path, redact: bool) -> serde_jso
         "note": v.note,
         "comments": comments,
         "images": images,
-        "warnings": v.warnings,
+        "warnings": sanitize_warnings(&v.warnings),
         "note_json": to_clean_abs_path(&dir.join("note.json")).to_string_lossy().to_string(),
         "md": to_clean_abs_path(&dir.join("笔记.md")).to_string_lossy().to_string(),
     });
@@ -2340,7 +2342,7 @@ pub async fn cmd_fetch_dir_with_flags(env: Option<&str>, dir: &str, picks: &str,
                 "failures": failures,
                 "error": msg,
                 "exit_code": code,
-                "warnings": all_warnings,
+                "warnings": sanitize_warnings(&all_warnings),
             }).to_string());
         }
         return code;
@@ -2358,7 +2360,7 @@ pub async fn cmd_fetch_dir_with_flags(env: Option<&str>, dir: &str, picks: &str,
             "partial": partial,
             "items": items_json,
             "failures": failures,
-            "warnings": all_warnings,
+            "warnings": sanitize_warnings(&all_warnings),
         }).to_string());
         return exit_code;
     }
@@ -2777,12 +2779,12 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
                         if multi {
                             emit_stdout(&serde_json::json!({
                                 "ok": false, "count": ok_count, "total": total, "partial": ok_count > 0,
-                                "items": items_json, "failures": failures, "error": brief, "exit_code": code, "warnings": all_warnings,
+                                "items": items_json, "failures": failures, "error": brief, "exit_code": code, "warnings": sanitize_warnings(&all_warnings),
                             }).to_string());
                         } else {
                             emit_stdout(&serde_json::json!({
                                 "ok": false, "partial": false, "saved_dir": "", "note_id": note_id,
-                                "error": brief, "exit_code": code, "warnings": all_warnings,
+                                "error": brief, "exit_code": code, "warnings": sanitize_warnings(&all_warnings),
                             }).to_string());
                         }
                     }
@@ -2865,17 +2867,17 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
             if multi {
                 emit_stdout(&serde_json::json!({
                     "ok": false, "count": ok_count, "total": total, "partial": ok_count > 0,
-                    "items": items_json, "failures": failures, "error": brief, "exit_code": code, "warnings": all_warnings,
+                    "items": items_json, "failures": failures, "error": brief, "exit_code": code, "warnings": sanitize_warnings(&all_warnings),
                 }).to_string());
             } else if let Some(last_item) = items_json.last() {
                 emit_stdout(&serde_json::json!({
                     "ok": false, "partial": true,
                     "saved_dir": last_item["saved_dir"].clone(), "note_id": last_item["note_id"].clone(),
-                    "error": brief, "exit_code": code, "warnings": all_warnings,
+                    "error": brief, "exit_code": code, "warnings": sanitize_warnings(&all_warnings),
                 }).to_string());
             } else {
                 emit_stdout(&serde_json::json!({
-                    "ok": false, "partial": false, "saved_dir": "", "error": brief, "exit_code": code, "warnings": all_warnings,
+                    "ok": false, "partial": false, "saved_dir": "", "error": brief, "exit_code": code, "warnings": sanitize_warnings(&all_warnings),
                 }).to_string());
             }
         }
@@ -2889,7 +2891,7 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
             if let Some(item) = items_json.into_iter().next() {
                 emit_stdout(&item.to_string());
             } else {
-                emit_stdout(&serde_json::json!({"ok": false, "partial": false, "saved_dir": "", "error": failures.first().and_then(|f| f.get("error")).cloned().unwrap_or(serde_json::Value::String("失败".to_string())), "exit_code": 1, "warnings": all_warnings}).to_string());
+                emit_stdout(&serde_json::json!({"ok": false, "partial": false, "saved_dir": "", "error": failures.first().and_then(|f| f.get("error")).cloned().unwrap_or(serde_json::Value::String("失败".to_string())), "exit_code": 1, "warnings": sanitize_warnings(&all_warnings)}).to_string());
             }
             return if ok_count == 1 { 0 } else { 1 };
         }
@@ -2897,7 +2899,7 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
         let partial = ok_count > 0 && ok_count < total;
         emit_stdout(&serde_json::json!({
             "ok": all_ok, "count": ok_count, "total": total, "partial": partial,
-            "items": items_json, "failures": failures, "warnings": all_warnings,
+            "items": items_json, "failures": failures, "warnings": sanitize_warnings(&all_warnings),
         }).to_string());
         return if all_ok { 0 } else { 1 };
     }
@@ -3058,6 +3060,18 @@ pub async fn download_comment_images(
     Ok(out)
 }
 
+/// stdout JSON `warnings` 动态文本统一净化入口（Spec §1.2 L47）：
+/// 脱敏（XML 凭证标签 / 敏感键 / xsec_token 等）→ 单行清洗 → 截断到 200 字符（按字符边界）。
+/// 固定字面量文案过此函数后逐字不变，仅动态拼接的底层错误/响应文本会被收敛。
+pub fn sanitize_warning_text(s: &str) -> String {
+    crate::error::sanitize_error_text(s).chars().take(200).collect()
+}
+
+/// 对一组 warnings 逐条应用 `sanitize_warning_text`。
+pub fn sanitize_warnings(warnings: &[String]) -> Vec<String> {
+    warnings.iter().map(|w| sanitize_warning_text(w)).collect()
+}
+
 pub fn format_api_error_brief(e: &crate::error::ApiError) -> String {
     // Standards-I4：清洗 e.message（去 ANSI/Bidi/控制符/换行），去掉 verify_uuid 长 token 拼接，仅保留 verify_type。
     let mut s = crate::error::sanitize_error_text(&e.message);
@@ -3065,7 +3079,8 @@ pub fn format_api_error_brief(e: &crate::error::ApiError) -> String {
         let clean_vt = crate::sanitize::sanitize_single_line(vt);
         s.push_str(&format!(" verify_type={}", clean_vt.trim()));
     }
-    s
+    // Spec §1.2 L47：统一截断到 200 字符（按字符边界），防止超长错误文本污染 stdout JSON。
+    s.chars().take(200).collect()
 }
 
 /// 提取含分享文案在内的 http(s) URL 子串（从 http/https 起至第一个空白字符）。
