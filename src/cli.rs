@@ -1074,7 +1074,7 @@ struct PosOutcome {
 
 impl PosOutcome {
     fn failed(error: String, resolution: &str) -> Self {
-        let error = crate::error::sanitize_error_text(&error).chars().take(200).collect::<String>();
+        let error = sanitize_warning_text(&error);
         Self {
             saved: false,
             path: None,
@@ -1260,7 +1260,7 @@ async fn download_one_with_fallback(
     } else {
         let default_err = out.error.unwrap_or_else(|| "未知原因".to_string());
         let combined = format!("高清与默认 URL 均失败（高清: {hd_err}；默认: {default_err}）");
-        out.error = Some(crate::error::sanitize_error_text(&combined).chars().take(200).collect());
+        out.error = Some(sanitize_warning_text(&combined));
     }
     out
 }
