@@ -135,7 +135,7 @@ pub fn clean_and_validate_keywords(
         if changed {
             warnings.push(format!(
                 "已清理关键词中的不可见字符或异常空格：「{}」→「{}」",
-                display_raw(trimmed),
+                sanitize_and_truncate_warning_raw(trimmed),
                 cleaned
             ));
         }
@@ -156,7 +156,10 @@ pub fn clean_and_validate_keywords(
 
 /// warning 用的原值展示文本：先过第 47 章 [`sanitize_single_line`]（防不可见控制符与
 /// ANSI 序列污染终端），再截断到最多 [`WARNING_RAW_MAX_CHARS`] 个字符。
-fn display_raw(trimmed: &str) -> String {
+///
+/// 与 CLI 的 `sanitize_warning_text`（脱敏 + 截断 200）不同：本函数不做脱敏，
+/// 仅用于展示用户输入的原值片段，截断上限也更短（60）。
+fn sanitize_and_truncate_warning_raw(trimmed: &str) -> String {
     sanitize_single_line(trimmed)
         .chars()
         .take(WARNING_RAW_MAX_CHARS)
