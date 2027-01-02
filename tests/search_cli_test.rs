@@ -1214,3 +1214,161 @@ async fn lib_entry_negative_min_likes_precheck_returns_2_without_network() {
     let req_count = mock.requests.lock().unwrap().len();
     assert_eq!(req_count, 0, "预检失败应 0 网络请求（实际发出 {req_count} 个请求）");
 }
+
+// ===================== Task B3：多关键词零结果真值表（Spec §6 第 4 组） =====================
+
+/// 单关键词响应类型（Spec §2.2 三分支口径）：
+/// - `UnconfirmedEmpty`：空数组且 has_more=true（未确认空包；`is_explicit_empty_search=false`，首页会补探第 2 页）；
+/// - `ExplicitEmpty`：空数组且 has_more=false（显式空页，平台确认零结果）；
+/// - `FilteredOut`：有效卡被 `--min-likes` 筛光（`saw_note_candidates=true`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZeroResultKind {
+    UnconfirmedEmpty,
+    ExplicitEmpty,
+    FilteredOut,
+}
+
+fn zero_result_respond(kind: ZeroResultKind) -> (u16, String) {
+    match kind {
+        ZeroResultKind::UnconfirmedEmpty => page_with(vec![], true),
+        ZeroResultKind::ExplicitEmpty => page_with(vec![], false),
+        ZeroResultKind::FilteredOut => page_with(vec![card("low-liked", "低赞笔记", 1)], false),
+    }
+}
+
+#[test]
+fn multi_keyword_zero_result_truth_table_3x3() {
+    // Spec §2.2 跨词聚合口径：
+    //   filtered_empty = local_active && 任一已执行词 saw_note_candidates（本例 --min-likes 恒开）；
+    //   server_confirmed_empty = agg_any_page_received && agg_all_pages_explicit_empty && last_page_explicit_empty；
+    //   unconfirmed_empty = !filtered_empty && !server_confirmed_empty。
+    // 仅 server_confirmed_empty 时对首词发最多 1 次 suggests。
+    let kinds = [
+        ZeroResultKind::UnconfirmedEmpty,
+        ZeroResultKind::ExplicitEmpty,
+        ZeroResultKind::FilteredOut,
+    ];
+    for &a in &kinds {
+        for &b in &kinds {
+            let mock = spawn_mock(move |_seq, _method, body| {
+                let v: Value = serde_json::from_str(body).unwrap_or_default();
+                match v.get("keyword").and_then(Value::as_str).unwrap_or("") {
+                    "词甲" => zero_result_respond(a),
+                    _ => zero_result_respond(b),
+                }
+            });
+            let home = tmp_home("truth-table");
+            let _g = TempDirGuard(home.clone());
+            let out = run_search(
+                &home,
+                &mock,
+                &["词甲", "--keyword", "词乙", "--min-likes", "999", "--json"],
+            );
+            let ctx = format!("a={a:?} b={b:?} stdout={} stderr={}", stdout_of(&out), stderr_of(&out));
+            assert_eq!(code_of(&out), 4, "零结果三分支均应退 4: {ctx}");
+            let v: Value = serde_json::from_str(stdout_of(&out).trim())
+                .unwrap_or_else(|e| panic!("stdout 非 JSON ({e}): {ctx}"));
+            let expect_filtered = a == ZeroResultKind::FilteredOut || b == ZeroResultKind::FilteredOut;
+            let expect_confirmed = a == ZeroResultKind::ExplicitEmpty && b == ZeroResultKind::ExplicitEmpty;
+            let expect_unconfirmed = !expect_filtered && !expect_confirmed;
+            assert_eq!(v["filtered_empty"], expect_filtered, "filtered_empty 不符: {ctx}");
+            assert_eq!(v["unconfirmed_empty"], expect_unconfirmed, "unconfirmed_empty 不符: {ctx}");
+            let want_sug_calls = if expect_confirmed { 1 } else { 0 };
+            assert_eq!(mock.sug_count(), want_sug_calls, "suggests 请求次数不符（仅全显式空才发 1 次）: {ctx}");
+            let sug_arr = v["suggests"].as_array().expect("suggests 数组");
+            if expect_confirmed {
+                assert!(!sug_arr.is_empty(), "确认零结果应带联想词: {ctx}");
+            } else {
+                assert!(sug_arr.is_empty(), "非确认零结果不得带联想词: {ctx}");
+            }
+            // 每词页数：未确认空包首页空数组且非显式空会补探第 2 页（共 2 次），显式空/筛光各 1 次。
+            let pages_a = if a == ZeroResultKind::UnconfirmedEmpty { 2 } else { 1 };
+            let pages_b = if b == ZeroResultKind::UnconfirmedEmpty { 2 } else { 1 };
+            assert_eq!(mock.search_count(), pages_a + pages_b, "搜索 POST 页数不符: {ctx}");
+            assert_eq!(v["requested_keywords"], json!(["词甲", "词乙"]), "{ctx}");
+            assert_eq!(v["skipped_keywords"], json!([]), "{ctx}");
+        }
+    }
+}
+
+#[test]
+fn multi_keyword_count20_full_first_still_requests_second_and_dedups() {
+    // 词甲拿满 count=20 后词乙仍须请求；跨词按 id 去重（5 条重复 id 只保留词甲那一条）。
+    let mock = spawn_mock(|_seq, _method, body| {
+        let v: Value = serde_json::from_str(body).unwrap_or_default();
+        let kw = v.get("keyword").and_then(Value::as_str).unwrap_or("");
+        let mut items: Vec<Value> = (0..5)
+            .map(|i| card(&format!("dup-{i}"), &format!("重复 {i}"), 100))
+            .collect();
+        let prefix = if kw == "词甲" { "jia" } else { "yi" };
+        items.extend((0..15).map(|i| card(&format!("{prefix}-{i}"), &format!("{prefix} 标题 {i}"), 100)));
+        page_with(items, false)
+    });
+    let home = tmp_home("count20-second-dedup");
+    let _g = TempDirGuard(home.clone());
+    let out = run_search(&home, &mock, &["词甲", "20", "--keyword", "词乙", "--json"]);
+    assert_eq!(code_of(&out), 0, "stderr={} stdout={}", stderr_of(&out), stdout_of(&out));
+    let kws = mock.search_keywords();
+    assert_eq!(kws, vec!["词甲".to_string(), "词乙".to_string()], "词甲拿满 20 后词乙仍须发请求: {kws:?}");
+    assert_eq!(mock.search_count(), 2, "每词一页（20 条已满 count）即停");
+    let v: Value = serde_json::from_str(stdout_of(&out).trim()).unwrap();
+    let items = v["items"].as_array().expect("items 数组");
+    assert_eq!(items.len(), 35, "20 + 20 - 5 条跨词重复 = 35: {v}");
+    let mut ids: Vec<&str> = items.iter().filter_map(|it| it["id"].as_str()).collect();
+    let total_ids = ids.len();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), total_ids, "跨词去重后 id 必须唯一");
+    let from_jia = items.iter().filter(|it| it["source_keyword"] == "词甲").count();
+    let from_yi = items.iter().filter(|it| it["source_keyword"] == "词乙").count();
+    assert_eq!((from_jia, from_yi), (20, 15), "重复 id 应归属先出现的词甲: {v}");
+    assert_eq!(v["requested_keywords"], json!(["词甲", "词乙"]));
+    assert_eq!(v["skipped_keywords"], json!([]));
+    let snap: Value = serde_json::from_str(&std::fs::read_to_string(home.join("bin/last_search.json")).unwrap()).unwrap();
+    assert_eq!(snap["query"].as_str().unwrap_or(""), "词甲,词乙");
+    assert_eq!(snap["items"].as_array().unwrap().len(), 35, "快照 items 应与输出去重后一致");
+}
+
+#[test]
+fn multi_keyword_skipped_keywords_match_snapshot_query() {
+    // 总业务请求预算 30 次：词甲/词乙/词丙各拉满 10 页（count=200），词丁/词戊未执行。
+    let mock = spawn_mock(|_seq, _method, body| {
+        let v: Value = serde_json::from_str(body).unwrap_or_default();
+        let kw = v.get("keyword").and_then(Value::as_str).unwrap_or("kw");
+        let page = v.get("page").and_then(Value::as_u64).unwrap_or(1);
+        let items: Vec<Value> = (0..20)
+            .map(|i| card(&format!("{kw}-p{page}-{i}"), "标题", 10))
+            .collect();
+        page_with(items, true)
+    });
+    let home = tmp_home("skipped-consistency");
+    let _g = TempDirGuard(home.clone());
+    let out = run_search(
+        &home,
+        &mock,
+        &["k1", "200", "--keyword", "k2", "--keyword", "k3", "--keyword", "k4", "--keyword", "k5", "--json"],
+    );
+    assert_eq!(code_of(&out), 0, "stderr={} stdout={}", stderr_of(&out), stdout_of(&out));
+    assert_eq!(mock.search_count(), 30, "总业务搜索 POST 应恰为预算上限 30");
+    let v: Value = serde_json::from_str(stdout_of(&out).trim()).unwrap();
+    let requested: Vec<String> = v["requested_keywords"].as_array().expect("requested_keywords").iter().filter_map(Value::as_str).map(str::to_string).collect();
+    let executed: Vec<String> = v["keywords"].as_array().expect("keywords").iter().filter_map(Value::as_str).map(str::to_string).collect();
+    let skipped: Vec<String> = v["skipped_keywords"].as_array().expect("skipped_keywords").iter().filter_map(Value::as_str).map(str::to_string).collect();
+    assert_eq!(requested, vec!["k1", "k2", "k3", "k4", "k5"], "{v}");
+    assert_eq!(executed, vec!["k1", "k2", "k3"], "预算耗尽后词丁/词戊不得标记为已执行: {v}");
+    assert_eq!(skipped, vec!["k4", "k5"], "skipped_keywords 应为 requested - executed: {v}");
+    let derived: Vec<String> = requested.iter().filter(|k| !executed.contains(k)).cloned().collect();
+    assert_eq!(skipped, derived, "skipped_keywords 必须等于 requested_keywords 减去 executed 的差集（保序）");
+    let snap: Value = serde_json::from_str(&std::fs::read_to_string(home.join("bin/last_search.json")).unwrap()).unwrap();
+    let query = snap["query"].as_str().unwrap_or("");
+    assert_eq!(query, executed.join(","), "快照 query 只含已执行词: {snap}");
+    assert_eq!(query, "k1,k2,k3");
+    for s in &skipped {
+        assert!(!query.contains(s.as_str()), "快照 query 不得含未执行词 {s}: {query}");
+    }
+    let warnings = v["warnings"].as_array().expect("warnings 数组");
+    assert!(
+        warnings.iter().filter_map(Value::as_str).any(|w| w.contains("未执行搜索的关键词：k4、k5")),
+        "warnings 应列出未执行关键词: {warnings:?}"
+    );
+}
