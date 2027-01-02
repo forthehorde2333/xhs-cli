@@ -1561,7 +1561,7 @@ async fn fetch_comments_plan(
             Ok(v) => v,
             Err(e) => {
                 let code = crate::error::exit_code_of(&e);
-                if code == 3 || code == 5 {
+                if crate::error::is_risk_or_login_code(code) {
                     let mut c = crate::api::comment::map_comment_rows(&all_rows);
                     c.sort_by_key(|x| std::cmp::Reverse(x.likes));
                     return (c, warnings, Some(e));
@@ -1617,7 +1617,7 @@ async fn fetch_comments_plan(
                             }
                             Err(e) => {
                                 let code = crate::error::exit_code_of(&e);
-                                if code == 3 || code == 5 {
+                                if crate::error::is_risk_or_login_code(code) {
                                     if let Some(obj) = r.as_object_mut() { obj.insert("sub_comments".to_string(), serde_json::Value::Array(sub_rows)); }
                                     crate::api::comment::push_rows_dedup(&mut all_rows, std::slice::from_ref(&r));
                                     let mut c = crate::api::comment::map_comment_rows(&all_rows);
@@ -2247,7 +2247,7 @@ pub async fn cmd_fetch_dir_with_flags(env: Option<&str>, dir: &str, picks: &str,
             Err(e) => {
                 let code = crate::error::exit_code_of(&e);
                 let brief = format_api_error_brief(&e);
-                if code == 3 || code == 5 {
+                if crate::error::is_risk_or_login_code(code) {
                     stop_err = Some((code, format!("  [{n}] {brief}"), false));
                     break;
                 }
