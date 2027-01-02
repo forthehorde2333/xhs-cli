@@ -2557,10 +2557,7 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
     }
     let home_root = resolve_home(env);
     // 当前账号 tag：build_session 前纯本地由 cookies.json 推导（0 网络）。
-    let current_tag = crate::config::read_cookies(&home_root.join("bin").join("cookies.json"))
-        .ok()
-        .map(|cs| crate::token_index::account_tag_of_cookies(&cs))
-        .unwrap_or_default();
+    let current_tag = crate::note_target::current_account_tag(&home_root);
     // resolved: (note_id, xsec_token, xsec_source)。--html 模式允许无 token。
     let default_source = if opts.html { "pc_feed" } else { "pc_search" };
     let mut resolved: Vec<(String, String, String)> = Vec::with_capacity(opts.targets.len());

@@ -14,14 +14,12 @@ use tokio::sync::Mutex;
 
 use crate::api::feed::{get_note_typed, parse_note_url};
 use crate::api::search::search_notes_typed;
-use crate::config::{read_cookies, resolve_home, resolve_paths};
+use crate::config::resolve_home;
 use crate::error::{ApiError, ErrorKind};
 use crate::output::url_of;
 use crate::search_extra::{clean_and_validate_keywords, clean_search_keyword};
 use crate::session::{Session, bootstrap_typed, build_session};
-use crate::token_index::{
-    account_tag_of_cookies, build_note_feed_url, load_index, select_cached_token,
-};
+use crate::token_index::{build_note_feed_url, load_index, select_cached_token};
 
 pub const DEFAULT_MAX_REQUESTS: usize = 100;
 pub const HARD_MAX_REQUESTS: usize = 500;
@@ -278,7 +276,7 @@ where
                                 Ok(norm_args) => {
                                     // 本地预检必须先于 before_request：缺 token 等纯本地失败不占预算、不推进限速。
                                     let precheck = if name == "read_note_basic" {
-                                        let tag = current_account_tag_from_disk(&home_root);
+                                        let tag = crate::note_target::current_account_tag(&home_root);
                                         resolve_read_url(&home_root, &norm_args, &tag).map(|_| ())
                                     } else {
                                         Ok(())
@@ -331,16 +329,6 @@ where
 
 fn business_err(msg: impl Into<String>) -> ApiError {
     ApiError { kind: ErrorKind::Business, code: None, message: msg.into(), verify_type: None, verify_uuid: None }
-}
-
-/// 本地磁盘 cookies 的账号 tag（只读本地文件，0 网络），供 bootstrap 前的本地预检使用。
-fn current_account_tag_from_disk(home_root: &std::path::Path) -> String {
-    let home_str = home_root.to_string_lossy().to_string();
-    let cookie_path = resolve_paths(Some(&home_str)).cookie;
-    match read_cookies(&cookie_path) {
-        Ok(cookies) => account_tag_of_cookies(&cookies),
-        Err(_) => String::new(),
-    }
 }
 
 fn resolve_read_url(home_root: &std::path::Path, args: &Value, current_tag: &str) -> Result<(String, String), ApiError> {
@@ -426,7 +414,7 @@ async fn real_call_tool(
     let home_root = resolve_home(env);
     // 本地预检必须先于 Session 初始化与 bootstrap：纯 note_id 无 token 时 0 网络请求。
     let pre_resolved_url = if name == "read_note_basic" {
-        let tag = current_account_tag_from_disk(&home_root);
+        let tag = crate::note_target::current_account_tag(&home_root);
         Some(resolve_read_url(&home_root, args, &tag)?.1)
     } else {
         None

@@ -186,7 +186,10 @@ fn expand_ordinal(
 }
 
 /// 从 `$XHS_HOME/bin/cookies.json` 推导当前账号 tag；读不到一律空串（由调用方按跨账号规则处理）。
-fn current_tag_from_home(home_root: &Path) -> String {
+///
+/// 这是全仓唯一的 cookie→tag 入口：MCP 预检与 CLI 批量展开都调用本函数，
+/// 路径语义统一为 `home_root/bin/cookies.json`。
+pub fn current_account_tag(home_root: &Path) -> String {
     match read_cookies(&home_root.join("bin").join("cookies.json")) {
         Ok(cookies) => account_tag_of_cookies(&cookies),
         Err(_) => String::new(),
@@ -195,7 +198,7 @@ fn current_tag_from_home(home_root: &Path) -> String {
 
 /// 展开用户输入的笔记目标（纯本地 0 网络）。当前账号 tag 从 `home_root/bin/cookies.json` 推导。
 pub fn expand_note_target(raw: &str, home_root: &std::path::Path) -> Result<ExpandedTarget, String> {
-    let tag = current_tag_from_home(home_root);
+    let tag = current_account_tag(home_root);
     expand_note_target_with_tag(raw, home_root, &tag)
 }
 
