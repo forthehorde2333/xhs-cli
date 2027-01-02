@@ -153,6 +153,9 @@ fn is_forbidden(c: char) -> bool {
     c == '\u{1b}'
         || c == '\u{7}'
         || c == '\u{200b}'
+        || c == '\u{2060}'
+        || c == '\u{feff}'
+        || c == '\u{00ad}'
         || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         || c == '\r'
         || c == '\n'
@@ -164,9 +167,9 @@ fn is_forbidden(c: char) -> bool {
 #[test]
 fn prop_sanitize_single_line_idempotent_and_clean() {
     let mut rng = XorShift(SEED);
-    let pool: [char; 17] = [
+    let pool: [char; 20] = [
         'a', 'Z', '0', '中', '文', ' ', '\t', '\r', '\n', '\u{1b}', '\u{7}', '\u{200b}', '\u{202e}',
-        '\u{2066}', '\u{2028}', '\u{2029}', '\u{1b}',
+        '\u{2066}', '\u{2028}', '\u{2029}', '\u{1b}', '\u{2060}', '\u{feff}', '\u{00ad}',
     ];
     for iter in 0..300 {
         let len = 1 + rng.below(24) as usize;

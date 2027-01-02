@@ -43,6 +43,16 @@ fn strips_bidi_and_zero_width_characters() {
 }
 
 #[test]
+fn strips_word_joiner_bom_and_soft_hyphen() {
+    // 与 src/sanitize.rs:78 is_deleted_format_char 的唯一实现对齐：
+    // U+2060 WORD JOINER、U+FEFF BOM、U+00AD SOFT HYPHEN 一律直接删除（不替换为空格）。
+    assert_eq!(sanitize_single_line("a\u{2060}b"), "ab");
+    assert_eq!(sanitize_single_line("a\u{feff}b"), "ab");
+    assert_eq!(sanitize_single_line("a\u{00ad}b"), "ab");
+    assert_eq!(sanitize_single_line("\u{feff}标题"), "标题");
+}
+
+#[test]
 fn control_chars_become_single_space() {
     assert_eq!(sanitize_single_line("a\nb"), "a b");
     assert_eq!(sanitize_single_line("a\rb"), "a b");
