@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
-use crate::error::{ApiError, ErrorKind, exit_code_of};
+use crate::error::{ApiError, ErrorKind, exit_code_of, is_risk_or_login_code};
 use crate::http::get_creator_api_typed;
 use crate::session::Session;
 
@@ -157,7 +157,7 @@ pub async fn fetch_editable_note(session: &mut Session, note_id: &str) -> Result
 
     let bind_env = match get_creator_api_typed(session, &format!("{BUSINESS_BIND_API}?note_id={note_id}")).await {
         Ok(v) => v,
-        Err(ref e) if exit_code_of(e) == 5 || exit_code_of(e) == 3 => return Err(e.clone()),
+        Err(ref e) if is_risk_or_login_code(exit_code_of(e)) => return Err(e.clone()),
         Err(e) => return Err(wrap_bind_business_err(&e)),
     };
 
@@ -575,7 +575,7 @@ async fn resolve_edit_topics(session: &mut Session, topics: &[String], warnings:
             }
             Err(e) => {
                 let code = exit_code_of(&e);
-                if code == 5 || code == 3 {
+                if is_risk_or_login_code(code) {
                     return Err(e);
                 }
                 warnings.push(format!("话题「{kw}」解析失败（{}），仅作为普通文本标签 #{kw}# 写入正文，不绑定平台话题", e.message));

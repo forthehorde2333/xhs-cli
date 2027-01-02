@@ -130,7 +130,7 @@ async fn fetch_search_suggests(session: &mut crate::session::Session, keyword: &
         Ok(v) => (extract_suggests(&v), None),
         Err(e) => {
             let code = crate::error::exit_code_of(&e);
-            if code == 5 || code == 3 {
+            if crate::error::is_risk_or_login_code(code) {
                 eprintln!("{}", format_api_error_brief(&e));
                 (Vec::new(), Some(code))
             } else {
@@ -2762,7 +2762,7 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
             Err(e) => {
                 let code = crate::error::exit_code_of(&e);
                 let brief = format_api_error_brief(&e);
-                if code == 5 || code == 3 {
+                if crate::error::is_risk_or_login_code(code) {
                     eprintln!("  [{note_id}] {brief}");
                     if opts.json {
                         if multi {

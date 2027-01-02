@@ -33,6 +33,11 @@ pub fn exit_code_of(e: &ApiError) -> i32 {
     }
 }
 
+/// 该退出码是否属于「风控（5）/ 登录失效或未登录（3）」——须立即中止、不可降级忽略的类别。
+pub fn is_risk_or_login_code(code: i32) -> bool {
+    code == 5 || code == 3
+}
+
 fn header_lookup(headers: &[(String, String)], name: &str) -> Option<String> {
     headers
         .iter()
