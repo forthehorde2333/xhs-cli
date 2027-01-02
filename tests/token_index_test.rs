@@ -207,14 +207,12 @@ fn last_search_round_trip_has_expected_keys() {
     assert_eq!(
         snap.items[0],
         LastSearchItem {
-            rank: 1,
             note_id: "aaa1".to_string(),
             title: String::new(),
             xsec_token: "tok-a".to_string(),
             xsec_source: "pc_search".to_string(),
         }
     );
-    assert_eq!(snap.items[1].rank, 2);
     assert_eq!(snap.items[1].note_id, "bbb2");
 
     let raw: serde_json::Value =
@@ -227,8 +225,8 @@ fn last_search_round_trip_has_expected_keys() {
     item_keys.sort();
     assert_eq!(
         item_keys,
-        vec!["note_id", "rank", "title", "xsec_source", "xsec_token"],
-        "条目必须恰好 5 键"
+        vec!["note_id", "title", "xsec_source", "xsec_token"],
+        "条目必须恰好 4 键"
     );
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -241,8 +239,7 @@ fn last_search_truncates_to_50_but_index_keeps_all() {
     save_last_search_with_tokens(&home, &rows, "kw", "tagA").unwrap();
     let snap = read_last_search(&home).unwrap();
     assert_eq!(snap.items.len(), 50, "last_search.json 只保留前 50 条");
-    assert_eq!(snap.items[0].rank, 1);
-    assert_eq!(snap.items[49].rank, 50);
+    assert_eq!(snap.items[0].note_id, "id00");
     assert_eq!(snap.items[49].note_id, "id49");
     assert_eq!(load_index(&home).len(), 60, "xsec_index.json 不得被 50 条截断（MAX_ENTRIES=500）");
     let hit = expand_note_target_with_tag("50", &home, "tagA").unwrap();
@@ -271,8 +268,8 @@ fn last_search_filters_empty_ids_and_dedupes_keeping_first() {
     let ids: Vec<&str> = snap.items.iter().map(|i| i.note_id.as_str()).collect();
     assert_eq!(ids, vec!["aaa1", "bbb2"], "过滤空 id 并按首次出现去重");
     assert_eq!(snap.items[0].xsec_token, "t1", "去重保留首次出现的 token");
-    assert_eq!(snap.items[0].rank, 1);
-    assert_eq!(snap.items[1].rank, 2);
+    assert_eq!(snap.items[0].note_id, "aaa1");
+    assert_eq!(snap.items[1].note_id, "bbb2");
     let _ = std::fs::remove_dir_all(&home);
 }
 

@@ -51,11 +51,9 @@ fn index_path(home_root: &Path) -> PathBuf {
     home_root.join("bin").join("xsec_index.json")
 }
 
-/// `last_search.json` 快照里的一行（权威序号 = 数组下标 + 1，`rank` 仅作可读冗余）。
+/// `last_search.json` 快照里的一行（权威序号 = 数组下标 + 1；旧文件里多出的 `rank` 键由 serde 忽略）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastSearchItem {
-    #[serde(default)]
-    pub rank: i64,
     #[serde(default)]
     pub note_id: String,
     #[serde(default)]
@@ -492,7 +490,7 @@ pub fn build_note_feed_url(note_id: &str, token: &str, source: &str) -> String {
     )
 }
 
-/// 由最终展示列表构造快照条目：过滤空 id、按首次出现去重、rank 从 1 连续编号、最多 50 条。
+/// 由最终展示列表构造快照条目：过滤空 id、按首次出现去重、最多 50 条（序号由数组下标 + 1 派生）。
 fn build_last_search_items(rows: &[SearchRow]) -> Vec<LastSearchItem> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut items: Vec<LastSearchItem> = Vec::new();
@@ -502,7 +500,6 @@ fn build_last_search_items(rows: &[SearchRow]) -> Vec<LastSearchItem> {
             continue;
         }
         items.push(LastSearchItem {
-            rank: items.len() as i64 + 1,
             note_id: id.to_string(),
             title: row.title.clone(),
             xsec_token: row.share.trim().to_string(),
