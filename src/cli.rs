@@ -2259,7 +2259,7 @@ pub async fn cmd_fetch_dir_with_flags(env: Option<&str>, dir: &str, picks: &str,
                                     let comments_for_md: Vec<Comment> = if flags.redact { outcome.comments.iter().map(redact_comment).collect() } else { outcome.comments.clone() };
                                     let mut md_warnings = outcome.warnings.clone();
                                     md_warnings.extend(ci_warnings.iter().cloned());
-                                    if let Err(e) = write_note_markdown_file(&sub_dir, &outcome.note_id, &outcome.note, &comments_for_md, &outcome.big, fetched_at_ms, &md_warnings) {
+                                    if let Err(e) = write_note_markdown_file(&sub_dir, &outcome.note, &comments_for_md, &outcome.big, &md_warnings) {
                                         eprintln!("[warn] 重写笔记.md 失败（不影响本篇正文）: {e}");
                                     }
                                     outcome.warnings.extend(ci_warnings);
@@ -2487,18 +2487,16 @@ fn write_note_artifacts_with_tag(
     }))?;
     let json_path = dir.join("note.json");
     write_file_atomic(&json_path, &note_json)?;
-    let md_path = write_note_markdown_file(dir, note_id, note, comments, big, fetched_at_ms, warnings)?;
+    let md_path = write_note_markdown_file(dir, note, comments, big, warnings)?;
     Ok((json_path, md_path))
 }
 
 /// 原子重写/首次写入 笔记.md（供首次落盘与评论图 warnings 合并后重写共用；绝不改写 note.json）。
 fn write_note_markdown_file(
     dir: &Path,
-    _note_id: &str,
     note: &Note,
     comments: &[Comment],
     big: &[(String, u64)],
-    _fetched_at_ms: u64,
     warnings: &[String],
 ) -> Result<std::path::PathBuf, String> {
     let mut md = note_to_markdown(note, comments, 1, big);
@@ -2801,7 +2799,7 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
                                     let comments_for_md: Vec<Comment> = if opts.redact { outcome.comments.iter().map(redact_comment).collect() } else { outcome.comments.clone() };
                                     let mut md_warnings = outcome.warnings.clone();
                                     md_warnings.extend(ci_warnings.iter().cloned());
-                                    if let Err(e) = write_note_markdown_file(&dir, &outcome.note_id, &outcome.note, &comments_for_md, &outcome.big, fetched_at_ms, &md_warnings) {
+                                    if let Err(e) = write_note_markdown_file(&dir, &outcome.note, &comments_for_md, &outcome.big, &md_warnings) {
                                         eprintln!("[warn] 重写笔记.md 失败（不影响本篇正文）: {e}");
                                     }
                                     outcome.warnings.extend(ci_warnings);
