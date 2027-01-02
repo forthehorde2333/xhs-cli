@@ -1223,18 +1223,26 @@ async fn download_one(
     out
 }
 
+/// 单张图片下载的共享上下文（Data Clumps 收敛）：client / 目录 / 安全 id / UA 恒成组传入。
+struct DownloadImageCtx<'a> {
+    client: &'a wreq::Client,
+    img_dir: &'a Path,
+    safe_id: &'a str,
+    user_agent: &'a str,
+}
+
 /// 单个位次的完整下载：有高清候选先下高清；仅当高清失败且**不是本地写盘失败**时，
 /// 才回退默认 URL 1 次（同一张图最多 2 次图片请求）。
-#[allow(clippy::too_many_arguments)]
 async fn download_one_with_fallback(
-    client: &wreq::Client,
-    img_dir: &Path,
-    safe_id: &str,
+    ctx: &DownloadImageCtx<'_>,
     pos: usize,
     src: &str,
     hd: Option<&str>,
-    user_agent: &str,
 ) -> PosOutcome {
+    let client = ctx.client;
+    let img_dir = ctx.img_dir;
+    let safe_id = ctx.safe_id;
+    let user_agent = ctx.user_agent;
     let Some(hd) = hd else {
         return download_one(client, src, img_dir, safe_id, pos, user_agent, "default").await;
     };
@@ -1331,16 +1339,13 @@ pub async fn download_images_with_report(
                     let Some((i, src, hd)) = job else {
                         break;
                     };
-                    let out = download_one_with_fallback(
-                        &client,
-                        &img_dir,
-                        &safe_id,
-                        i + 1,
-                        &src,
-                        hd.as_deref(),
-                        &user_agent,
-                    )
-                    .await;
+                    let ctx = DownloadImageCtx {
+                        client: &client,
+                        img_dir: &img_dir,
+                        safe_id: &safe_id,
+                        user_agent: &user_agent,
+                    };
+                    let out = download_one_with_fallback(&ctx, i + 1, &src, hd.as_deref()).await;
                     if tx_out.send((i, out)).is_err() {
                         break;
                     }
@@ -1985,18 +1990,23 @@ fn floor_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn fetch_one_note_with_plan(
-    session: &mut crate::session::Session,
-    img_client: Option<&wreq::Client>,
-    url: &str,
-    note_id: &str,
-    img_dir: &Path,
+/// 单篇笔记抓取的入参上下文（Data Clumps 收敛）：9 个散参数打包成一个具名结构体。
+struct FetchNotePlan<'a> {
+    session: &'a mut crate::session::Session,
+    img_client: Option<&'a wreq::Client>,
+    url: &'a str,
+    note_id: &'a str,
+    img_dir: &'a Path,
     plan: CommentPlan,
     html: bool,
-    html_source: Option<&str>,
-    user_agent: &str,
+    html_source: Option<&'a str>,
+    user_agent: &'a str,
+}
+
+async fn fetch_one_note_with_plan(
+    req: FetchNotePlan<'_>,
 ) -> Result<(FetchedNoteOutcome, Option<DownloadImagesReport>), crate::error::ApiError> {
+    let FetchNotePlan { session, img_client, url, note_id, img_dir, plan, html, html_source, user_agent } = req;
     // 外层 Err 只代表正文详情没拿到（§11.3 主线程裁决 4）。
     // §4.3：--html 仅作兜底——有 token 先试 /feed，仅当 ErrorKind::Business（非 3/5）才发 1 次 HTML GET；
     // 缺 token 且显式 --html 时直接走 HTML 兜底（调用方预检放行）。不带 --html 缺 token 由预检 0 网络拦截。
@@ -2126,7 +2136,7 @@ fn write_note_item_files(
     fetched_at_ms: u64,
 ) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
     let comments: Vec<Comment> = if redact { outcome.comments.iter().map(redact_comment).collect() } else { outcome.comments.clone() };
-    write_note_artifacts_with_tag(dir, &outcome.note_id, &outcome.note, &comments, &outcome.big, &outcome.warnings, fetched_at_ms, account_tag)
+    write_note_artifacts_with_tag(dir, outcome, &comments, fetched_at_ms, account_tag)
 }
 
 /// 目录挑选模式（新兄弟入口）：默认 FirstPageTolerant，每篇恰 1 个评论请求、0 sub 请求；
@@ -2214,17 +2224,17 @@ pub async fn cmd_fetch_dir_with_flags(env: Option<&str>, dir: &str, picks: &str,
         let ua = session.user_agent.clone();
         let sub_dir = dir_path.join(safe_note_id_for_file(&row.id));
         let sub_img_dir = sub_dir.join("images");
-        let fetched = fetch_one_note_with_plan(
-            &mut session,
-            img_client.as_ref(),
-            &url,
-            &row.id,
-            &sub_img_dir,
-            plan.clone(),
-            flags.html,
-            row_source.as_deref(),
-            &ua,
-        ).await;
+        let fetched = fetch_one_note_with_plan(FetchNotePlan {
+            session: &mut session,
+            img_client: img_client.as_ref(),
+            url: &url,
+            note_id: &row.id,
+            img_dir: &sub_img_dir,
+            plan: plan.clone(),
+            html: flags.html,
+            html_source: row_source.as_deref(),
+            user_agent: &ua,
+        }).await;
         let (mut outcome, image_report) = match fetched {
             Ok(v) => v,
             Err(e) => {
@@ -2466,17 +2476,14 @@ fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
     write_res
 }
 
-#[allow(clippy::too_many_arguments)]
 fn write_note_artifacts_with_tag(
     dir: &Path,
-    note_id: &str,
-    note: &Note,
+    outcome: &FetchedNoteOutcome,
     comments: &[Comment],
-    big: &[(String, u64)],
-    warnings: &[String],
     fetched_at_ms: u64,
     account_tag: &str,
 ) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let FetchedNoteOutcome { note, big, warnings, note_id, .. } = outcome;
     std::fs::create_dir_all(dir).map_err(|e| format!("创建目录 {} 失败: {e}", dir.display()))?;
     let note_json = to_pretty_one_space(&serde_json::json!({
         "note": note,
@@ -2519,7 +2526,15 @@ pub fn write_note_artifacts(
     big: &[(String, u64)],
     warnings: &[String],
 ) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
-    write_note_artifacts_with_tag(dir, note_id, note, comments, big, warnings, now_ms(), "")
+    let outcome = FetchedNoteOutcome {
+        note: note.clone(),
+        comments: comments.to_vec(),
+        big: big.to_vec(),
+        warnings: warnings.to_vec(),
+        fatal_error: None,
+        note_id: note_id.to_string(),
+    };
+    write_note_artifacts_with_tag(dir, &outcome, comments, now_ms(), "")
 }
 
 /// fetch --note 直读模式：正文拿到后先落盘再处理风控/登录失效止损；--json 时 stdout 严格单个 JSON 对象。
@@ -2751,7 +2766,17 @@ pub async fn cmd_fetch_note(env: Option<&str>, opts: FetchNoteOptions) -> i32 {
         };
         let img_dir = dir.join("images");
         let ua = session.user_agent.clone();
-        let fetched = fetch_one_note_with_plan(&mut session, note_img_client.as_ref(), &url, note_id, &img_dir, plan.clone(), opts.html, Some(xsec_source.as_str()), &ua).await;
+        let fetched = fetch_one_note_with_plan(FetchNotePlan {
+            session: &mut session,
+            img_client: note_img_client.as_ref(),
+            url: &url,
+            note_id,
+            img_dir: &img_dir,
+            plan: plan.clone(),
+            html: opts.html,
+            html_source: Some(xsec_source.as_str()),
+            user_agent: &ua,
+        }).await;
         let (mut outcome, image_report) = match fetched {
             Ok(v) => v,
             Err(e) => {
