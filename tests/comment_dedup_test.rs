@@ -104,7 +104,7 @@ where
 #[test]
 fn push_rows_dedup_skips_existing_ids_but_keeps_idless_and_empty() {
     let mut target = vec![json!({"id": "s1", "c": "first"})];
-    let incoming = vec![
+    let incoming = [
         json!({"id": "s1", "c": "dup"}),
         json!({"id": "s2", "c": "new"}),
         json!({"c": "noid1"}),

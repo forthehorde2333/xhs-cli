@@ -1024,7 +1024,7 @@ fn json_precheck_failure_emits_json_stdout_with_exit_2() {
     let _g = TempDirGuard(home.clone());
     let out = run_search(&home, &mock, &["https://www.xiaohongshu.com/explore/abc", "--json"]);
     assert_eq!(code_of(&out), 2, "stderr={}", stderr_of(&out));
-    let v: Value = serde_json::from_str(&stdout_of(&out).trim()).expect("--json 预检失败 stdout 必须是合法 JSON");
+    let v: Value = serde_json::from_str(stdout_of(&out).trim()).expect("--json 预检失败 stdout 必须是合法 JSON");
     assert_eq!(v["ok"], false, "{v}");
     assert_eq!(mock.search_count(), 0);
 
@@ -1034,7 +1034,7 @@ fn json_precheck_failure_emits_json_stdout_with_exit_2() {
         &["k1", "--keyword", "k2", "--keyword", "k3", "--keyword", "k4", "--keyword", "k5", "--keyword", "k6", "--json"],
     );
     assert_eq!(code_of(&out2), 2, "stderr={}", stderr_of(&out2));
-    let v2: Value = serde_json::from_str(&stdout_of(&out2).trim()).expect("6 个关键词预检失败 stdout 必须是合法 JSON");
+    let v2: Value = serde_json::from_str(stdout_of(&out2).trim()).expect("6 个关键词预检失败 stdout 必须是合法 JSON");
     assert_eq!(v2["ok"], false, "{v2}");
     assert_eq!(mock.search_count(), 0);
 }

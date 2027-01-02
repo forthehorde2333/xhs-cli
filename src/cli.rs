@@ -97,10 +97,10 @@ fn search_precheck_opts(raw_keywords: &[String], opts: &SearchCommandOpts) -> Re
     if !(0..=2).contains(&opts.filters.note_type) {
         return Err(format!("--type 非法值：{}（只支持 0/1/2）", opts.filters.note_type));
     }
-    if let Some(ml) = opts.local.min_likes {
-        if ml < 0 {
-            return Err("--min-likes 必须是非负整数".to_string());
-        }
+    if let Some(ml) = opts.local.min_likes
+        && ml < 0
+    {
+        return Err("--min-likes 必须是非负整数".to_string());
     }
     if let Some(g) = &opts.filters.geo {
         crate::search_extra::validate_geo_json_str(g)?;
@@ -1493,10 +1493,10 @@ pub fn note_gap_override_ms(fetch_gap: Option<&str>, comment_delay: Option<&str>
     if let Some(v) = fetch_gap.and_then(|s| s.trim().parse::<u64>().ok()) {
         return Some(v);
     }
-    if let Some(v) = comment_delay.and_then(|s| s.trim().parse::<i64>().ok()) {
-        if v == 0 {
-            return Some(0);
-        }
+    if let Some(v) = comment_delay.and_then(|s| s.trim().parse::<i64>().ok())
+        && v == 0
+    {
+        return Some(0);
     }
     None
 }
