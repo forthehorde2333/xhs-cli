@@ -30,6 +30,27 @@ fn is_server_error_envelope(v: &Value) -> bool {
     code_nonzero || success_false
 }
 
+/// 取对象里 `key` 对应的非空对象；缺失、不是对象或空对象 {} 均返回 None。
+fn non_empty_object_in<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+) -> Option<&'a Map<String, Value>> {
+    obj.get(key).and_then(Value::as_object).filter(|o| !o.is_empty())
+}
+
+/// 取 `v[key]` 的非空对象；缺失、不是对象或空对象 {} 均返回 None。
+fn non_empty_object<'a>(v: &'a Value, key: &str) -> Option<&'a Map<String, Value>> {
+    non_empty_object_in(v.as_object()?, key)
+}
+
+/// 取 `data.items` 数组的第一个元素（须为对象）；items 缺失/非数组/空数组或首元素非对象均返回 None。
+fn first_item_object<'a>(data: &'a Map<String, Value>) -> Option<&'a Map<String, Value>> {
+    data.get("items")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_object)
+}
+
 /// 详情（feed）响应结构漂移检测。返回非空 `Vec` 即表示存在疑似结构漂移信号。
 pub fn detect_feed_drift(v: &Value) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -37,11 +58,7 @@ pub fn detect_feed_drift(v: &Value) -> Vec<String> {
         return out;
     }
     // data 不存在或为空对象 {} → 交回原有 map_note 返回 None 的报错路径（不报漂移）。
-    let Some(data) = v
-        .get("data")
-        .and_then(Value::as_object)
-        .filter(|d| !d.is_empty())
-    else {
+    let Some(data) = non_empty_object(v, "data") else {
         return out;
     };
     if !data.contains_key("items") {
@@ -52,23 +69,14 @@ pub fn detect_feed_drift(v: &Value) -> Vec<String> {
         return out;
     }
     // items 不是非空数组、或 items[0] 不是对象 → 不报（保持原有 map_note 行为）。
-    let Some(first) = data
-        .get("items")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(Value::as_object)
-    else {
+    let Some(first) = first_item_object(data) else {
         return out;
     };
     // items[0] 是空对象 {} → 不报漂移（保 tests/api_test.rs 的 map_note 返回 None 口径）。
     if first.is_empty() {
         return out;
     }
-    let Some(card) = first
-        .get("note_card")
-        .and_then(Value::as_object)
-        .filter(|c| !c.is_empty())
-    else {
+    let Some(card) = non_empty_object_in(first, "note_card") else {
         out.push("items[0] 缺少非空 note_card 对象（可能已改名为其它字段）".to_string());
         return out;
     };
@@ -88,11 +96,7 @@ pub fn detect_search_drift(v: &Value) -> Vec<String> {
     if is_server_error_envelope(v) {
         return out;
     }
-    let Some(data) = v
-        .get("data")
-        .and_then(Value::as_object)
-        .filter(|d| !d.is_empty())
-    else {
+    let Some(data) = non_empty_object(v, "data") else {
         return out;
     };
     if !data.contains_key("items") {

@@ -1508,6 +1508,15 @@ fn next_cursor_value(data: &serde_json::Value, prev: &str) -> Option<String> {
 
 /// 返回 (comments, warnings, fatal_error)。3/5 立即全局止损并放入 fatal_error；
 /// 普通错误保留已抓评论并记 warning（不升级退出码）。
+/// 从评论接口响应里取 `data.comments` 数组；缺失或非数组时返回空切片。
+fn comment_rows_of(v: &serde_json::Value) -> &[serde_json::Value] {
+    v.get("data")
+        .and_then(|d| d.get("comments"))
+        .and_then(|c| c.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
 async fn fetch_comments_plan(
     session: &mut crate::session::Session,
     url: &str,
@@ -1562,9 +1571,7 @@ async fn fetch_comments_plan(
             }
         };
         let data = v.get("data");
-        let empty = Vec::new();
-        let rows = data.and_then(|d| d.get("comments")).and_then(|c| c.as_array()).map(|a| a.as_slice()).unwrap_or(&empty);
-        for row in rows {
+        for row in comment_rows_of(&v) {
             if stop_all_comments || budget_stopped { break; }
             let current_root_idx = global_root_idx;
             global_root_idx += 1;
